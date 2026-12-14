@@ -164,7 +164,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Debug terminal | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: It would be a root shell on the AP, opened through a third party's relay servers. OpenWrt has SSH and LuCI. The UniFi's window stays on "Connecting" until you close it |
 | Support file | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: The bundle is meant for Ubiquiti's support, which does not cover this AP. For a report to this project use `uow -dump`. The UniFi shows "Generating" for three minutes and then gives up (refresh the page) |
 | LLDP neighbours (what is on the other end of each cable) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works with the optional `lldpd` package, which also announces the AP to the switch: The controller then takes the AP's uplink from LLDP. lldpd must listen on the Ethernet ports themselves: `uci add_list lldpd.config.interface=lan1` (your port names), `uci commit lldpd`, `/etc/init.d/lldpd restart` |
-| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built: The AP is given the address. A controller that finds a device this way adopts it by logging in on its SSH port 22 as `ubnt`, which this project leaves alone |
+| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built yet: The AP is given the address. An opt-in option is discussed in [#33](https://github.com/antoniocosta/unifi-openwrt/issues/33) |
 | DFS radar events | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built |
 
 Technical notes for contributors are in [docs/](docs/):
@@ -211,6 +211,8 @@ part of this repository.
   the other radios, then `uci commit wireless; wifi`). A radio that is
   switched off is left alone and not shown in the UniFi, which is also the
   way to keep a radio out of it; the daemon's log says so at start.
+- **The controller reachable over IPv4.** The daemon does not use IPv6 to
+  reach it.
 - **The network cable in a port of `br-lan`.** The daemon leaves the wired
   ports as they are. On a router whose `wan` port is outside `br-lan`
   (OpenWrt's default), use a LAN port, or add `wan` to `br-lan` and delete
