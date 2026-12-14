@@ -341,6 +341,9 @@ Contributors:
   Meraki MR42.
 - [@lujimin](https://github.com/lujimin): Reported that 802.11k stayed
   off, which led to the `force_11k` option.
+- [@auzair](https://github.com/auzair): The AP's measured memory and
+  radio statistics after adoption, and transmit power limits on `ath12k`
+  6 GHz radios.
 
 Similar projects:
 
