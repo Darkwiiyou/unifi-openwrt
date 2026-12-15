@@ -138,10 +138,22 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 		// lldp_table: the neighbours lldpd hears, on the ports as numbered
 		// above. A neighbour on anything else (a bridge, a VLAN) is left out.
 		var lldp []map[string]any
+		known := s.knownUplinkPort()
+		seenLLDP := map[string]bool{}
+		lost := s.switchLLDPFallback(known)
 		for _, n := range s.LLDP {
 			local := n.Port
 			if p := s.switchLLDPPort(n); p != nil {
 				local = p.Name
+			} else if lost != "" && lost == n.ChassisID && known.onSwitchCPU(n.Port) {
+				local = known.Name
+			}
+			// lldpd hears one neighbour on every VLAN device of the CPU port
+			if local != n.Port {
+				if seenLLDP[local+" "+n.ChassisID+" "+n.PortID] {
+					continue
+				}
+				seenLLDP[local+" "+n.ChassisID+" "+n.PortID] = true
 			}
 			for _, row := range rows {
 				if row["ifname"] != local {
@@ -501,6 +513,12 @@ func (s *Snapshot) portMACs(port, vlan int) []map[string]any {
 	return rows
 }
 
+// physical: a physical Ethernet port. Virtual devices (no MAC: teql0 and the
+// like) are not. A jack of a swconfig switch has no MAC of its own and is.
+func (p *Port) physical() bool {
+	return (p.MAC != "" || p.Switch != "") && !strings.HasPrefix(p.Name, "teql")
+}
+
 // physPorts: the physical Ethernet ports, the uplink port first. Virtual
 // devices (no MAC: teql0 and the like) are left out.
 func (s *Snapshot) physPorts() []Port {
@@ -511,7 +529,7 @@ func (s *Snapshot) physPorts() []Port {
 	}
 	for i := range s.Ports {
 		p := &s.Ports[i]
-		if p == up || (p.MAC == "" && p.Switch == "") || strings.HasPrefix(p.Name, "teql") {
+		if p == up || !p.physical() {
 			continue
 		}
 		out = append(out, *p)
@@ -672,11 +690,25 @@ func (s *Snapshot) knownUplinkPort() *Port {
 // UplinkPortName returns the OpenWrt netdev name of the uplink port when known
 // explicitly (UplinkName) or from the gateway's FDB entry, or "" when only a
 // guess would be available.
+//
+// A jack of a swconfig switch is not a netdev, so it is never returned: The
+// translator would write bridge VLANs for a device that does not exist.
 func (s *Snapshot) UplinkPortName() string {
-	if p := s.knownUplinkPort(); p != nil {
+	if p := s.knownUplinkPort(); p != nil && p.Switch == "" {
 		return p.Name
 	}
 	return ""
+}
+
+// SwitchJack reports whether name is a jack of a swconfig switch (reported
+// to the controller, but not a netdev that settings can be applied to).
+func (s *Snapshot) SwitchJack(name string) bool {
+	for _, p := range s.Ports {
+		if p.Switch != "" && p.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 type numberedPort struct {
@@ -710,7 +742,7 @@ func (s *Snapshot) numberedPorts() []numberedPort {
 
 	var all []Port
 	for _, p := range s.Ports {
-		if p.MAC == "" || strings.HasPrefix(p.Name, "teql") {
+		if !p.physical() {
 			continue
 		}
 		all = append(all, p)
@@ -783,6 +815,9 @@ func (s *Snapshot) DownlinkPorts() map[int]string {
 	}
 	out := map[int]string{}
 	for _, np := range numbered {
+		if np.port.Switch != "" {
+			return nil // swconfig jacks are monitored only (see UplinkPortName)
+		}
 		if np.port.Name == up.Name {
 			continue
 		}

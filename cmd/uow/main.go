@@ -172,6 +172,7 @@ func main() {
 			log.Printf("no Wi-Fi radio found: the UniFi will show this AP without radios (is a Wi-Fi driver installed, and rpcd-mod-iwinfo?)")
 		}
 		snap.UplinkName, snap.RearUplink = *uplinkName, model.RearUplinkPort()
+		dropJackUplink(snap)
 		if up := snap.UplinkPortName(); up != "" {
 			detectedUplink = up
 			switchPorts = snap.DownlinkPorts()
@@ -265,6 +266,7 @@ func main() {
 				lastErr = ""
 			}
 			s.UplinkName, s.RearUplink = *uplinkName, model.RearUplinkPort()
+			dropJackUplink(s)
 			if up := s.UplinkPortName(); up != "" {
 				detectedUplink = up
 				switchPorts = s.DownlinkPorts()
@@ -1005,6 +1007,17 @@ var apHost string
 
 // uplinkPort: -uplink-port, also used by planVLAN for tagged VLAN bridges.
 var uplinkPort string
+
+// dropJackUplink: an -uplink-port that names a jack of a swconfig switch
+// fixes the port numbers only. A jack is not a network device, so the
+// translator must not build VLAN devices on it. Checked on every reading,
+// because a reading can fall back to the Linux interfaces.
+func dropJackUplink(s *openwrt.Snapshot) {
+	if uplinkPort != "" && s != nil && s.SwitchJack(uplinkPort) {
+		log.Printf("-uplink-port %s is a jack of a swconfig switch, not a network device: used for the port numbers only", uplinkPort)
+		uplinkPort = ""
+	}
+}
 
 // force11k: -force-11k.
 var force11k bool

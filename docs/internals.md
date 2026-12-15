@@ -424,8 +424,20 @@ forwarding databases, and only if the jack is a member of that VLAN. A
 trunk address no bridge has learned is left out rather than given a guessed
 VLAN.
 LLDP on the shared CPU interface can be matched to a jack when the
-neighbour chassis MAC is learned unambiguously there. This is read-only
-monitoring, not legacy switch configuration or VLAN provisioning.
+neighbour chassis MAC is learned unambiguously there. Many switches send a
+chassis ID that is not the source address of their frames, so the ARL never
+holds it: Such a neighbour is reported on the uplink jack when the uplink is
+known, it is the only neighbour without a jack and the ARL places no other
+neighbour on the uplink. Otherwise it is left out. When the upstream device
+sends no LLDP, a downstream switch with such a chassis ID is shown on the
+uplink jack this way, as it was before the jacks were reported. This is read-only
+monitoring, not legacy switch configuration or VLAN provisioning: A jack is
+not a network device, so the jacks are never handed to the translator as
+ports to configure (`UplinkPortName()` and `DownlinkPorts()` return nothing
+for them), and the controller's port settings are skipped with a note.
+`uplink_port` may name a jack (`wan`): It then fixes the port numbers only,
+and WLAN VLANs stay on the first `br-lan` port as without it. The switch is
+read only when `swconfig list` finds one.
 
 `if_table[0]` (`eth0`, with `num_port`) and `port_table` (port 1 = the
 uplink port, then the others: `media`, `speed`, `full_duplex`, `up`,

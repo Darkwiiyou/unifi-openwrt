@@ -150,17 +150,20 @@ for e in $(ls /sys/class/net); do
   [ "${b##*/}" = br-lan ] && printf 'brport=%s\n' $(cat /sys/class/net/$e/brport/port_no)
 done
 echo "=== fdb"; hexdump -v -e '6/1 "%02x" 1/1 " %u" 1/1 " %u" 1/4 " %u" 1/1 " %u" 3/1 "" "\n"' /sys/class/net/br-lan/brforward 2>/dev/null
-if command -v swconfig >/dev/null 2>&1; then
+sws=$(command -v swconfig >/dev/null 2>&1 && swconfig list 2>/dev/null | awk '/^Found: / {print $2}')
+if [ -n "$sws" ]; then
   echo "=== switchmeta"; jsonfilter -i /etc/board.json -e '@.switch' 2>/dev/null
-  for sw in $(swconfig list | awk '/^Found: / {print $2}'); do
+  for sw in $sws; do
     echo "=== swconfig $sw"
     swconfig dev "$sw" show 2>/dev/null | awk '/^[[:space:]]*(Port [0-9]+:|VLAN [0-9]+:|link:|pvid:|vid:|ports:|RxGoodByte[[:space:]]*:|TxByte[[:space:]]*:|arl_table:)/'
   done
   # The VLAN of a wired client: the bridge port (<cpu>.<vid>) it was learned on.
+  # br-lan's forwarding database is the "fdb" section above.
   for f in /sys/class/net/*/brforward; do
     [ -e "$f" ] || continue
     b=${f%/brforward}; b=${b##*/}
     echo "=== brif $b"; for i in /sys/class/net/$b/brif/*; do [ -e "$i/port_no" ] && printf '%s %s\n' "$(cat "$i/port_no")" "${i##*/}"; done
+    [ "$b" = br-lan ] && continue
     echo "=== brfdb $b"; hexdump -v -e '6/1 "%02x" 1/1 " %u" 1/1 " %u" 1/4 " %u" 1/1 " %u" 3/1 "" "\n"' "$f" 2>/dev/null
   done
 fi
