@@ -87,8 +87,8 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	// port_table: the physical Ethernet ports, using the same numberedPorts()
 	// mapping as DownlinkPorts() so controller port settings always land on
 	// the jack shown in Port Manager. Plain APs (RearUplink == 0) keep port 1
-	// "Main" = the active uplink; in-wall models (RearUplink > 0) keep fixed
-	// physical numbering with the rear jack at RearUplink.
+	// "Main" = the active uplink; in-wall models (RearUplink > 0) have the
+	// uplink jack at RearUplink.
 	if len(numbered) > 0 {
 		rear := s.RearUplink > 0
 		var rows []map[string]any
@@ -680,11 +680,11 @@ type numberedPort struct {
 // When RearUplink <= 0 (plain APs without switch ports), it keeps main's
 // physPorts() ordering: active uplink at port 1 ("Main"), then the rest.
 //
-// When RearUplink > 0 (in-wall switch APs), ports keep fixed physical
-// numbering sorted by port_idx so controller port overrides always land on the
-// jack shown in Port Manager even if the uplink cable moves: -uplink-port or a
-// dedicated "wan"/"wan0" jack occupies RearUplink, and switch-only APs without
-// a WAN jack keep 1..N physical order.
+// When RearUplink > 0 (in-wall switch APs) and the uplink jack is fixed
+// (-uplink-port, or a dedicated "wan"/"wan0" jack), that jack occupies
+// RearUplink and the others keep their order, so controller port overrides
+// land on the jack shown in Port Manager even if the uplink cable moves.
+// Without a fixed jack the active uplink occupies RearUplink.
 func (s *Snapshot) numberedPorts() []numberedPort {
 	if s.RearUplink <= 0 {
 		phys := s.physPorts()
@@ -742,10 +742,19 @@ func (s *Snapshot) numberedPorts() []numberedPort {
 		return out
 	}
 
-	out := make([]numberedPort, len(all))
-	for i, p := range all {
+	// No fixed uplink jack: The active uplink takes RearUplink and the
+	// rest go in front, as before the fixed numbering. The numbers follow
+	// the cable, which -uplink-port avoids.
+	phys := s.physPorts()
+	out := make([]numberedPort, len(phys))
+	rear := s.uplinkPort() != nil
+	for i, p := range phys {
 		out[i] = numberedPort{idx: i + 1, port: p}
+		if rear {
+			out[i].idx = s.rearPortIdx(i)
+		}
 	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].idx < out[b].idx })
 	return out
 }
 

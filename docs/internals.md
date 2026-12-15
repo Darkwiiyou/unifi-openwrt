@@ -432,11 +432,11 @@ Port 5 on the U6-IW, U6-IW-EA, U6-Enterprise-IW and AP-HD-In Wall (four
 front ports), port 3 on the AC-IW (two), the port counts in the
 controller's model table. The front ports are numbered from 1; an AP with
 more ports than the model numbers the rest after the rear jack (`PoE In +
-Data`). On in-wall models, `port_table`, `lldp_table` and switch-port
-translation share this fixed numbering (anchoring `-uplink-port` or
-`wan`/`wan0` at the rear jack, or keeping `1..N` physical order when there
-is no dedicated WAN jack) so port settings never shift if the uplink cable
-moves. Other models keep port 1 = the active uplink.
+Data`). `port_table`, `lldp_table` and the switch-port translation share
+one numbering. With a fixed uplink jack (`-uplink-port`, or a port named
+`wan`/`wan0`) that jack is the rear one, so port settings do not shift when
+the uplink cable moves. Without one the active uplink is the rear jack and
+the numbers follow the cable. Other models keep port 1 = the active uplink.
 
 Every non-uplink br-lan port carries a `mac_table` (`mac`, `age`, `vlan`,
 `static`), read from `/sys/class/net/br-lan/brforward` with busybox

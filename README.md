@@ -148,6 +148,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Guest WLAN: Isolation, guest DNS | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | Guest portal (hotspot) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | VLANs (WLAN on a tagged network) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. The tags go on the first port of `br-lan`, or on `uplink_port` when it is set |
+| Port settings of an in-wall model (a VLAN per Ethernet port, port off) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works on DSA ports in `br-lan`, with bridge VLAN filtering. The uplink port is never changed. Set `uplink_port` on an AP without a `wan` port, so the port numbers do not follow the cable |
 | Block, Unblock, Reconnect | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (immediate with `hostapd-utils`) |
 | Locate, LED on/off, Restart | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; Locate beeps on APs with a speaker |
 | LED colour and brightness | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works on APs with LEDs that can show it (tested on an RGB LED ring). The UniFi only offers it when the AP claims the ability: Set `hw_caps` (the AC Pro itself has none). With `led_idle 'rainbow'` the colour shows only until the rainbow takes over |
@@ -332,6 +333,7 @@ Contributors:
   neighbours, Roaming Assistant, and MAC list changes without a Wi-Fi
   restart, tested on a D-Link DIR-878.
 - [@girthub](https://github.com/girthub): The uplink port for VLAN bridges,
+  the port settings of in-wall models (a VLAN per Ethernet port, port off),
   the health check on a radio with several WLANs during channel selection
   and radar checks, and the apk-tools version of the package build, tested
   on a Google Wifi.
