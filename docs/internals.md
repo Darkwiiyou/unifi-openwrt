@@ -68,7 +68,7 @@ JSON, one object. Sent on every inform, pending or adopted:
 | `serial` | MAC in upper hex without colons |
 | `model`, `model_display`, `version` | from the chosen model (default `U7PG2`, `UniFi AP-AC-Pro`, `6.8.2.15592`) |
 | `ip`, `hostname`, `netmask`, `gateway_ip` | the AP's |
-| `inform_url`, `inform_ip` | the controller URL and its IPv4 address (looked up when the URL carries a name) |
+| `inform_url`, `inform_ip` | the controller URL and its address (looked up when the URL carries a name: IPv4 first, IPv6 when the name has no IPv4 address). A link-local IPv6 address is reported without its interface: The controller answers HTTP 400 to `fe80::1%br-lan` |
 | `uptime`, `time` | seconds since boot, Unix seconds |
 | `cfgversion` | `"0"` while pending, then the controller's; a mismatch makes the controller re-provision |
 | `default`, `_default_key` | `true` until adopted |

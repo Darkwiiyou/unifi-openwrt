@@ -30,6 +30,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -303,7 +304,7 @@ func main() {
 		sa := &device.SSHAdopt{Listen: *sshListen, AllowFrom: allow,
 			AllowFunc: func(host string) bool {
 				ip, err := inform.InformIP(liveInformURL.Load().(string))
-				return err == nil && ip == host
+				return err == nil && sameAddr(ip, host)
 			},
 			HostKey: filepath.Join(*stateDir, "ssh_host_ed25519.pem"), Requests: make(chan device.AdoptRequest, 4)}
 		if err := sa.Start(); err != nil {
@@ -666,12 +667,19 @@ func reachable(informURL string) error {
 	return c.Close()
 }
 
+// sameAddr: a and b are one address, whatever their spelling.
+func sameAddr(a, b string) bool {
+	x, err1 := netip.ParseAddr(a)
+	y, err2 := netip.ParseAddr(b)
+	return err1 == nil && err2 == nil && x.Unmap() == y.Unmap()
+}
+
 func localIPToward(informURL string) (string, error) {
 	h, err := inform.InformIP(informURL)
 	if err != nil {
 		return "", err
 	}
-	c, err := net.Dial("udp4", net.JoinHostPort(h, "9"))
+	c, err := net.Dial("udp", net.JoinHostPort(h, "9"))
 	if err != nil {
 		return "", err
 	}

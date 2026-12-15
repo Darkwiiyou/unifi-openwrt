@@ -212,8 +212,9 @@ part of this repository.
   the other radios, then `uci commit wireless; wifi`). A radio that is
   switched off is left alone and not shown in the UniFi, which is also the
   way to keep a radio out of it; the daemon's log says so at start.
-- **The controller reachable over IPv4.** The daemon does not use IPv6 to
-  reach it.
+- **The controller reachable from the AP.** Over IPv4, or over IPv6 when
+  the controller has no IPv4 address. A link-local IPv6 address needs its
+  interface: `http://[fe80::1%25br-lan]:8080/inform`.
 - **The network cable in a port of `br-lan`.** The daemon leaves the wired
   ports as they are. On a router whose `wan` port is outside `br-lan`
   (OpenWrt's default), use a LAN port, or add `wan` to `br-lan` and delete
