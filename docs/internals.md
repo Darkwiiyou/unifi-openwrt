@@ -854,8 +854,9 @@ port list.
   (`br-uow<vid>`) attach to `br-lan.<vid>` while wired-only VLANs are
   hardware-switched inside `br-lan`. If `br-lan` already has non-`uow`
   `bridge-vlan` sections or another UCI section uses `br-lan` directly,
-  `bridge-vlan` management is skipped with a note (while preserving
-  `br-lan.<vid>` Wi-Fi VLAN ports if `vlan_filtering=1` is already active).
+  `bridge-vlan` management is skipped with a note. On such a bridge a
+  Wi-Fi VLAN uses `br-lan.<vid>` when the user's own `bridge-vlan` carries
+  that VLAN or the bridge is already there, else `<port>.<vid>`.
   The known uplink port is never removed from `br-lan` or VLAN 1.
 - `uow*` (`uow<vid>`, `uowvlan<vid>`, `uowbv<vid>`) sections are deleted
   again when the VLAN goes away, and disabling `switch.vlan.status` or
