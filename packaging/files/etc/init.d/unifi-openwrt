@@ -63,6 +63,13 @@ start_service() {
 	fi
 	# SNMP as the UniFi configures it (the daemon writes the config)
 	if [ -s /etc/unifi-openwrt/snmpd.conf ] && [ -x /usr/sbin/snmpd ]; then
+		# OpenWrt's own snmpd service would hold port 161 with its default
+		# config (community "public"), so the UniFi's settings never apply
+		if [ -x /etc/init.d/snmpd ] && { /etc/init.d/snmpd enabled || /etc/init.d/snmpd running; }; then
+			logger -t unifi-openwrt "SNMP: OpenWrt's snmpd service stopped and disabled, the UniFi's settings apply"
+			/etc/init.d/snmpd stop
+			/etc/init.d/snmpd disable
+		fi
 		mkdir -p /var/lib/snmp
 		procd_open_instance snmp
 		procd_set_param command /usr/sbin/snmpd -f -C -Lsd -c /etc/unifi-openwrt/snmpd.conf
