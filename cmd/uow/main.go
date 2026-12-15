@@ -36,6 +36,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -53,6 +54,12 @@ import (
 )
 
 func main() {
+	// A small heap matters more than collector time on an AP: With the
+	// default target the daemon held about 6 MB of heap memory, with this
+	// one about 3 MB (measured on an AP with two radios). GOGC overrides it.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(25)
+	}
 	informURL := flag.String("url", "http://192.168.1.1:8080/inform", "controller inform URL (IP literal host)")
 	console := flag.String("console", "192.168.1.1", "console host for read-only health checks")
 	macStr := flag.String("mac", "02:6f:77:72:74:01", "device MAC: made-up (02:...) without -ap; with -ap it must equal the AP's br-lan MAC")
