@@ -114,6 +114,7 @@ has the row to copy and what each cell needs.
 | [Askey SBE1V1K](https://github.com/openwrt/openwrt/commit/31c49dd07660a8c9a3b8a34f6fb66ec37244c948) | Qualcomm IPQ9570 (`ath12k`), Wi-Fi 7 | Custom snapshot, kernel 6.18.66 | U7 Pro (`U7PRO`) | Network 11.1.61 on a UDM Pro | By [@auzair](https://github.com/auzair): Two units. `owprobe` from this repo reported stations on 5 and 6 GHz and four Ethernet ports. Adoption and clients under their AP were tested with a [modified agent](https://github.com/auzair/unifi-openwrt-sbe1v1k#tested-hardware). Adoption with the stock daemon is not yet tested |
 | [TP-Link Archer C7 v5](https://openwrt.org/toh/tp-link/archer_c7) | Qualcomm Atheros QCA9563, AR8337 switch (`swconfig`), Wi-Fi 5 | 25.12.6 | UniFi HD In-Wall (`UHDIW`) | Network 11.1.61 on a UDM SE (UniFi OS 6.1.7) | By [@mucnet](https://github.com/mucnet): The five Ethernet jacks of the switch with link, speed and counters, the uplink jack, the LLDP neighbour on its jack and a wired client on a trunk port, read with a probe build of this repo. Runs adopted with a fork. Adoption with the stock daemon is not reported |
 | [Buffalo WZR-HP-AG300H](https://openwrt.org/toh/buffalo/wzr-hp-ag300h) | Atheros AR7161 (`ath9k`), Wi-Fi 4 | 25.12.5 | UAP Pro (`U7P`) | Not reported | By [@No0ne](https://github.com/No0ne): Package install (`mips_24kc`) and the inform connection to a controller that is reachable over IPv6 only, by a name with no IPv4 address. Run in log-only mode (`apply '0'`) |
+| [Linksys Velop WHW01](https://openwrt.org/toh/linksys/whw01_v1) | Qualcomm IPQ4019 (`ath10k`), Wi-Fi 5 | 25.12.5 | UAP-AC-HD (`U7HD`) | Network 11.1.61 on UniFi OS Server (Docker) | By [@D-Pyro](https://github.com/D-Pyro): Two units. Package built from source, upgrade with the adoption and config kept, SNMP v1/v2c with the UniFi's community |
 | [D-Link DIR-878 A1](https://openwrt.org/toh/d-link/dir-878_a1) | MediaTek MT7621, Wi-Fi 5 | 25.12.6 | UAP-AC-Pro (`U7PG2`) | Network 10.6.109 | By [@Lukas-Heiligenbrunner](https://github.com/Lukas-Heiligenbrunner): SSH adoption after the inform address changed, and "Override inform host" set to a name; the neighbour list next to two UAP-AC-Pros and a U7 Lite |
 | [Google Wifi (Gale / Breeze GJ2CQ)](https://openwrt.org/toh/google/wifi) | Qualcomm IPQ4019 (`ath10k`), Wi-Fi 5 | 25.12.6 | UAP-AC-Pro (`U7PG2`), UAP-AC-IW (`U7IW`) | Network 11.0.99 on a UCG-Fiber | By [@girthub](https://github.com/girthub): Package install, adoption, automatic rollback, 2.4/5 GHz WLANs across tagged VLANs (20/30), LLDP uplink, 802.11k neighbour lists, client roaming with a U7 Pro, DFS and automatic channels with four WLANs on a radio, per-port switch VLANs (access, hybrid, quarantine, port disable, 802.11r FT relay on `br-lan.1`) |
 | [Cisco Meraki MR42](https://openwrt.org/toh/meraki/mr42) | Qualcomm IPQ8068, QCA9992 and QCA9889 (`ath10k`), Wi-Fi 5 | Snapshot | UAP-AC-Pro (`U7PG2`) | Network 11.0.104 on a UDR7 (UniFi OS 6.0.19) | By [@luciust](https://github.com/luciust): Adoption, three WLANs on 2.4 and 5 GHz, client roaming. VLANs not yet tested |
@@ -161,7 +162,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Device SSH authentication | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (extra login, root untouched) |
 | NTP server, timezone | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. The AP's clock is also compared with the controller's and repaired when it is off |
 | Remote syslog, including UniFi's encrypted syslog | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
-| SNMP v1/v2c | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; SNMPv3 not built (OpenWrt's snmpd is built without SSL) |
+| SNMP v1/v2c | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works, also tested by [@D-Pyro](https://github.com/D-Pyro) on a Linksys Velop WHW01. OpenWrt's own `snmpd` service is switched off, because it would answer in its place. SNMPv3 not built (OpenWrt's snmpd is built without SSL) |
 | RF scan, neighbour scan, rogue AP list | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (a spare radio is used when there is one) |
 | Mesh: Wireless uplink when the cable is out | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; never cable and mesh at once. On `mwl8k` radios (Marvell 88W8366) the uplink passes traffic only while the 5 GHz radio also carries a WLAN. On `ath12k` (reported on a TP-Link Archer BE800, OpenWrt snapshot) the uplink joins but almost no data gets through |
 | Mesh Parent (choose the uplink AP) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Built, **untested live** |
@@ -356,6 +357,9 @@ Contributors:
 - [@auzair](https://github.com/auzair): The AP's measured memory and
   radio statistics after adoption, and transmit power limits on `ath12k`
   6 GHz radios. Tested on two Askey SBE1V1K.
+- [@D-Pyro](https://github.com/D-Pyro): Found that OpenWrt's own `snmpd`
+  service answered in place of the daemon's, and tested the fix on a Linksys
+  Velop WHW01.
 - [@ricardopadilha](https://github.com/ricardopadilha): Found that the
   controller adopts a discovered device on the port it announces, with the
   packet format, which made the `discovery` option possible.
