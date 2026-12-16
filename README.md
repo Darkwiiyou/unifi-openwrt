@@ -251,7 +251,9 @@ part of this repository.
 - `hostapd-utils` (immediate block/unblock), `kmod-nft-bridge` (guest
   isolation), `kmod-veth` (fast roaming with UniFi APs).
 - Optional: `usteer` (band steering), `tc-tiny`, `kmod-sched-core`,
-  `kmod-sched`, `kmod-ifb` (rate-limit shaping), `snmpd` (SNMP),
+  `kmod-sched`, `kmod-ifb` (rate-limit shaping), `snmpd` (SNMP: After
+  installing it run `/etc/init.d/unifi-openwrt reload`. The daemon runs it
+  with the UniFi's settings and switches OpenWrt's own `snmpd` service off),
   `alsa-utils` (Locate beep), `lldpd` (LLDP neighbours).
 - A UniFi controller on the same network that the AP can reach on port
   8080, and that can reach the AP's adoption SSH port (default 2222).
