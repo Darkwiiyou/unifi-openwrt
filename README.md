@@ -87,7 +87,8 @@ device.
    `inform_every`, `led_idle`, `force_11k` (802.11k on for every WLAN, see
    [What works](#what-works)), `uplink_port` (the port that is always the
    uplink, e.g. `wan`; VLANs are tagged on it too), `console` (one more address that may adopt over SSH;
-   the controller in the inform URL always may), `ft_relay` (fast roaming
+   the controller in the inform URL always may), `discovery` and
+   `discovery_from` (the AP announces itself, see [What works](#what-works)), `ft_relay` (fast roaming
    with UniFi APs, on by default) and `ft_verbose`.
 5. **Adopt.** The AP shows up in the UniFi as pending adoption, with the
    chosen model's name. Click Adopt.
@@ -168,7 +169,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Debug terminal | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: It would be a root shell on the AP, opened through a third party's relay servers. OpenWrt has SSH and LuCI. The UniFi's window stays on "Connecting" until you close it |
 | Support file | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: The bundle is meant for Ubiquiti's support, which does not cover this AP. For a report to this project use `uow -dump`. The UniFi shows "Generating" for three minutes and then gives up (refresh the page) |
 | LLDP neighbours (what is on the other end of each cable) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works with the optional `lldpd` package, which also announces the AP to the switch: The controller then takes the AP's uplink from LLDP. lldpd must listen on the Ethernet ports themselves: `uci add_list lldpd.config.interface=lan1` (your port names), `uci commit lldpd`, `/etc/init.d/lldpd restart` |
-| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built yet: The AP is given the address. An opt-in option is discussed in [#33](https://github.com/antoniocosta/unifi-openwrt/issues/33) |
+| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works when switched on with `discovery '1'`; off by default. The AP announces itself for 15 minutes while it is not adopted, and in that time any host of its own subnet can adopt it, as with a factory new UniFi AP (`discovery_from` narrows that to one address). Found and specified by [@ricardopadilha](https://github.com/ricardopadilha) ([#33](https://github.com/antoniocosta/unifi-openwrt/issues/33)). Tested with a stand-in device up to the controller's adoption login (Network 10.6), not yet with a real AP adopted from scratch |
 | DFS radar events | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built |
 
 Technical notes for contributors are in [docs/](docs/):
@@ -355,6 +356,9 @@ Contributors:
 - [@auzair](https://github.com/auzair): The AP's measured memory and
   radio statistics after adoption, and transmit power limits on `ath12k`
   6 GHz radios. Tested on two Askey SBE1V1K.
+- [@ricardopadilha](https://github.com/ricardopadilha): Found that the
+  controller adopts a discovered device on the port it announces, with the
+  packet format, which made the `discovery` option possible.
 - [@No0ne](https://github.com/No0ne): Reported that a controller with only an
   IPv6 address could not be reached, and tested the fix on a Buffalo
   WZR-HP-AG300H.

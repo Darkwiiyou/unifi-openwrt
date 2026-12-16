@@ -186,7 +186,7 @@ func TestApplyAdoptAndSSHPort(t *testing.T) {
 
 func TestSetAdoptParse(t *testing.T) {
 	s := &SSHAdopt{Requests: make(chan AdoptRequest, 1)}
-	s.command("/usr/bin/syswrapper.sh set-adopt http://192.168.1.1:8080/inform "+newKey, "192.168.1.1")
+	s.command("/usr/bin/syswrapper.sh set-adopt http://192.168.1.1:8080/inform "+newKey, "192.168.1.1", false)
 	r := <-s.Requests
 	if r.URL != "http://192.168.1.1:8080/inform" || r.Key != newKey || r.Peer != "192.168.1.1" {
 		t.Fatalf("%+v", r)

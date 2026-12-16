@@ -47,6 +47,7 @@ import (
 	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/device"
+	"github.com/antoniocosta/unifi-openwrt/internal/discovery"
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 	"github.com/antoniocosta/unifi-openwrt/internal/translate"
@@ -86,6 +87,8 @@ func main() {
 	stateDir := flag.String("state", "uow-state", "state directory (created mode 700)")
 	healthEvery := flag.Duration("health-every", time.Minute, "health check period")
 	sshListen := flag.String("ssh-listen", ":2222", "fake device SSH (adoption only); empty = off")
+	discoveryOn := flag.Bool("discovery", false, "announce this AP on the LAN while it is not adopted, so the UniFi lists it without being given its address (for 15 minutes after the start; the adoption responder then also accepts hosts of the AP's subnet)")
+	discoveryFrom := flag.String("discovery-from", "", "with -discovery: the only addresses or networks that may adopt the announced AP (e.g. 192.0.2.1 or 192.0.2.0/24); empty = the AP's own subnet")
 	dump := flag.String("dump", "", "write what the daemon reads from the AP to this file, with MAC and IP addresses, SSIDs and names replaced, and exit (to attach to a bug report; \"-\" = standard output)")
 	ftOn := flag.Bool("ft-relay", true, "relay 802.11r key exchange and roam announcements between this AP and UniFi APs (daemon on the AP, kernel veth driver)")
 	ftVerbose := flag.Bool("ft-verbose", false, "log every relayed 802.11r frame and roam announcement")
@@ -291,6 +294,19 @@ func main() {
 	var adoptReqs chan device.AdoptRequest
 	var liveInformURL atomic.Value // string: x.S.InformURL for the SSH goroutine
 	liveInformURL.Store(x.S.InformURL)
+	var disc *discoverer
+	if *discoveryOn {
+		switch {
+		case *sshListen == "":
+			log.Printf("discovery: off, it needs the adoption responder (-ssh-listen)")
+		case snap == nil || *apAddr != "local":
+			log.Printf("discovery: off, it needs the daemon on the AP (-ap local)")
+		case discovery.CheckFrom(*discoveryFrom) != nil:
+			log.Printf("%v: discovery off", discovery.CheckFrom(*discoveryFrom))
+		default:
+			disc = newDiscoverer(*discoveryFrom, lanAddr("br-lan", snap.IP, snap.Netmask), x.S.Adopted)
+		}
+	}
 	if *sshListen != "" {
 		_, port, err := net.SplitHostPort(*sshListen)
 		if err != nil {
@@ -316,12 +332,19 @@ func main() {
 				return err == nil && sameAddr(ip, host)
 			},
 			HostKey: filepath.Join(*stateDir, "ssh_host_ed25519.pem"), Requests: make(chan device.AdoptRequest, 4)}
+		if disc != nil {
+			sa.Guests = disc // not a nil pointer in the interface
+		}
 		if err := sa.Start(); err != nil {
 			log.Fatalf("ssh-adopt: %v", err)
 		}
 		defer sa.Close()
 		adoptReqs = sa.Requests
 		log.Printf("ssh-adopt listening on %s (only from %v + current inform host), reported as sshd_port=%d", *sshListen, allow, x.SSHPort)
+		if disc != nil {
+			go disc.run(discovery.Announcement{MAC: mac, IP: net.ParseIP(snap.IP), Hostname: *hostname,
+				Model: model.Code, Version: model.Version, SSHPort: x.SSHPort})
+		}
 	}
 	log.Printf("start: mac=%s ip=%s adopted=%v gcm=%v cfgversion=%s version=%s (state %s)",
 		mac, myIP, x.S.Adopted, x.S.GCM, x.S.CfgVersion, x.S.Version, map[bool]string{true: "loaded", false: "new"}[found])
@@ -386,6 +409,7 @@ func main() {
 	for {
 		cfgBefore := x.S.CfgVersion
 		liveInformURL.Store(x.S.InformURL)
+		disc.observe(x.S.Adopted)
 		next, ok := informOnce(x, client, statePath)
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
@@ -515,6 +539,7 @@ func main() {
 		case r := <-adoptReqs:
 			o := x.ApplyAdopt(r)
 			liveInformURL.Store(x.S.InformURL)
+			disc.observe(x.S.Adopted)
 			for _, e := range o.Events {
 				log.Print(e)
 			}

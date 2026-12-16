@@ -33,6 +33,14 @@ config unifi 'main'
 	# controller leaves it off: its UI has no switch for 802.11k. Needs the
 	# full wpad
 	option force_11k '0'
+	# 1 = announce this AP on the LAN while it is not adopted, so the UniFi lists
+	# it without inform_url pointing at it. For 15 minutes after the service
+	# starts or after the AP is removed in the UniFi. In that time any host of
+	# the AP's own subnet can adopt it (as with a factory new UniFi AP)
+	option discovery '0'
+	# with discovery: the only addresses or networks that may adopt the
+	# announced AP, e.g. '192.168.1.1' (empty = the AP's own subnet)
+	option discovery_from ''
 	# extra source IP allowed to adopt over SSH; the controller in inform_url is
 	# always allowed, so this is only needed when another host does the SSH
 	#option console '192.168.1.1'

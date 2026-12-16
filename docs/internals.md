@@ -113,6 +113,68 @@ management URLs) and then the full `system_cfg` (several KB of
 mode 600 and never logged). The device echoes the new `cfgversion` and the
 controller shows it as connected.
 
+### Discovery
+
+Off by default (`discovery '1'`, `internal/discovery`). A factory new UniFi
+device announces itself on its LAN, and the controller lists it as pending
+without the device knowing the controller's address. The announcement is a UDP
+packet to port 10001, sent every 10 s to the broadcast address and to
+`233.89.188.1`:
+
+```
+02 06 <length, 2 bytes>   then TLVs: <type, 1 byte> <length, 2 bytes> <value>
+```
+
+Version 2, command 6. UniFi Network lists a device only for command `0x06` or
+`0x80` (not `0x00`, the usual answer to a `01 00 00 00` probe). A version 2
+packet also needs the sequence number and the source MAC, and a repeat within
+5 s is dropped unless its sequence number is higher. Integers are big-endian.
+
+| TLV | Field | Sent |
+|---|---|---|
+| `0x01` | MAC | 6 bytes |
+| `0x02` | MAC and IPv4 address | 10 bytes |
+| `0x0A` | Uptime in seconds | 4 bytes |
+| `0x0B` | Hostname | String |
+| `0x0C` | Platform | The model code, e.g. `U7PG2` |
+| `0x12` | Sequence number | 4 bytes, 1 or more, rising |
+| `0x13` | Source MAC | 6 bytes |
+| `0x15` | Model | The model code |
+| `0x16` | Version | The model's firmware version |
+| `0x17` | Factory state | 4 bytes, `1` |
+| `0x1C` | `sshd_port` | 2 bytes, the adoption responder's port (`ssh_port`) |
+
+The firmware string (`0x03`) and the system ID (`0x10`) are not sent: The
+controller takes model and version from `0x15` and `0x16` when they are there.
+On Adopt the controller logs in on the port in `0x1C` (on 22 only when that
+TLV is missing) and runs `set-adopt`, as for a device it knows from an inform.
+The device then shows in `stat/device` with `discovered_via: "l2"` and the
+announced `sshd_port`, and it leaves the list about four minutes after the
+last announcement.
+
+An AP that announces itself does not know its controller yet, so the adoption
+responder cannot limit logins to the inform host. While the AP announces
+itself the responder also accepts connections from the hosts of the AP's own
+subnet, or only from the addresses and networks in `discovery_from`
+(`device.GuestGate`). Any of them can adopt the AP, as with a factory new
+UniFi AP. What limits that:
+
+- The window is 15 minutes after the service starts or after the AP is
+  removed in the UniFi, never while the AP is adopted. It is measured on the
+  monotonic clock, so a step of the wall clock (no RTC, NTP after boot)
+  neither closes nor extends it. A restart of the service opens a new window
+  while the AP is not adopted.
+- The first `set-adopt` closes the window at once, whoever sends it. Such a
+  connection is checked again for each command, because it can be held open:
+  A later `set-adopt` on it is refused.
+- Only `set-adopt` is taken from these hosts. `set-inform` is refused, because
+  it would make the sender the inform host for good.
+- At most 4 such connections at a time, each for 30 s.
+- Every connection accepted this way is logged with its source address.
+
+The daemon must run on the AP. The address and subnet are read from `br-lan`
+each time, so a DHCP lease that comes late or changes is followed.
+
 ### Replies to handle
 
 - `noop` with `interval` (seconds until the next inform).
