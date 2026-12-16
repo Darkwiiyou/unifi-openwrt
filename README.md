@@ -81,7 +81,22 @@ device.
    ```
 
    Put an IP address into the inform URL: A host name only works if the AP
-   can resolve it. Other options in the file: `hostname`, `profile_caps`,
+   can resolve it.
+
+   Don't know the controller's address? Let the AP announce itself:
+
+   ```sh
+   uci set unifi-openwrt.main.discovery='1'
+   uci commit unifi-openwrt
+   /etc/init.d/unifi-openwrt restart
+   ```
+
+   The UniFi then lists the AP as pending for 15 minutes, and on Adopt it
+   tells the AP where the controller is. In that time any host in the AP's own subnet
+   can adopt it, so set `discovery_from` to the controller's address where
+   the LAN is shared with others.
+
+   Other options in the file: `hostname`, `profile_caps`,
    `locate_beep`, `mesh_uplink`,
    `ssh_port` (adoption SSH responder, default 2222), `hw_caps`,
    `inform_every`, `led_idle`, `force_11k` (802.11k on for every WLAN, see
