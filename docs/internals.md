@@ -696,11 +696,9 @@ named `<BSS>-v<vid>`. When iw reports it as `AP/VLAN`, the collector
 merges those stations by MAC into the parent on the same phy. This keeps
 the WLAN ID and avoids advertising a synthetic VAP for the VLAN.
 
-For an SSID missing from `system_cfg`, `-wlan-ids 'Example=2,Example Guest=3'`
-(UCI `wlan_ids`) supplies the controller's numeric WLAN short ID. Each
-mapping overrides the reported `id` on every band with that exact SSID.
-Other SSIDs keep their controller IDs. Commas separate entries and cannot
-appear in an SSID. The provisioning plan still uses the original `system_cfg`.
+If OpenWrt broadcasts a WLAN disabled in UniFi, `system_cfg` may omit its ID.
+`-wlan-ids 'Example=2,Example Guest=3'` (UCI `wlan_ids`) overrides the reported
+short ID for each listed SSID on all bands. Provisioning is unchanged.
 
 Clients are only in `vap_table[].sta_table[]` (never top level): `mac`,
 `signal`, `rssi` (signal - noise), `noise`, `tx_rate`, `rx_rate`, `uptime`,
