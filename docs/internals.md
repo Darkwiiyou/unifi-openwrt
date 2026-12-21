@@ -707,6 +707,13 @@ the same stream count; `U7PG2` wins ties because its capability words are
 measured. 6 GHz radios are band `6e` (frequency above 5925 MHz; UCI band
 `6g`).
 
+The top-level inform field `support_wifi6e` is true when `iw phy` lists
+HE or EHT AP mode and a 6 GHz frequency in the same band. This works
+before the first WLAN exists and independently of the model and
+`profile_caps`. Disabled channels count as hardware evidence. OpenWrt
+still decides which channels are usable, and a disabled wifi-device
+stays out of `radio_table`. Without that evidence the field is omitted.
+
 ### Capability words
 
 The controller decides what to push from capability words in the inform:

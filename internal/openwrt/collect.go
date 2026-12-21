@@ -113,6 +113,16 @@ func (cl *Client) Close() {
 	}
 }
 
+// Look at every PHY, including those without an interface. A 6 GHz
+// frequency and HE or EHT AP support must belong to the same band.
+// Even a channel marked disabled describes the hardware.
+const wifi6eProbe = `echo "=== wifi6e"
+iw phy 2>/dev/null | awk '
+  $1 == "Wiphy" || $1 == "Band" { ap = six = 0 }
+  ($1 == "HE" || $1 == "EHT") && $2 == "Iftypes:" && /[ ,]AP(,|$)/ { ap = 1 }
+  $1 == "*" && $2 ~ /^[0-9]+([.]0+)?$/ && $3 == "MHz" && $2 >= 5935 && $2 <= 7115 { six = 1 }
+  ap && six { print 1; exit }'`
+
 // collectScript prints sections "=== name" followed by their content.
 const collectScript = `
 echo "=== board"; ubus call system board
@@ -120,6 +130,7 @@ echo "=== info"; ubus call system info
 echo "=== route"; ip route show default
 echo "=== cpu"; head -1 /proc/stat
 echo "=== arp"; cat /proc/net/arp
+` + wifi6eProbe + `
 for i in $(ubus call iwinfo devices | jsonfilter -e '@.devices[*]'); do
   case $i in uowscan*) continue;; esac
   p=$(cat /sys/class/net/$i/phy80211/name 2>/dev/null)
@@ -194,6 +205,7 @@ type Snapshot struct {
 	ARP      map[string]string // mac -> ip
 	FDB      []FDBEntry        // br-lan forwarding database
 	LLDP     []LLDPNeighbor    // what lldpd hears on the ports (empty without lldpd)
+	WiFi6E   bool              // a PHY supports AP mode on 6 GHz
 	// OffRadios: wifi-devices switched off in UCI (disabled '1') that have
 	// no interface, so they are not in Radios and the controller never
 	// hears of them. Left alone on purpose: it is how a radio is kept out.
@@ -306,6 +318,7 @@ func (cl *Client) Collect() (*Snapshot, error) {
 func Parse(out []byte, now time.Time) (*Snapshot, error) {
 	secs := sections(out)
 	s := &Snapshot{Time: now, ARP: map[string]string{}}
+	s.WiFi6E = string(bytes.TrimSpace(secs.get("wifi6e"))) == "1"
 
 	var board struct {
 		Hostname string                       `json:"hostname"`

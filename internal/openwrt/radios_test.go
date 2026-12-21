@@ -10,6 +10,38 @@ import (
 	"time"
 )
 
+func TestWiFi6EProbe(t *testing.T) {
+	const five = "Wiphy phy7\nBand 2:\n HE Iftypes: AP\n HE160/5GHz\n * 5180 MHz [36]\n"
+	const six = "Band 4:\n HE Iftypes: managed\n * 5955.0 MHz [1] (disabled)\n"
+	for _, tc := range []struct {
+		name, phy string
+		want      bool
+	}{
+		{"disabled channels", "Wiphy phy0\nBand 4:\n HE Iftypes: AP\n * 5955.0 MHz [1] (disabled)", true},
+		{"shared phy", five + "Band 4:\n EHT Iftypes: managed, AP, P2P-GO\n * 6115 MHz [33]", true},
+		{"dual band", five + "Band 1:\n HE Iftypes: AP\n * 2412 MHz [1]", false},
+		{"client only", five + six, false},
+		{"different phys", five + "Wiphy phy0\n" + six, false},
+		{"malformed", five + " * 6135x MHz [37]", false},
+		{"60 GHz", five + " * 60480 MHz [2]", false},
+		{"no data", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := localRun("iw() { cat; }\n"+wifi6eProbe, []byte(tc.phy))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := Parse(Scrub(append([]byte("=== board\n{}\n"), out...)), time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.WiFi6E != tc.want {
+				t.Errorf("WiFi6E = %t, probe output %q", s.WiFi6E, out)
+			}
+		})
+	}
+}
+
 // network.wireless status gives every radio its band and wifi-device: a
 // 5 GHz interface waiting on DFS (frequency 0) stays 5 GHz, and a radio with
 // no interface up is still reported.

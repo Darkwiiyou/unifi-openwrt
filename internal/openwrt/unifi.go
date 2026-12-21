@@ -54,6 +54,9 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 			"mem_buffer": s.MemBuf,
 		},
 	}
+	if s.WiFi6E {
+		m["support_wifi6e"] = true
+	}
 	if s.Gateway != "" {
 		m["gateway_ip"] = s.Gateway
 	}
