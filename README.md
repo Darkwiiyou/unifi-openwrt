@@ -135,6 +135,7 @@ has the row to copy and what each cell needs.
 | [Cisco Meraki MR42](https://openwrt.org/toh/meraki/mr42) | Qualcomm IPQ8068, QCA9992 and QCA9889 (`ath10k`), Wi-Fi 5 | Snapshot | UAP-AC-Pro (`U7PG2`) | Network 11.0.104 on a UDR7 (UniFi OS 6.0.19) | By [@luciust](https://github.com/luciust): Adoption, three WLANs on 2.4 and 5 GHz, client roaming. VLANs not yet tested |
 | [Cisco Meraki MR52](https://openwrt.org/toh/meraki/mr52) | Qualcomm IPQ8068, QCA9984 (`ath10k`), Wi-Fi 5 | 25.12.6 | UAP-AC-HD (`U7HD`) | Not reported | By [@Firefishy](https://github.com/Firefishy): Wired. Adoption, and both Ethernet ports reported with link speed. The controller still showed "Poor Ethernet Link Speed" (open) |
 | [TP-Link Deco M5](https://forum.openwrt.org/t/ipq4019-adding-support-for-tp-link-deco-m5/85061) | Qualcomm IPQ4019 (`ath10k`), Wi-Fi 5 | Snapshot | UAP-AC-HD (`U7HD`) | Network 10.6.109 on UniFi OS Server 5.1.42 | By [@krystofkrticka](https://github.com/krystofkrticka): Package install, adoption, a WLAN on the default network on 2.4 and 5 GHz, with the cable in the LAN port, client roaming. VLANs not yet tested |
+| [Linksys MX8500](https://openwrt.org/toh/linksys/mx8500) | Qualcomm IPQ8072A (`ath11k`), Wi-Fi 6E | 25.12.7 | U6 Enterprise (`U6ENT`) | Network 11.1.61 on a UDM Pro | By [@Darkwiiyou](https://github.com/Darkwiiyou): Several units adopted on 0.4.0. 6 GHz became configurable in UniFi with the Wi-Fi 6E fix, tested on one unit in log-only mode |
 
 ## What works
 
@@ -152,7 +153,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Wi-Fi experience (satisfaction) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Partial: PHY-rate and retry sub-scores, as the firmware computes them ([details](docs/internals.md#unifi-ap-satisfaction--wifi-experience-score-how-it-is-computed)) |
 | Ethernet ports in the device panel | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (Port Manager; an AC Pro has no port squares) |
 | Wired clients on the AP's LAN ports | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; tested by [@dohun0310](https://github.com/dohun0310) on the Linksys LN1301, not on the OnHub; in-wall models only (U6-IW and the others with the `ACCESS_POINT_SWITCH` feature). On a `swconfig` switch each jack is reported with its link, speed, counters and clients, by [@mucnet](https://github.com/mucnet) on a TP-Link Archer C7 v5 |
-| Radios: Channel, width, transmit power, country | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. Power as Auto, High or Custom; Medium and Low are the maximum minus 6 and 12 dB (Ubiquiti does not publish its values). By [@Lukas-Heiligenbrunner](https://github.com/Lukas-Heiligenbrunner); Medium and Low were not tested on the OnHub. On Auto, 2.4 GHz is kept to channels 1, 6 and 11, and a radio that hostapd leaves without a channel gets one from the daemon |
+| Radios: Channel, width, transmit power, country | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. Power as Auto, High or Custom; Medium and Low are the maximum minus 6 and 12 dB (Ubiquiti does not publish its values). By [@Lukas-Heiligenbrunner](https://github.com/Lukas-Heiligenbrunner); Medium and Low were not tested on the OnHub. On Auto, 2.4 GHz is kept to channels 1, 6 and 11, and a radio that hostapd leaves without a channel gets one from the daemon. An AP with a 6 GHz radio reports Wi-Fi 6E support, so UniFi offers the 6 GHz settings, by [@Darkwiiyou](https://github.com/Darkwiiyou) |
 | Indoor / Outdoor | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (Country IE environment) |
 | Minimum RSSI, load balancing (max clients) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | WLANs: SSID, password, WPA2, WPA3, WPA2/WPA3, PMF, hidden, client isolation, U-APSD, DTIM | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (WPA3-only untested live) |
@@ -386,6 +387,9 @@ Contributors:
 - [@mucnet](https://github.com/mucnet): The Ethernet jacks of `swconfig`
   switches (link, speed, counters, wired clients, LLDP neighbour), tested on
   a TP-Link Archer C7 v5.
+- [@Darkwiiyou](https://github.com/Darkwiiyou): Found and fixed the missing
+  Wi-Fi 6E capability that made UniFi prohibit 6 GHz. Tested on Linksys
+  MX8500.
 
 Similar projects:
 
