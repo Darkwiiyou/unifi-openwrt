@@ -3,13 +3,79 @@
 package main
 
 import (
+	"encoding/json"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/antoniocosta/unifi-openwrt/internal/device"
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
+	"github.com/antoniocosta/unifi-openwrt/internal/models"
+	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 )
+
+// The same U6ENT profile can run on dual-band and tri-band APs. Only
+// support_wifi6e should differ when the PHY reports 6 GHz AP support.
+func TestWiFi6EInform(t *testing.T) {
+	model, _ := models.Lookup("U6ENT")
+	p := models.Profile(model)
+	x := device.Session{S: device.NewState("http://192.0.2.1:8080/inform"),
+		Dev:      inform.Device{Model: p.Model, MAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}},
+		WifiCaps: int(p.WifiCaps)}
+	x.S.Adopted = true
+	caps := map[string]openwrt.RadioCaps{"6e": {RadioCaps: p.Radios["6e"].RadioCaps}}
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name, data string
+		rows, off  int
+	}{
+		{"live", `=== iface phy7-ap0 phy7
+{"mode":"Master","channel":37,"frequency":6135,"htmode":"HE160","txpower":18}
+=== assoc phy7-ap0
+{"results":[]}`, 1, 0},
+		{"idle", `=== wstatus
+{"radio0":{"config":{"band":"6g","htmode":"HE80"}}}`, 1, 0},
+		{"disabled", `=== wstatus
+{"radio0":{"disabled":true,"config":{"band":"6g"}}}`, 0, 1},
+		{"dual band", `=== wstatus
+{"radio0":{"config":{"band":"2g"}},"radio1":{"config":{"band":"5g","htmode":"HE160"}}}`, 2, 0},
+		{"bad status", "=== wstatus\n{", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := func(probe string) map[string]any {
+				t.Helper()
+				s, err := openwrt.Parse([]byte("=== board\n{}\n"+probe+tc.data), now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(s.Radios) != tc.rows || len(s.OffRadios) != tc.off {
+					t.Fatalf("got %d radios, %d disabled", len(s.Radios), len(s.OffRadios))
+				}
+				x.Extra = func() map[string]any { return s.Fields(nil, openwrt.CfgInfo{}, caps) }
+				b, err := x.Payload(now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m map[string]any
+				if err := json.Unmarshal(b, &m); err != nil {
+					t.Fatal(err)
+				}
+				return m
+			}
+			want := payload("")
+			if _, ok := want["support_wifi6e"]; ok {
+				t.Fatal("claimed Wi-Fi 6E without PHY evidence")
+			}
+			want["support_wifi6e"] = true
+			got := payload("=== wifi6e\n1\n")
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("expected only support_wifi6e to change, got support_wifi6e=%v", got["support_wifi6e"])
+			}
+		})
+	}
+}
 
 // After a restart the daemon must start even when the AP cannot resolve
 // the inform host (.invalid never resolves): it uses the learned address.
