@@ -557,3 +557,54 @@ func TestForce11k(t *testing.T) {
 		}
 	}
 }
+
+// The shell Wi-Fi scripts cut a hostapd_bss_options entry at every space,
+// and hostapd refuses a config with the leftover word as a line.
+func TestSplitBSSOptions(t *testing.T) {
+	const ap0, plain = "wireless.ap0.hostapd_bss_options", "wireless.unifi_radio0_2.hostapd_bss_options"
+	for _, tc := range []struct {
+		name          string
+		split, ft     bool
+		stale         string
+		mixed, wpa2   string // the op on each WLAN: "" (none), "delete", or the entry
+		wantNoteOnAP0 bool
+	}{
+		{"whole entries, mixed", false, false, "", "wpa_key_mgmt=SAE WPA-PSK", "wpa_key_mgmt=WPA-PSK", false},
+		{"whole entries, mixed with 802.11r", false, true, "", "wpa_key_mgmt=SAE FT-SAE WPA-PSK FT-PSK", "wpa_key_mgmt=WPA-PSK", false},
+		{"split, mixed", true, false, "", "", "wpa_key_mgmt=WPA-PSK", true},
+		{"split, mixed with 802.11r", true, true, "", "", "wpa_key_mgmt=WPA-PSK", true},
+		{"split, an entry from an older version is removed", true, false, "wpa_key_mgmt=SAE WPA-PSK", "delete", "wpa_key_mgmt=WPA-PSK", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg
+			if tc.ft {
+				c += "aaa.1.ft.status=enabled\n"
+			}
+			u := ParseUCI(cur)
+			if tc.stale != "" {
+				u[ap0] = tc.stale
+			}
+			r := Plan(ParseCfg(c), u, Features{R: true, SplitBSSOptions: tc.split})
+			got := map[string]string{}
+			for _, op := range r.Ops {
+				if op.Key == ap0 || op.Key == plain {
+					if op.Del {
+						got[op.Key] = "delete"
+					} else {
+						got[op.Key] = strings.Join(op.List, "|")
+					}
+				}
+			}
+			if got[ap0] != tc.mixed || got[plain] != tc.wpa2 {
+				t.Errorf("mixed WLAN %q (want %q), WPA2 WLAN %q (want %q)", got[ap0], tc.mixed, got[plain], tc.wpa2)
+			}
+			note := false
+			for _, n := range r.Notes {
+				note = note || strings.HasPrefix(n, "ap0: key management left to OpenWrt")
+			}
+			if note != tc.wantNoteOnAP0 {
+				t.Errorf("note on ap0: %v, want %v (%q)", note, tc.wantNoteOnAP0, r.Notes)
+			}
+		})
+	}
+}

@@ -156,6 +156,10 @@ type Features struct {
 	// type off too (openwrt.SiblingFT says why). Used only with FTRelay:
 	// without it this AP is in a mobility domain of its own.
 	NoFTPSK, NoFTSAE map[string]bool
+	// SplitBSSOptions: The AP's Wi-Fi scripts cut a hostapd_bss_options
+	// entry at every space (the shell scripts, OpenWrt up to 24.10), so an
+	// entry may hold one word only.
+	SplitBSSOptions bool
 }
 
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
@@ -406,7 +410,14 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			}
 		}
 		if km := keyMgmt(cfg, a, enc, want["ieee80211r"] == "1", noFT); km != "" {
-			bssOpts = []string{"wpa_key_mgmt=" + km}
+			if f.SplitBSSOptions && strings.Contains(km, " ") {
+				// The second word would become a config line of its own,
+				// and hostapd then refuses the whole radio. No override
+				// (a stale one is removed below): OpenWrt's own list works.
+				r.Notes = append(r.Notes, fmt.Sprintf("%s: key management left to OpenWrt (this OpenWrt version cannot take %q)", ifs, km))
+			} else {
+				bssOpts = []string{"wpa_key_mgmt=" + km}
+			}
 		}
 		if !listEq(cur[k+"hostapd_bss_options"], bssOpts) {
 			if len(bssOpts) == 0 {

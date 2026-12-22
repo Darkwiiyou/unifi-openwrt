@@ -537,10 +537,17 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // only compiled in with CONFIG_WNM_AP). bss_transition must be a whole
 // string: a wpad without WNM still holds "bss_transition_request" and
 // friends, and hostapd then rejects the bss_transition line.
+//
+// split-bss: The shell Wi-Fi scripts (OpenWrt up to 24.10) loop over
+// hostapd_bss_options with "for val in $opts", which cuts an entry at every
+// space. The ucode scripts (25.12) keep an entry whole. 25.12 still ships
+// the shell hostapd.sh, so the test is that mac80211.sh loads it.
 const featureScript = `b=$(readlink -f "$(command -v hostapd)"); [ -n "$b" ] || exit 0
 hostapd -v11r >/dev/null 2>&1 && echo 11r
 grep -q -a rrm_neighbor_report "$b" && echo 11k
 tr '\0' '\n' < "$b" | grep -qx bss_transition && echo 11v
+grep -qs 'netifd/hostapd\.sh' /lib/netifd/wireless/mac80211.sh &&
+	grep -sA1 'json_get_values opts hostapd_bss_options' /lib/netifd/hostapd.sh | grep -q 'for val in \$opts' && echo split-bss
 true`
 
 // Features reports what the AP's hostapd supports, plus its radios.
@@ -550,7 +557,7 @@ func (cl *Client) Features() translate.Features {
 	for _, l := range strings.Fields(string(out)) {
 		has[l] = true
 	}
-	f := translate.Features{K: has["11k"], V: has["11v"], R: has["11r"]}
+	f := translate.Features{K: has["11k"], V: has["11v"], R: has["11r"], SplitBSSOptions: has["split-bss"]}
 	if snap, err := cl.Collect(); err == nil {
 		f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
 	}
