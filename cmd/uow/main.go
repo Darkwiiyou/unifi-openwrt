@@ -63,6 +63,7 @@ func main() {
 	}
 	informURL := flag.String("url", "http://192.168.1.1:8080/inform", "controller inform URL (IP literal host)")
 	console := flag.String("console", "192.168.1.1", "console host for read-only health checks")
+	consoleCA := flag.String("console-ca", "", "PEM CA bundle for console health checks (empty = system roots)")
 	macStr := flag.String("mac", "02:6f:77:72:74:01", "device MAC: made-up (02:...) without -ap; with -ap it must equal the AP's br-lan MAC")
 	apAddr := flag.String("ap", "", "real OpenWrt AP to report (ssh host:port); empty = made-up device")
 	apUser := flag.String("ap-user", "root", "ssh user on the AP")
@@ -359,7 +360,10 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		api = unifiapi.New(*console, "default", key)
+		api, err = unifiapi.New(*console, "default", key, *consoleCA)
+		if err != nil {
+			log.Fatal(err)
+		}
 		base, err = api.Health()
 		if err != nil {
 			log.Fatalf("health check failed, not starting: %v", err)

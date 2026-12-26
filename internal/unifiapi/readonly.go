@@ -8,6 +8,7 @@ package unifiapi
 import (
 	"bufio"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,16 +54,35 @@ func KeyFromSecrets() (string, error) {
 	return "", fmt.Errorf("UNIFI_API_KEY not found in %s", path)
 }
 
-func New(consoleHost, site, key string) *Client {
+// New returns a client that verifies the console's certificate and hostname.
+// caFile, when set, is a PEM bundle used instead of the system certificate
+// roots (for a console using a private CA).
+func New(consoleHost, site, key, caFile string) (*Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read console CA bundle: %w", err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("console CA bundle %s contains no certificates", caFile)
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	}
 	return &Client{
 		base: "https://" + consoleHost + "/proxy/network/api/s/" + site,
 		key:  key,
 		http: &http.Client{
-			Timeout: 10 * time.Second,
-			// The console uses a self-signed certificate on the LAN.
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+			Timeout:   10 * time.Second,
+			Transport: transport,
+			// A redirect must not carry the API key to another origin or
+			// downgrade the request to plaintext HTTP.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
-	}
+	}, nil
 }
 
 // get is the only request this package can make.
