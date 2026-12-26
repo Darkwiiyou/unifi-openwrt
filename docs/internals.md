@@ -98,11 +98,14 @@ Network 10.6 uses two paths; handle both.
    `rsa-sha2-256`, `ssh-rsa`). unifi-openwrt runs a minimal SSH responder
    (`internal/device/sshadopt.go`, default port 2222) that accepts this one
    command and nothing else. If the login fails the device lands in
-   "adoption failed" and only Remove helps. The responder accepts
-   connections only from the controller: The host of the configured inform
-   URL, the host the device informs to now (the controller can move the
-   inform URL at runtime; a host name is looked up), the address in
-   `option console` and the AP's own address. Any other source is refused.
+   "adoption failed" and only Remove helps. The responder runs only while
+   the AP is factory-pending (not adopted and still holding the factory key),
+   and its first `set-adopt` closes that window. It is not started from
+   persisted adopted state. While pending, connections are limited to the
+   controller: The host of the configured inform URL, the host the device
+   informs to now (the controller can move the inform URL at runtime; a host
+   name is looked up), the address in `option console` and the AP's own
+   address. Any other source is refused.
 2. **Inform reply.** A `setparam` whose `mgmt_cfg` holds `authkey=` and
    `use_aes_gcm=true`. Accept a new key from `mgmt_cfg` only while still on
    the factory key (otherwise a device can get stuck re-adopting).
@@ -159,11 +162,12 @@ subnet, or only from the addresses and networks in `discovery_from`
 (`device.GuestGate`). Any of them can adopt the AP, as with a factory new
 UniFi AP. What limits that:
 
-- The window is 15 minutes after the service starts or after the AP is
-  removed in the UniFi, never while the AP is adopted. It is measured on the
-  monotonic clock, so a step of the wall clock (no RTC, NTP after boot)
-  neither closes nor extends it. A restart of the service opens a new window
-  while the AP is not adopted.
+- The window is 15 minutes after the service starts, never while the AP is
+  adopted. It is measured on the monotonic clock, so a step of the wall clock
+  (no RTC, NTP after boot) neither closes nor extends it. Removing the AP in
+  UniFi sends an authenticated `setdefault`; the packaged daemon then exits
+  and procd restarts it in factory-pending state. A local state reset and
+  service restart does the same.
 - The first `set-adopt` closes the window at once, whoever sends it. Such a
   connection is checked again for each command, because it can be held open:
   A later `set-adopt` on it is refused.

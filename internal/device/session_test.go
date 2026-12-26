@@ -172,9 +172,26 @@ func TestStateRoundTrip(t *testing.T) {
 func TestApplyAdoptAndSSHPort(t *testing.T) {
 	x := newSession(t)
 	x.SSHPort = 2222
-	x.ApplyAdopt(AdoptRequest{URL: "http://192.168.1.1:8080/inform", Key: newKey})
+	if !x.SSHAdoptionPending() {
+		t.Fatal("new session is not pending SSH adoption")
+	}
+	o := x.ApplyAdopt(AdoptRequest{URL: "http://192.168.1.1:8080/inform", Key: newKey})
 	if !x.S.Adopted || x.S.Key != newKey {
 		t.Fatalf("%+v", x.S)
+	}
+	if !o.Changed || x.SSHAdoptionPending() {
+		t.Fatalf("first adoption outcome %+v, pending=%v", o, x.SSHAdoptionPending())
+	}
+	wantURL, wantKey := x.S.InformURL, x.S.Key
+	o = x.ApplyAdopt(AdoptRequest{URL: "http://192.0.2.2:8080/inform", Key: "b077b077b077b077b077b077b077b077"})
+	if o.Changed || x.S.InformURL != wantURL || x.S.Key != wantKey {
+		t.Fatalf("replacement adoption changed state: outcome=%+v state=%+v", o, x.S)
+	}
+	// Do not trust an inconsistent state file that still has a non-default
+	// key but lost its Adopted flag.
+	x.S.Adopted = false
+	if x.SSHAdoptionPending() || x.ApplyAdopt(AdoptRequest{Key: "b077b077b077b077b077b077b077b077"}).Changed {
+		t.Fatal("non-default key was treated as factory-pending state")
 	}
 	js, _ := x.Payload(time.Now())
 	var m map[string]any
@@ -186,10 +203,17 @@ func TestApplyAdoptAndSSHPort(t *testing.T) {
 
 func TestSetAdoptParse(t *testing.T) {
 	s := &SSHAdopt{Requests: make(chan AdoptRequest, 1)}
+	s.accepting.Store(true)
 	s.command("/usr/bin/syswrapper.sh set-adopt http://192.168.1.1:8080/inform "+newKey, "192.168.1.1", false)
 	r := <-s.Requests
 	if r.URL != "http://192.168.1.1:8080/inform" || r.Key != newKey || r.Peer != "192.168.1.1" {
 		t.Fatalf("%+v", r)
+	}
+	s.command("/usr/bin/syswrapper.sh set-adopt http://192.0.2.2:8080/inform b077b077b077b077b077b077b077b077", "192.168.1.1", false)
+	select {
+	case r := <-s.Requests:
+		t.Fatalf("second set-adopt was accepted: %+v", r)
+	default:
 	}
 }
 

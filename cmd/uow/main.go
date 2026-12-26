@@ -292,6 +292,7 @@ func main() {
 		}
 	}
 	var adoptReqs chan device.AdoptRequest
+	var sshAdopt *device.SSHAdopt
 	var liveInformURL atomic.Value // string: x.S.InformURL for the SSH goroutine
 	liveInformURL.Store(x.S.InformURL)
 	var disc *discoverer
@@ -307,7 +308,7 @@ func main() {
 			disc = newDiscoverer(*discoveryFrom, lanAddr("br-lan", snap.IP, snap.Netmask), x.S.Adopted)
 		}
 	}
-	if *sshListen != "" {
+	if *sshListen != "" && x.SSHAdoptionPending() {
 		_, port, err := net.SplitHostPort(*sshListen)
 		if err != nil {
 			log.Fatal(err)
@@ -326,20 +327,20 @@ func main() {
 		// state keeps it): the session's current inform host is allowed too,
 		// a name looked up as for inform_ip (liveInformURL is kept current
 		// by the main loop).
-		sa := &device.SSHAdopt{Listen: *sshListen, AllowFrom: allow,
+		sshAdopt = &device.SSHAdopt{Listen: *sshListen, AllowFrom: allow,
 			AllowFunc: func(host string) bool {
 				ip, err := inform.InformIP(liveInformURL.Load().(string))
 				return err == nil && sameAddr(ip, host)
 			},
 			HostKey: filepath.Join(*stateDir, "ssh_host_ed25519.pem"), Requests: make(chan device.AdoptRequest, 4)}
 		if disc != nil {
-			sa.Guests = disc // not a nil pointer in the interface
+			sshAdopt.Guests = disc // not a nil pointer in the interface
 		}
-		if err := sa.Start(); err != nil {
+		if err := sshAdopt.Start(); err != nil {
 			log.Fatalf("ssh-adopt: %v", err)
 		}
-		defer sa.Close()
-		adoptReqs = sa.Requests
+		defer sshAdopt.Close()
+		adoptReqs = sshAdopt.Requests
 		log.Printf("ssh-adopt listening on %s (only from %v + current inform host), reported as sshd_port=%d", *sshListen, allow, x.SSHPort)
 		if disc != nil {
 			go disc.run(discovery.Announcement{MAC: mac, IP: net.ParseIP(snap.IP), Hostname: *hostname,
@@ -411,6 +412,11 @@ func main() {
 		liveInformURL.Store(x.S.InformURL)
 		disc.observe(x.S.Adopted)
 		next, ok := informOnce(x, client, statePath)
+		if sshAdopt != nil && !x.SSHAdoptionPending() {
+			sshAdopt.Close()
+			sshAdopt = nil
+			x.SSHPort = 0
+		}
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
 			if updateFTPeers(scans.siblingFT()) {
@@ -543,10 +549,17 @@ func main() {
 			for _, e := range o.Events {
 				log.Print(e)
 			}
-			if err := x.S.Save(statePath); err != nil {
-				log.Printf("saving state: %v", err)
+			if o.Changed {
+				if err := x.S.Save(statePath); err != nil {
+					log.Printf("saving state: %v", err)
+				}
 			}
 			time.Sleep(time.Second) // let the console finish its SSH job first
+			if sshAdopt != nil && !x.SSHAdoptionPending() {
+				sshAdopt.Close()
+				sshAdopt = nil
+				x.SSHPort = 0
+			}
 		case <-time.After(wait):
 		}
 	}

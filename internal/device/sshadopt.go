@@ -27,8 +27,10 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/antoniocosta/unifi-openwrt/internal/inform"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -52,6 +54,9 @@ type SSHAdopt struct {
 	mu     sync.Mutex
 	ln     net.Listener
 	guests int // open guest connections
+	// accepting is consumed by the first set-adopt. Source-address checks
+	// only narrow who can use this factory-pending adoption window.
+	accepting atomic.Bool
 }
 
 // GuestGate lets hosts that the AP does not know as its controller adopt it
@@ -89,8 +94,12 @@ func (s *SSHAdopt) Start() error {
 	}
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+			if !s.accepting.Load() {
+				return nil, errors.New("SSH adoption is closed")
+			}
 			// Any password: the console uses the factory login (ubnt) or the
-			// site's device password. The source IP is already restricted.
+			// site's device password. This is accepted only while the AP has
+			// no adoption key; the source IP is an additional restriction.
 			log.Printf("ssh-adopt: login user=%q from %s", c.User(), c.RemoteAddr())
 			return nil, nil
 		},
@@ -102,6 +111,7 @@ func (s *SSHAdopt) Start() error {
 	if err != nil {
 		return err
 	}
+	s.accepting.Store(true)
 	s.mu.Lock()
 	s.ln = ln
 	s.mu.Unlock()
@@ -113,6 +123,10 @@ func (s *SSHAdopt) Start() error {
 					log.Printf("ssh-adopt: accept: %v", err)
 				}
 				return
+			}
+			if !s.accepting.Load() {
+				c.Close()
+				continue
 			}
 			host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
 			guest := false
@@ -140,6 +154,7 @@ func (s *SSHAdopt) allowed(host string) bool {
 }
 
 func (s *SSHAdopt) Close() {
+	s.accepting.Store(false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ln != nil {
@@ -214,6 +229,10 @@ func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, 
 
 func (s *SSHAdopt) command(cmd, peer string, guest bool) {
 	if m := setAdoptRE.FindStringSubmatch(cmd); m != nil {
+		if !s.accepting.Load() {
+			log.Printf("ssh-adopt: set-adopt from %s refused (the AP is not pending adoption)", peer)
+			return
+		}
 		// Every set-adopt ends the guests' window. A guest's own set-adopt
 		// counts only when the window was still open: A connection held
 		// open from before must not replace the adoption.
@@ -221,14 +240,18 @@ func (s *SSHAdopt) command(cmd, peer string, guest bool) {
 			log.Printf("ssh-adopt: set-adopt from %s refused (the AP no longer takes adoptions from the LAN)", peer)
 			return
 		}
+		if !s.accepting.CompareAndSwap(true, false) {
+			log.Printf("ssh-adopt: set-adopt from %s refused (another adoption is already being applied)", peer)
+			return
+		}
 		log.Printf("ssh-adopt: set-adopt url=%s key=<masked> from %s", m[1], peer)
 		s.Requests <- AdoptRequest{URL: m[1], Key: strings.ToLower(m[2]), Peer: peer}
 		return
 	}
 	if m := setInfRE.FindStringSubmatch(cmd); m != nil {
-		if guest {
+		if guest || !s.accepting.Load() {
 			// set-inform would make the guest the inform host for good
-			log.Printf("ssh-adopt: set-inform from %s refused (only set-adopt is taken from the LAN)", peer)
+			log.Printf("ssh-adopt: set-inform from %s refused (the AP is not pending adoption from this host)", peer)
 			return
 		}
 		log.Printf("ssh-adopt: set-inform url=%s", m[1])
@@ -270,8 +293,18 @@ func loadOrCreateHostKey(path string) (ssh.Signer, error) {
 	return ssh.ParsePrivateKey(b)
 }
 
+// SSHAdoptionPending reports whether SSH may establish the device's first
+// controller identity. A non-default key is treated as adopted even if a
+// damaged or legacy state file has an inconsistent Adopted flag.
+func (x *Session) SSHAdoptionPending() bool {
+	return !x.S.Adopted && x.S.Key == inform.DefaultKeyHex
+}
+
 // ApplyAdopt stores a set-adopt/set-inform request in the session.
 func (x *Session) ApplyAdopt(r AdoptRequest) Outcome {
+	if !x.SSHAdoptionPending() {
+		return Outcome{Events: []string{"ssh-adopt: request refused (the AP is not in factory-pending state)"}}
+	}
 	o := Outcome{Changed: true, Immediate: true}
 	if r.URL != "" {
 		x.setInformURL(r.URL, r.Peer)
