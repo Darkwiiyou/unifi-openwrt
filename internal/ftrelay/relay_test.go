@@ -302,3 +302,51 @@ func TestBridgeVLANBody(t *testing.T) {
 		t.Errorf("vid = %d, want 1", got)
 	}
 }
+
+// Exercise ordering and scope entirely in memory, with the normal wire format.
+func TestRoamAssociationOrder(t *testing.T) {
+	now := time.Unix(1800000000, 750000000)
+	client := mac(t, "02:00:00:00:00:01")
+	peer := mac(t, "02:00:00:00:00:02")
+	for _, tc := range []struct {
+		name, iface string
+		join, move  time.Duration
+	}{
+		{"same second", "phy0-ap0", -500 * time.Millisecond, 0},
+		{"earlier", "phy0-ap0", 0, -time.Second},
+		{"future", "phy0-ap0", -time.Second, time.Second},
+		{"different bridge", "phy0-ap1", -time.Second, 0},
+		{"different domain", "phy0-ap2", -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := testRelay(t)
+			b := r.bss[0]
+			r.bss = append(r.bss, BSS{Iface: "phy0-ap2", Bridge: b.Bridge, BSSID: MAC{2, 0, 0, 0, 0, 4}, WLAN: [2]byte{9, 9}, Key: b.Key})
+			r.joined(tc.iface, client, now.Add(tc.join))
+			p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now.Add(tc.move)}).Bytes(b.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.roamed(r.local(b.Bridge), p, now)
+			if r.seen[client].iface != tc.iface {
+				t.Fatal("local association removed")
+			}
+		})
+	}
+	r, _ := testRelay(t)
+	b := r.bss[0]
+	r.joined(b.Iface, client, now.Add(-time.Second))
+	p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now}).Bytes(b.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.roamed(r.local(b.Bridge), p, now)
+	if _, ok := r.seen[client]; ok {
+		t.Fatal("later move ignored")
+	}
+	r.joined(b.Iface, client, now)
+	r.roamed(r.local(b.Bridge), p, now.Add(time.Second))
+	if r.seen[client].iface != b.Iface {
+		t.Fatal("duplicate removed new association")
+	}
+}

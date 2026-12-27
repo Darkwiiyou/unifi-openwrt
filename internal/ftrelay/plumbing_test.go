@@ -129,7 +129,8 @@ func TestPlumbing(t *testing.T) {
 	}
 
 	// 3. a client joins: the LAN gets the roam announcement
-	now := time.Now()
+	// Model a completed local join one second before the remote move.
+	now := time.Now().Add(-time.Second)
 	r.mu.Lock()
 	r.joined("ap0", client, now)
 	r.mu.Unlock()

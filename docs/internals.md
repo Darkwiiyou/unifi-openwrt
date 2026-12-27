@@ -1334,11 +1334,12 @@ The wlan id is the mobility domain, the key (RFC 3394 key wrap) the WLAN's
 It checks the socket and directory ownership and uses a connected Unix
 datagram socket for each subscription. System log messages cannot trigger
 announcements. The relay tracks up to 2,048 associations and clears the
-BSS's entries on teardown. On a UniFi AP's announcement it removes that client here
-(`del_client`, reason 8), unless the client joined here after the
-announcement's time. An announcement more than 60 s from the AP's clock is
-ignored, on both sides, so the clock matters (see the time row in
-[Mapping](#mapping)).
+BSS's entries on teardown. A roam only removes an association on the
+same bridge, mobility domain and key if the wrapped timestamp is strictly
+newer than the local join. Announcements have one-second resolution.
+An ambiguous same-second move, a future timestamp or a message more
+than 60 seconds old leaves cleanup to hostapd. Keep AP clocks synchronized.
+The sender field alone cannot establish the order of two associations.
 
 ### Tested
 

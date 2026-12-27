@@ -3,6 +3,7 @@
 package ftrelay
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -507,13 +508,28 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 			r.logOnce("roamkey "+sender.String(), "ROAM: an announcement from %s for this WLAN does not decrypt with its 802.11r key", sender)
 			return
 		}
-		if d := now.Sub(ro.Time); d > RoamMaxAge || d < -RoamMaxAge {
+		if d := now.Sub(ro.Time); d > RoamMaxAge || d < 0 {
 			r.logOnce("roamclock", "ROAM: announcement from %s ignored: its time differs from this AP's clock by %s", sender, d.Round(time.Second))
 			return
 		}
 		a, here := r.seen[ro.Client]
-		if !here || a.at.Unix() > ro.Time.Unix() {
-			return // not ours, or it came back after that announcement
+		// Only the wrapped client and whole-second timestamp establish
+		// ordering. A local join generates an announcement in that same
+		// second. Ambiguous ties must keep the local association.
+		if !here || ro.Time.Unix() <= a.at.Unix() {
+			return
+		}
+		// The outer WLAN and sender are hints. Require the association
+		// to belong to this bridge, mobility domain and key.
+		matched := false
+		for _, current := range local {
+			if current.Iface == a.iface && current.WLAN == b.WLAN && bytes.Equal(current.Key, b.Key) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return
 		}
 		delete(r.seen, ro.Client)
 		r.logf("ROAM: %s moved to %s: dropped from %s", ro.Client, sender, a.iface)
