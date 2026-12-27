@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -17,8 +18,11 @@ import (
 )
 
 const (
-	portalConnections = 16
-	portalGuests      = 512
+	portalConnections    = 16
+	portalPerSource      = 2
+	portalOpensPerSecond = 8
+	portalSourceLimit    = 64
+	portalGuests         = 512
 )
 
 // Only the inform loop touches session state or runs nft. Each listener
@@ -77,7 +81,7 @@ func (p *portalService) configure(enabled bool) {
 	p.server = srv
 	log.Printf("PORTAL: redirect endpoint on %s", srv.Addr)
 	go func() {
-		if err := srv.Serve(&portalListener{ln, make(chan struct{}, portalConnections)}); !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(newPortalListener(ln, portalConnections)); !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("PORTAL: %v", err)
 		}
 	}()
@@ -86,7 +90,18 @@ func (p *portalService) configure(enabled bool) {
 // Drop excess connections before net/http allocates a reader and goroutine.
 type portalListener struct {
 	net.Listener
-	slots chan struct{}
+	mu            sync.Mutex
+	active, limit int
+	sources       map[netip.Addr]*portalSource
+}
+
+type portalSource struct {
+	active, opens int
+	window        time.Time
+}
+
+func newPortalListener(ln net.Listener, limit int) *portalListener {
+	return &portalListener{Listener: ln, limit: limit, sources: make(map[netip.Addr]*portalSource)}
 }
 
 type portalConn struct {
@@ -105,13 +120,61 @@ func (l *portalListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		select {
-		case l.slots <- struct{}{}:
-			return &portalConn{c, sync.OnceFunc(func() { <-l.slots })}, nil
-		default:
-			c.Close()
+		if conn := l.admit(c); conn != nil {
+			return conn, nil
 		}
+		c.Close()
 	}
+}
+
+// Charge the TCP peer before reading any headers, regardless of the
+// remote port or whether an IPv4 address arrived on a dual-stack socket.
+func (l *portalListener) admit(c net.Conn) net.Conn {
+	peer, ok := c.RemoteAddr().(*net.TCPAddr)
+	if !ok || peer == nil {
+		return nil
+	}
+	ip := peer.AddrPort().Addr().Unmap().WithZone("")
+	if !ip.IsValid() {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.active >= l.limit {
+		return nil
+	}
+	now := time.Now()
+	src := l.sources[ip]
+	if src == nil {
+		if len(l.sources) >= portalSourceLimit {
+			// There are more records than connection slots. Reuse the
+			// oldest idle record so churn cannot lock out a new client.
+			var oldest netip.Addr
+			for addr, s := range l.sources {
+				if s.active == 0 && (!oldest.IsValid() || s.window.Before(l.sources[oldest].window)) {
+					oldest = addr
+				}
+			}
+			delete(l.sources, oldest)
+		}
+		src = &portalSource{window: now}
+		l.sources[ip] = src
+	}
+	if now.Sub(src.window) >= time.Second {
+		src.window, src.opens = now, 0
+	}
+	if src.active >= portalPerSource || src.opens >= portalOpensPerSecond {
+		return nil
+	}
+	src.active++
+	src.opens++
+	l.active++
+	return &portalConn{c, sync.OnceFunc(func() {
+		l.mu.Lock()
+		l.active--
+		src.active--
+		l.mu.Unlock()
+	})}
 }
 
 func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {

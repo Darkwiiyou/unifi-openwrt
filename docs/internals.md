@@ -1146,7 +1146,10 @@ address, not the AP's. So the AP intercepts guests' TCP 8882 whatever the
 destination and answers it on its own `:8882` (`-portal-listen`).
 
 The listener runs only for an adopted AP applying portal policy on an active
-guest interface. It limits concurrent connections to 16, disables keep-alive,
+guest interface. The listener allows 16 concurrent connections in total,
+two per source IP and eight opens per source per one-second window. It
+tracks up to 64 sources and evicts the oldest idle record when full.
+Clients behind one NAT share a quota. The listener disables keep-alive,
 sets read and write deadlines, and accepts GET requests with a request target
 up to 8 KiB and cookie up to 4096 bytes. The inform loop processes up to four
 queued requests, skips repeated grants, and limits new grants to five per

@@ -92,7 +92,7 @@ func TestPortalConnectionCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	l := &portalListener{ln, make(chan struct{}, 1)}
+	l := newPortalListener(ln, 1)
 	dial := func() net.Conn {
 		c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
 		if err != nil {
