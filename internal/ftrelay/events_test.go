@@ -63,29 +63,42 @@ func TestStationMonitor(t *testing.T) {
 	r.HostapdDir = t.TempDir()
 	iface := r.bss[0].Iface
 	path := filepath.Join(r.HostapdDir, iface)
-	s, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Net: "unixgram", Name: path})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	s.SetDeadline(time.Now().Add(3 * time.Second))
-	r.mu.Lock()
-	r.syncMonitors()
-	r.mu.Unlock()
 	defer r.Close()
-
-	var buf [64]byte
-	n, addr, err := s.ReadFromUnix(buf[:])
-	if err != nil || string(buf[:n]) != "ATTACH" {
-		t.Fatalf("want ATTACH: got %q (%v)", buf[:n], err)
+	sync := func() {
+		t.Helper()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.syncMonitors()
 	}
+	listen := func() *net.UnixConn {
+		t.Helper()
+		s, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Net: "unixgram", Name: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	expect := func(s *net.UnixConn, want string) *net.UnixAddr {
+		t.Helper()
+		s.SetReadDeadline(time.Now().Add(3 * time.Second))
+		var buf [64]byte
+		n, addr, err := s.ReadFromUnix(buf[:])
+		if err != nil || string(buf[:n]) != want {
+			t.Fatalf("want %s: got %q (%v)", want, buf[:n], err)
+		}
+		return addr
+	}
+	s := listen()
+	sync()
+	addr := expect(s, "ATTACH")
 	send := func(event string) {
 		t.Helper()
 		if _, err := s.WriteToUnix([]byte(event), addr); err != nil {
 			t.Fatal(err)
 		}
 	}
-	client := mac(t, "02:33:33:33:33:01")
+	client := mac(t, "02:00:00:00:00:01")
 	check := func(want bool) {
 		t.Helper()
 		deadline := time.Now().Add(time.Second)
@@ -109,11 +122,11 @@ func TestStationMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if _, err := other.WriteToUnix([]byte("<3>AP-STA-CONNECTED 02:33:33:33:33:02"), addr); err == nil {
+	if _, err := other.WriteToUnix([]byte("<3>AP-STA-CONNECTED 02:00:00:00:00:02"), addr); err == nil {
 		t.Error("unrelated socket could send station events")
 	}
-	send("daemon.notice hostapd: phy0-ap0: AP-STA-CONNECTED 02:33:33:33:33:02")
-	send("<3>AP-STA-CONNECTED 02:33:33:33:33:02 " + strings.Repeat("x", 3000))
+	send("daemon.notice hostapd: phy0-ap0: AP-STA-CONNECTED 02:00:00:00:00:02")
+	send("<3>AP-STA-CONNECTED 02:00:00:00:00:02 " + strings.Repeat("x", 3000))
 	send("<3>AP-STA-CONNECTED " + client.String())
 	check(true)
 	send("<3>AP-STA-DISCONNECTED " + client.String())
@@ -121,18 +134,39 @@ func TestStationMonitor(t *testing.T) {
 	send("<3>AP-STA-CONNECTED " + client.String())
 	check(true)
 
-	// A disappeared socket invalidates the BSS's last associations.
+	// hostapd can replace its control socket between syncs. We must
+	// forget the old association and receive events from the new socket.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	previous := s
+	s = listen()
+	sync()
+	expect(previous, "DETACH")
+	check(false)
+	addr = expect(s, "ATTACH")
+	send("OK\n")
+	send("<3>AP-STA-CONNECTED " + client.String())
+	check(true)
+
+	// A key change on the same socket starts a new subscription too.
 	r.mu.Lock()
+	r.bss[0].Key = make([]byte, 16)
 	r.syncMonitors()
 	r.mu.Unlock()
+	expect(s, "DETACH")
 	check(false)
-	n, _, err = s.ReadFromUnix(buf[:])
-	if err != nil || string(buf[:n]) != "DETACH" {
-		t.Fatalf("want DETACH: got %q (%v)", buf[:n], err)
+	addr = expect(s, "ATTACH")
+	send("OK\n")
+	send("<3>AP-STA-CONNECTED " + client.String())
+	check(true)
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
 	}
+	sync()
+	check(false)
+	expect(s, "DETACH")
 }
 
 func TestBoundedAssociations(t *testing.T) {
