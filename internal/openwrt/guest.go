@@ -30,12 +30,9 @@ func (s *Snapshot) IfnamesByDevname(info CfgInfo) map[string]string {
 
 var ifnameOK = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
 
-// guestRuleset renders the nftables bridge table for guest interfaces:
-// EAPOL, ARP, DHCP and DNS (to the LAN's DNS servers only) pass; IPv6 and
-// the restricted ranges (minus pre-allowed) are dropped; the rest (internet)
-// passes. Mirrors the controller's GUESTIN/GUESTOUT ebtables chains, without
-// the captive portal.
-func guestRuleset(ifnames []string, g translate.Guest, dns []string, brMAC string) (string, error) {
+// guestRuleset renders the nftables bridge table for guest interfaces.
+func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLAN) (string, error) {
+	brMAC := lan.mac
 	for _, i := range ifnames {
 		if !ifnameOK.MatchString(i) {
 			return "", fmt.Errorf("bad interface name %q", i)
@@ -109,7 +106,7 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, brMAC strin
 		}
 		return " elements = { " + s + " };"
 	}
-	return fmt.Sprintf(`table bridge unifi_guest
+	rs := fmt.Sprintf(`table bridge unifi_guest
 delete table bridge unifi_guest
 table bridge unifi_guest {
 	set guest_ifs { type ifname;%[1]s }
@@ -117,29 +114,37 @@ table bridge unifi_guest {
 	set pre_allow { type ipv4_addr; flags interval;%[3]s }
 	set dns { type ipv4_addr; flags interval;%[4]s }
 	set authorized { type ether_addr; flags timeout; }
-	chain guest_in {
+%[6]s	chain guest_in {
+		ether type arp jump guest_arp
+		ether type 0x888e accept
+		ether type != ip drop
 		meta mark & 0xc0000000 == 0x40000000 accept
 		meta mark & 0x30000000 == 0x10000000 accept
-		ether type { 0x888e, arp } accept
 		udp sport 68 udp dport 67 accept
 		ip daddr @dns meta l4proto { tcp, udp } th dport 53 accept
-		ether type ip6 drop
 		ip daddr @pre_allow accept
 %[7]s		ip daddr @restricted drop
 %[8]s	}
 	chain guest_out {
-		ether type ip6 drop
+		ether type arp jump guest_arp_out
+		ether type 0x888e accept
+		ether type ip jump guest_destination
+		ether type ip udp sport 67 udp dport 68 accept
+		ether type ip ct state established,related accept
+		drop
 	}
 %[5]s	chain forward_hook { type filter hook forward priority 0; policy accept;
+		iifname @guest_ifs oifname @guest_ifs drop
 		iifname @guest_ifs jump guest_in
 		oifname @guest_ifs jump guest_out
 	}
 	chain input_hook { type filter hook input priority 0; policy accept;
-		iifname @guest_ifs tcp dport 8882 accept
+		iifname @guest_ifs ether type ip tcp dport 8882 accept
 		iifname @guest_ifs jump guest_in
 	}
 }
-`, " elements = { "+strings.Join(q, ", ")+" };", elem(restricted), elem(pre), elem(dnsl), redirect, "", portalAllow, portalTail), nil
+`, " elements = { "+strings.Join(q, ", ")+" };", elem(restricted), elem(pre), elem(dnsl), redirect, lan.arpRules(), portalAllow, portalTail)
+	return lan.retainLeases(rs), nil
 }
 
 // GuestDNSPort is where the AP's guest DNS forwarder listens. It is not
@@ -159,27 +164,11 @@ func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
 	}
 	// the LAN's DNS servers and gateway as the AP learnt them; the bridge
 	// MAC and address (for the DNS redirect)
-	out, err := cl.Run(`sed -n 's/^nameserver \([0-9.]*\)$/\1/p' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null; ip -4 route show default | sed -n 's/^default via \([0-9.]*\).*/\1/p'; echo "mac $(cat /sys/class/net/br-lan/address)"; echo "ip $({ ip -4 addr show br-lan.1 2>/dev/null; ip -4 addr show br-lan; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"`)
+	out, err := cl.Run(guestLANScript)
 	if err != nil {
 		return err
 	}
-	var dns []string
-	var brMAC, brIP string
-	seen := map[string]bool{}
-	for _, l := range strings.Split(string(out), "\n") {
-		f := strings.Fields(l)
-		switch {
-		case len(f) == 2 && f[0] == "mac":
-			brMAC = f[1]
-		case len(f) == 2 && f[0] == "ip":
-			brIP = f[1]
-		case len(f) == 1:
-			if _, err := netip.ParseAddr(f[0]); err == nil && !seen[f[0]] {
-				seen[f[0]] = true
-				dns = append(dns, f[0])
-			}
-		}
-	}
+	lan, dns := parseGuestLAN(string(out))
 	// forwarder: DNS only (no dhcp-range = no DHCP), on the AP's address,
 	// side port, upstream = the LAN's DNS
 	fwd := ""
@@ -187,7 +176,7 @@ func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
 	if g.Portal {
 		portal = portalStart(g.PortalURL)
 	}
-	if _, err := netip.ParseAddr(brIP); err == nil && brMAC != "" {
+	if lan.ip != "" && lan.mac != "" {
 		fwd = fmt.Sprintf(`if ! { [ -f /var/run/unifi-guest-dns.pid ] && kill -0 $(cat /var/run/unifi-guest-dns.pid) 2>/dev/null; }; then
   dnsmasq --conf-file=/dev/null --port=%[1]d --listen-address=%[2]s --bind-interfaces --no-hosts --resolv-file=/tmp/resolv.conf.d/resolv.conf.auto --pid-file=/var/run/unifi-guest-dns.pid --user=dnsmasq --group=dnsmasq --cache-size=150 || exit 3
 fi
@@ -202,11 +191,11 @@ table ip unifi_guest_nat {
 	}
 }
 NAT
-%[4]s`, GuestDNSPort, brIP, PortalPort, portal)
+%[4]s`, GuestDNSPort, lan.ip, PortalPort, portal)
 	} else {
-		brMAC = "" // no forwarder: guests use the LAN's DNS directly
+		lan.mac = "" // no forwarder: guests use the LAN's DNS directly
 	}
-	rs, err := guestRuleset(ifnames, g, dns, brMAC)
+	rs, err := guestRuleset(ifnames, g, dns, lan)
 	if err == nil {
 		err = cl.loadGuestRules("set -e\n"+fwd, rs)
 	}

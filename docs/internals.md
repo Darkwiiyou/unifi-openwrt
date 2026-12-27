@@ -1110,12 +1110,26 @@ a few `iptables.N.cmd` lines, `ipset` (`guest_restricted` = 224.0.0.0/4 and
 the private ranges, `guest_pre_allow`, `guest_authorized_mac`) and
 `redirector` (the portal URL).
 
-unifi-openwrt mirrors this with an nftables **bridge** table `unifi_guest`
-on the guest interfaces (needs `kmod-nft-bridge`): EAPOL/ARP/DHCP pass, DNS
-goes to a separate DNS-only dnsmasq on the AP (port 5300, nothing listens on
-53, so the LAN sees no new DNS server), pre-allowed ranges pass, IPv6 and
-restricted ranges are dropped, the internet passes. Runtime only,
-re-applied after each sync and reboot, removed when no WLAN is a guest WLAN.
+The `unifi_guest` nftables bridge table filters guest interfaces. It
+requires bridge filtering and connection tracking. EAPOL and DHCP pass.
+The AP forwards DNS through a separate dnsmasq on port 5300. Pre-allowed
+ranges pass. IPv6 and restricted destinations are dropped. The bridge
+allows established or related IPv4 return traffic and drops unsolicited
+IPv4. These rules are runtime only and disappear with the last guest WLAN.
+
+Prefer a routed guest VLAN. On the shared `br-lan` bridge the AP needs
+a learned port and neighbor entry for the gateway, which must also serve
+DHCP. A client request and matching gateway ACK establish the MAC and
+IPv4 pair. The ACK must start its options with the DHCP message type.
+A binding lasts at most 24 hours from the last matching ACK. This fixed
+limit can differ from the server's lease time. An identical sync retains
+bindings. A policy change or AP reboot requires a new DHCP exchange.
+Static IPv4 guests on this bridge cannot use this path.
+
+Shared-LAN guest ARP is limited to the AP and gateway. The bridge tracks
+requests for ten seconds and only passes corresponding replies. Tagged
+guest networks on separate `br-uow` bridges use their own DHCP and gateway
+infrastructure. Apply inter-network access rules at their router.
 
 ### Portal
 

@@ -14,30 +14,30 @@ import (
 
 func TestGuestRuleset(t *testing.T) {
 	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}}
-	rs, err := guestRuleset([]string{"phy0-ap2", "phy1-ap2"}, g, []string{"192.168.1.53", "192.168.1.1"}, "08:55:66:77:00:01")
+	rs, err := guestRuleset([]string{"phy0-ap2", "phy1-ap2"}, g, []string{"192.0.2.53", "192.0.2.1"}, guestLAN{mac: "02:00:00:00:00:01"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "192.168.0.0/16, 10.0.0.0/8", "192.168.1.53, 192.168.1.1", "ip daddr @restricted drop", "ether daddr set 08:55:66:77:00:01"} {
+	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "192.168.0.0/16, 10.0.0.0/8", "192.0.2.53, 192.0.2.1", "ip daddr @restricted drop", "ether daddr set 02:00:00:00:00:01"} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}
 	}
-	if _, err := guestRuleset([]string{"x; flush ruleset"}, g, nil, ""); err == nil {
+	if _, err := guestRuleset([]string{"x; flush ruleset"}, g, nil, guestLAN{}); err == nil {
 		t.Fatal("bad ifname accepted")
 	}
-	if _, err := guestRuleset([]string{"a"}, translate.Guest{Restricted: []string{"1.2.3.0/24 }"}}, nil, ""); err == nil {
+	if _, err := guestRuleset([]string{"a"}, translate.Guest{Restricted: []string{"1.2.3.0/24 }"}}, nil, guestLAN{}); err == nil {
 		t.Fatal("bad prefix accepted")
 	}
 }
 
 func TestGuestPortalRuleset(t *testing.T) {
-	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}, Portal: true, PortalURL: "http://192.168.1.1:8880/guest/s/default/", PortalHost: "192.168.1.1"}
-	rs, err := guestRuleset([]string{"phy0-ap2"}, g, []string{"192.168.1.53"}, "08:55:66:77:00:01")
+	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}, Portal: true, PortalURL: "http://192.0.2.1:8880/guest/s/default/", PortalHost: "192.0.2.1"}
+	rs, err := guestRuleset([]string{"phy0-ap2"}, g, []string{"192.0.2.53"}, guestLAN{mac: "02:00:00:00:00:01"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ip daddr 192.168.1.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "ether saddr @authorized accept\n\t\tdrop", "ether saddr != @authorized ip daddr != 192.168.1.1 tcp dport 80 meta mark set 0x10000000"} {
+	for _, want := range []string{"ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "ether saddr @authorized accept\n\t\tdrop", "ether saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000"} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}
@@ -47,23 +47,42 @@ func TestGuestPortalRuleset(t *testing.T) {
 	}
 }
 
-// GUEST_NFT_OUT=file go test -run TestGuestDump: writes the portal ruleset
-// for `nft -c -f` on a real AP.
+// GUEST_NFT_OUT=file go test -run TestGuestDump: write first install and
+// an identical resync for `nft -c -f` on a real AP.
 func TestGuestDump(t *testing.T) {
 	out := os.Getenv("GUEST_NFT_OUT")
 	if out == "" {
 		t.Skip("GUEST_NFT_OUT not set")
 	}
-	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.168.1.1:8880/guest/s/default/", PortalHost: "192.168.1.1"}
-	rs, _ := guestRuleset([]string{"nosuch-ap9"}, g, []string{"192.168.1.53"}, "08:55:66:77:00:01")
-	os.WriteFile(out, []byte(strings.Replace(rs, "unifi_guest", "unifi_guest_check", -1)), 0o644)
+	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.0.2.1:8880/guest/s/default/", PortalHost: "192.0.2.1"}
+	lan := guestLAN{
+		ip: "192.0.2.2", mac: "02:00:00:00:00:02",
+		gateway: "192.0.2.1", gatewayMAC: "02:00:00:00:00:01",
+		uplink: "lan1", vlans: []string{"br-uow77"},
+	}
+	var rules string
+	for range 2 {
+		rs, err := guestRuleset([]string{"nosuch-ap9"}, g, []string{"192.0.2.53"}, lan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules += rs
+		_, after, ok := strings.Cut(rs, "chain guest_policy_")
+		if !ok {
+			t.Fatal("missing policy marker")
+		}
+		lan.marker = "guest_policy_" + strings.Fields(after)[0]
+	}
+	if err := os.WriteFile(out, []byte(strings.ReplaceAll(rules, "unifi_guest", "unifi_guest_check")), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // What the controller's guest settings may carry into the ruleset and into
 // the redirect script.
 func TestGuestHostileSettings(t *testing.T) {
 	ok := translate.Guest{Portal: true, PortalHost: "192.0.2.1", PortalURL: "http://192.0.2.1:8880/guest/s/default/"}
-	if _, err := guestRuleset([]string{"a"}, ok, nil, ""); err != nil {
+	if _, err := guestRuleset([]string{"a"}, ok, nil, guestLAN{}); err != nil {
 		t.Fatalf("an ordinary portal was refused: %v", err)
 	}
 	for _, u := range []string{
@@ -72,7 +91,7 @@ func TestGuestHostileSettings(t *testing.T) {
 	} {
 		g := ok
 		g.PortalURL = u
-		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+		if _, err := guestRuleset([]string{"a"}, g, nil, guestLAN{}); err == nil {
 			t.Errorf("portal URL %q was taken", u)
 		}
 	}
@@ -83,7 +102,7 @@ func TestGuestHostileSettings(t *testing.T) {
 		"pre-allow":   {PreAllow: []string{zone}},
 		"IPv6":        {Restricted: []string{"2001:db8::/32"}},
 	} {
-		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+		if _, err := guestRuleset([]string{"a"}, g, nil, guestLAN{}); err == nil {
 			t.Errorf("%s: an address that is not IPv4 was taken", name)
 		}
 	}

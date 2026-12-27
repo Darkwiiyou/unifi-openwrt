@@ -258,7 +258,10 @@ part of this repository.
   `/etc/init.d/wpad enable && /etc/init.d/wpad start` after the swap (the
   installer does this for you).
 - `hostapd-utils` (immediate block/unblock), `kmod-nft-bridge` (guest
-  isolation), `kmod-veth` (fast roaming with UniFi APs).
+  isolation with bridge connection tracking), `kmod-veth` (fast roaming
+  with UniFi APs). Prefer a separate guest VLAN. On the shared LAN the
+  default gateway must provide DHCP. See [guest filtering](docs/internals.md#portal)
+  for the lease and portal requirements.
 - Optional: `usteer` (band steering), `tc-tiny`, `kmod-sched-core`,
   `kmod-sched`, `kmod-ifb` (rate-limit shaping), `snmpd` (SNMP: After
   installing it run `/etc/init.d/unifi-openwrt reload`. The daemon runs it
