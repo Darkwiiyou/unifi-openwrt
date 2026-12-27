@@ -12,9 +12,12 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/device"
+	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -64,7 +67,10 @@ func (p *portalService) configure(enabled bool) {
 	if p == nil || p.server != nil {
 		return
 	}
-	ln, err := net.Listen("tcp", p.addr)
+	// Attach before bind. Losing the nft rules must block callbacks rather
+	// than exposing all of the connection slots to the LAN.
+	lc := net.ListenConfig{Control: portalFilter}
+	ln, err := lc.Listen(context.Background(), "tcp4", p.addr)
 	if err != nil {
 		log.Printf("PORTAL: %v", err)
 		return
@@ -85,6 +91,27 @@ func (p *portalService) configure(enabled bool) {
 			log.Printf("PORTAL: %v", err)
 		}
 	}()
+}
+
+// Only traffic intercepted by the guest bridge may reach Accept. A
+// socket filter follows the listener through rule reloads and does not
+// change access to other services on the AP.
+func portalFilter(_, _ string, c syscall.RawConn) error {
+	// Linux UAPI linux/filter.h: SKF_AD_OFF (-4096) + SKF_AD_MARK (20).
+	const skbMark = 1<<32 - 4096 + 20
+	filter := [...]unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: skbMark},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: openwrt.PortalMark, Jf: 1},
+		{Code: unix.BPF_RET | unix.BPF_K, K: ^uint32(0)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
+	}
+	var err error
+	if e := c.Control(func(fd uintptr) {
+		err = unix.SetsockoptSockFprog(int(fd), unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]})
+	}); e != nil {
+		return e
+	}
+	return err
 }
 
 // Drop excess connections before net/http allocates a reader and goroutine.

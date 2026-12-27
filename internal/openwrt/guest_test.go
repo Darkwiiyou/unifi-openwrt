@@ -37,13 +37,20 @@ func TestGuestPortalRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "ether saddr @authorized accept\n\t\tdrop", "ether saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000"} {
+	for _, want := range []string{"iifname @guest_ifs ether type ip tcp dport 8882 meta mark set 0x10000001 meta pkttype set host", "ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "ether saddr @authorized accept\n\t\tdrop", "ether saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000"} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}
 	}
 	if strings.Contains(rs, "%!") {
 		t.Errorf("format error:\n%s", rs)
+	}
+}
+
+func TestGuestCallbackMark(t *testing.T) {
+	rules := guestNAT()
+	if !strings.Contains(rules, "meta mark 0x10000001 tcp dport 8882 redirect to :8882") || strings.Contains(rules, "%!") {
+		t.Fatal(rules)
 	}
 }
 
@@ -66,7 +73,7 @@ func TestGuestDump(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rules += rs
+		rules += guestNAT() + "\n" + rs
 		_, after, ok := strings.Cut(rs, "chain guest_policy_")
 		if !ok {
 			t.Fatal("missing policy marker")

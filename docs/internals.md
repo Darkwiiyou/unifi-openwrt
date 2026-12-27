@@ -1146,7 +1146,14 @@ address, not the AP's. So the AP intercepts guests' TCP 8882 whatever the
 destination and answers it on its own `:8882` (`-portal-listen`).
 
 The listener runs only for an adopted AP applying portal policy on an active
-guest interface. The listener allows 16 concurrent connections in total,
+guest interface. The AP marks intercepted IPv4 callbacks with `0x10000001`.
+A Linux socket filter checks that mark before accepting a connection.
+Direct connections and ordinary HTTP redirect traffic cannot occupy callback
+slots. If the filter cannot attach the listener stays closed. A remote
+daemon cannot receive these marks from a different host. Run the listener
+on the AP and reserve the mark for this path.
+
+The listener allows 16 concurrent connections in total,
 two per source IP and eight opens per source per one-second window. It
 tracks up to 64 sources and evicts the oldest idle record when full.
 Clients behind one NAT share a quota. The listener disables keep-alive,

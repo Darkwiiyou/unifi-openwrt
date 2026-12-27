@@ -93,7 +93,7 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs ether saddr != @authorized ip daddr != %s tcp dport 80 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", g.PortalHost, brMAC), 1)
 			// after a portal login the controller sends the browser to
 			// <some host>:8882/redirect?ec=...: the AP takes it, whatever the host
-			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs tcp dport 8882 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", brMAC), 1)
+			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs ether type ip tcp dport 8882 meta mark set %#x meta pkttype set host ether daddr set %s\n\t}\n", PortalMark, brMAC), 1)
 		}
 	}
 	q := make([]string, len(ifnames))
@@ -181,17 +181,9 @@ func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
   dnsmasq --conf-file=/dev/null --port=%[1]d --listen-address=%[2]s --bind-interfaces --no-hosts --resolv-file=/tmp/resolv.conf.d/resolv.conf.auto --pid-file=/var/run/unifi-guest-dns.pid --user=dnsmasq --group=dnsmasq --cache-size=150 || exit 3
 fi
 nft -f - <<'NAT'
-table ip unifi_guest_nat
-delete table ip unifi_guest_nat
-table ip unifi_guest_nat {
-	chain prerouting { type nat hook prerouting priority dstnat; policy accept;
-		meta mark & 0xc0000000 == 0x40000000 meta l4proto { tcp, udp } th dport 53 redirect to :%[1]d
-		meta mark & 0x30000000 == 0x10000000 tcp dport 80 redirect to :%[3]d
-		meta mark & 0x30000000 == 0x10000000 tcp dport 8882 redirect to :8882
-	}
-}
+%[3]s
 NAT
-%[4]s`, GuestDNSPort, lan.ip, PortalPort, portal)
+%[4]s`, GuestDNSPort, lan.ip, guestNAT(), portal)
 	} else {
 		lan.mac = "" // no forwarder: guests use the LAN's DNS directly
 	}
@@ -254,6 +246,22 @@ table bridge unifi_guest {
 }
 `, strings.Join(q, ", ")), nil
 }
+
+func guestNAT() string {
+	return fmt.Sprintf(`table ip unifi_guest_nat
+delete table ip unifi_guest_nat
+table ip unifi_guest_nat {
+	chain prerouting { type nat hook prerouting priority dstnat; policy accept;
+		meta mark & 0xc0000000 == 0x40000000 meta l4proto { tcp, udp } th dport 53 redirect to :%[1]d
+		meta mark & 0x30000000 == 0x10000000 tcp dport 80 redirect to :%[2]d
+		meta mark %#[3]x tcp dport 8882 redirect to :8882
+	}
+}`, GuestDNSPort, PortalPort, PortalMark)
+}
+
+// PortalMark identifies the IPv4 guest callback path on the AP. The portal
+// socket checks the full mark, including the callback-specific low bit.
+const PortalMark = 0x10000001
 
 // PortalPort is the AP-side redirector for unauthorized guests' HTTP (a
 // separate uhttpd instance; LuCI's stays on 80/443).
