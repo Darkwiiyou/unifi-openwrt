@@ -130,7 +130,9 @@ func TestPlumbing(t *testing.T) {
 
 	// 3. a client joins: the LAN gets the roam announcement
 	now := time.Now()
-	r.Joined("ap0", client, now)
+	r.mu.Lock()
+	r.joined("ap0", client, now)
+	r.mu.Unlock()
 	got = recv(roamFD, func(f []byte) bool { return bytes.Equal(f[:6], RoamGroup[:]) })
 	if got == nil {
 		t.Fatal("no roam announcement on the LAN")
@@ -304,7 +306,9 @@ func TestPlumbingBridgeVLAN(t *testing.T) {
 
 	// 3. Roam announcement goes out brv0.1 -> untagged LAN.
 	now := time.Now()
-	r.Joined("vap0", client, now)
+	r.mu.Lock()
+	r.joined("vap0", client, now)
+	r.mu.Unlock()
 	got = recv(roamFD, func(f []byte) bool { return bytes.Equal(f[:6], RoamGroup[:]) })
 	if got == nil {
 		t.Fatal("no roam announcement on the LAN")

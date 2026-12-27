@@ -1322,9 +1322,12 @@ wrapped:      time in seconds (LE32) | client MAC (6) | 14 zero bytes
 ```
 
 The wlan id is the mobility domain, the key (RFC 3394 key wrap) the WLAN's
-`iapp_key`. The daemon sends one when hostapd authorizes a client (it
-follows `AP-STA-CONNECTED` in the system log, which does not touch
-hostapd), and on a UniFi AP's announcement it removes that client here
+`iapp_key`. The daemon listens for `AP-STA-CONNECTED` and
+`AP-STA-DISCONNECTED` directly on each served BSS's hostapd control socket.
+It checks the socket and directory ownership and uses a connected Unix
+datagram socket for each subscription. System log messages cannot trigger
+announcements. The relay tracks up to 2,048 associations and clears the
+BSS's entries on teardown. On a UniFi AP's announcement it removes that client here
 (`del_client`, reason 8), unless the client joined here after the
 announcement's time. An announcement more than 60 s from the AP's clock is
 ignored, on both sides, so the clock matters (see the time row in

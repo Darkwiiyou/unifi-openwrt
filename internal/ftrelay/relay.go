@@ -48,11 +48,14 @@ type Relay struct {
 	Verbose bool
 	// Kick removes a client that a UniFi AP announced as its own.
 	Kick func(iface string, client MAC)
+	// HostapdDir contains the per-BSS control sockets for station events.
+	HostapdDir string
 
-	mu    sync.Mutex
-	links map[string]*link // by bridge
-	bss   []BSS
-	seen  map[MAC]arrival // clients that joined here
+	mu       sync.Mutex
+	links    map[string]*link // by bridge
+	bss      []BSS
+	seen     map[MAC]arrival // clients that joined here
+	monitors map[string]*stationMonitor
 
 	logMu sync.Mutex
 	once  map[string]time.Time // bounded cache of log lines said once in a while
@@ -82,6 +85,7 @@ const (
 	ethPAll           = 0x0003
 	logOnceInterval   = 10 * time.Minute
 	logOnceMaxEntries = 64
+	maxAssociations   = 2048
 )
 
 // vethNames are the names of the n-th pair.
@@ -185,6 +189,7 @@ func (r *Relay) Sync(bss []BSS) error {
 			r.bss = append(r.bss, b)
 		}
 	}
+	r.syncMonitors()
 	return firstErr
 }
 
@@ -204,6 +209,8 @@ func (r *Relay) Close() {
 		delete(r.links, name)
 	}
 	r.bss = nil
+	r.syncMonitors()
+	clear(r.seen)
 }
 
 func (l *link) healthy() bool {
@@ -517,14 +524,22 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 	}
 }
 
-// Joined tells the relay that hostapd authorized a client on an interface.
-// On a served BSS, the UniFi APs are told, so the one it left drops it.
-func (r *Relay) Joined(iface string, client MAC, now time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// joined records a hostapd authorization and tells the UniFi APs so the one
+// the client left drops it. Caller holds r.mu.
+func (r *Relay) joined(iface string, client MAC, now time.Time) {
 	for _, b := range r.bss {
 		if b.Iface != iface {
 			continue
+		}
+		// Bound memory even when disconnect events go missing.
+		if _, known := r.seen[client]; !known && len(r.seen) >= maxAssociations {
+			var oldest MAC
+			for mac, a := range r.seen {
+				if oldest == (MAC{}) || a.at.Before(r.seen[oldest].at) {
+					oldest = mac
+				}
+			}
+			delete(r.seen, oldest)
 		}
 		r.seen[client] = arrival{iface: iface, at: now}
 		l := r.links[b.Bridge]
@@ -545,14 +560,5 @@ func (r *Relay) Joined(iface string, client MAC, now time.Time) {
 			r.logf("ROAM: %s joined %s: announced", client, iface)
 		}
 		return
-	}
-}
-
-// Left forgets a client that disconnected.
-func (r *Relay) Left(iface string, client MAC) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if a, ok := r.seen[client]; ok && a.iface == iface {
-		delete(r.seen, client)
 	}
 }

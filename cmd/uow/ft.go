@@ -3,12 +3,10 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
@@ -35,7 +33,7 @@ func startFT(ap *openwrt.Client, verbose bool) {
 		log.Printf("FT: no fast roaming to and from UniFi APs: %v", err)
 		return
 	}
-	ftRelay = &ftrelay.Relay{Logf: log.Printf, Verbose: verbose}
+	ftRelay = &ftrelay.Relay{Logf: log.Printf, Verbose: verbose, HostapdDir: "/var/run/hostapd"}
 	ftRelay.Kick = func(iface string, client ftrelay.MAC) {
 		if !ifaceName.MatchString(iface) {
 			return
@@ -46,7 +44,6 @@ func startFT(ap *openwrt.Client, verbose bool) {
 			log.Printf("ROAM: dropping %s from %s: %v", client, iface, err)
 		}
 	}
-	go watchHostapdLog()
 }
 
 // syncFT points the relay at the BSSes hostapd runs right now. Called after
@@ -87,36 +84,6 @@ func syncFT(ap *openwrt.Client) {
 func closeFT() {
 	if ftRelay != nil {
 		ftRelay.Close()
-	}
-}
-
-// watchHostapdLog follows the system log for clients joining and leaving.
-// Reading the log does not touch hostapd; "logread -f" starts with new
-// lines only, so nothing old is announced.
-func watchHostapdLog() {
-	for {
-		c := exec.Command("logread", "-f", "-e", "AP-STA-")
-		out, err := c.StdoutPipe()
-		if err == nil {
-			err = c.Start()
-		}
-		if err != nil {
-			log.Printf("ROAM: cannot follow the system log (%v): no roam announcements", err)
-			return
-		}
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			iface, client, joined, ok := ftrelay.ParseEvent(sc.Text())
-			switch {
-			case !ok:
-			case joined:
-				ftRelay.Joined(iface, client, time.Now())
-			default:
-				ftRelay.Left(iface, client)
-			}
-		}
-		c.Wait()
-		time.Sleep(5 * time.Second)
 	}
 }
 

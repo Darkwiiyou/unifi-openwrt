@@ -212,16 +212,22 @@ mobility_domain=c3d4
 }
 
 func TestParseEvent(t *testing.T) {
-	iface, c, joined, ok := ParseEvent("Sat Nov 21 01:05:31 2026 daemon.notice hostapd: phy1-ap0: AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft")
-	if !ok || !joined || iface != "phy1-ap0" || c.String() != "02:33:33:33:33:01" {
-		t.Errorf("connected: %v %v %s %s", ok, joined, iface, c)
+	c, joined, ok := parseEvent("<3>AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft")
+	if !ok || !joined || c.String() != "02:33:33:33:33:01" {
+		t.Errorf("connected: %v %v %s", ok, joined, c)
 	}
-	iface, _, joined, ok = ParseEvent("daemon.notice hostapd: phy0-ap0: AP-STA-DISCONNECTED 02:33:33:33:33:01")
-	if !ok || joined || iface != "phy0-ap0" {
-		t.Errorf("disconnected: %v %v %s", ok, joined, iface)
+	c, joined, ok = parseEvent("<3>AP-STA-DISCONNECTED 02:33:33:33:33:01\n")
+	if !ok || joined || c.String() != "02:33:33:33:33:01" {
+		t.Errorf("disconnected: %v %v %s", ok, joined, c)
 	}
-	for _, l := range []string{"", "hostapd: phy0-ap0: STA 02:33:33:33:33:01 IEEE 802.11: authenticated", "x: AP-STA-CONNECTED nonsense"} {
-		if _, _, _, ok := ParseEvent(l); ok {
+	for _, l := range []string{"", "hostapd: phy0-ap0: STA 02:33:33:33:33:01 IEEE 802.11: authenticated", "x: AP-STA-CONNECTED nonsense",
+		"daemon.notice hostapd: phy0-ap0: AP-STA-CONNECTED 02:33:33:33:33:01",
+		"<3>notice: AP-STA-CONNECTED 02:33:33:33:33:01",
+		"<3>AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft\nother",
+		"<3>AP-STA-CONNECTED invalid", "<3>AP-STA-CONNECTED ff:ff:ff:ff:ff:ff",
+		"<3>AP-STA-DISCONNECTED 00:00:00:00:00:00",
+	} {
+		if _, _, ok := parseEvent(l); ok {
 			t.Errorf("accepted %q", l)
 		}
 	}
