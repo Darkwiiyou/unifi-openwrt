@@ -1332,7 +1332,11 @@ The wlan id is the mobility domain, the key (RFC 3394 key wrap) the WLAN's
 `iapp_key`. The daemon listens for `AP-STA-CONNECTED` and
 `AP-STA-DISCONNECTED` directly on each served BSS's hostapd control socket.
 It checks the socket and directory ownership and uses a connected Unix
-datagram socket for each subscription. System log messages cannot trigger
+datagram socket for each subscription. OpenWrt can renumber a BSS without
+renaming its control socket or changing the address on the air. The relay
+matches the live interface address against the BSSID from `GET_CONFIG`
+on the socket before subscribing and keeps the current interface name for
+station events. System log messages cannot trigger
 announcements. The relay tracks up to 2,048 associations and clears the
 BSS's entries on teardown. When hostapd replaces its control socket or
 the WLAN key changes, the next sync opens a fresh subscription. If

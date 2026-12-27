@@ -3,10 +3,12 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/antoniocosta/unifi-openwrt/internal/ftrelay"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 )
 
@@ -48,5 +50,18 @@ func TestRoamingPolicySources(t *testing.T) {
 	write("roaming_peers.json", "[")
 	if loadRoamingPeers(dir) != nil {
 		t.Fatal("accepted invalid peer settings")
+	}
+}
+
+func TestLiveFTBSS(t *testing.T) {
+	conf := []ftrelay.BSS{{Iface: "phy0-ap1", BSSID: ftrelay.MAC{2, 0, 0, 0, 0, 1}, Bridge: "br-lan"}, {Iface: "old"}, {Iface: "down"}, {Iface: "missing"}}
+	actual := net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	got := liveFTBSS(conf, []net.Interface{
+		{Name: "phy0-ap1", Flags: net.FlagUp, HardwareAddr: actual},
+		{Name: "down", HardwareAddr: actual},
+		{Name: "old", Flags: net.FlagUp},
+	})
+	if len(got) != 1 || got[0].BSSID != ftrelay.MAC(actual) || got[0].Iface != "phy0-ap1" || got[0].Bridge != "br-lan" {
+		t.Fatal("relay did not follow the live BSS")
 	}
 }

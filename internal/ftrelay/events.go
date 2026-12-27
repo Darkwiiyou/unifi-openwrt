@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -62,6 +63,30 @@ func stationSocket(dir, iface string) (string, os.FileInfo, error) {
 	return path, s, nil
 }
 
+// A reload can renumber an OpenWrt VAP without renaming hostapd's
+// control socket. GET_CONFIG identifies the BSS on that specific socket.
+// Read only its first line, never log the rest of the configuration.
+func stationBSSID(c *net.UnixConn, deadline time.Time) (MAC, bool) {
+	if c.SetDeadline(deadline) != nil {
+		return MAC{}, false
+	}
+	if _, err := c.Write([]byte("GET_CONFIG")); err != nil {
+		return MAC{}, false
+	}
+	var buf [32]byte
+	n, err := c.Read(buf[:])
+	if err != nil {
+		return MAC{}, false
+	}
+	line, _, ok := strings.Cut(string(buf[:n]), "\n")
+	addr, prefix := strings.CutPrefix(line, "bssid=")
+	if !ok || !prefix {
+		return MAC{}, false
+	}
+	mac, err := ParseMAC(addr)
+	return mac, err == nil && mac != (MAC{}) && mac[0]&1 == 0
+}
+
 // syncMonitors follows BSS changes and replacement sockets after a reload.
 // A failed subscription is retried at the next Sync. Caller holds r.mu.
 func (r *Relay) syncMonitors() {
@@ -73,34 +98,75 @@ func (r *Relay) syncMonitors() {
 		want[b.Iface] = b
 	}
 	for iface, m := range r.monitors {
-		if _, ok := want[iface]; !ok {
-			r.stopMonitor(m)
-		}
-	}
-	for iface, b := range want {
-		path, socket, err := stationSocket(r.HostapdDir, iface)
-		if old := r.monitors[iface]; old != nil {
-			if err == nil && os.SameFile(old.socket, socket) && old.bss.BSSID == b.BSSID &&
-				old.bss.WLAN == b.WLAN && old.bss.Bridge == b.Bridge && bytes.Equal(old.bss.Key, b.Key) {
+		if b, ok := want[iface]; ok {
+			_, socket, err := stationSocket(r.HostapdDir, m.socket.Name())
+			if err == nil && os.SameFile(m.socket, socket) && m.bss.BSSID == b.BSSID &&
+				m.bss.WLAN == b.WLAN && m.bss.Bridge == b.Bridge && bytes.Equal(m.bss.Key, b.Key) {
+				delete(want, iface)
 				continue
 			}
-			r.stopMonitor(old)
 		}
+		r.stopMonitor(m)
+	}
+	if len(want) == 0 {
+		return
+	}
+
+	// Probe the expected names first. Check each socket at most once and
+	// bound the total wait while the relay lock is held.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	tried := make(map[string]bool)
+	probe := func(name string) {
+		if tried[name] || time.Now().After(deadline) {
+			return
+		}
+		tried[name] = true
+		path, socket, err := stationSocket(r.HostapdDir, name)
 		if err != nil {
-			r.logOnce("station "+iface, "ROAM: cannot monitor %s: %v", iface, err)
-			continue
+			return
 		}
 		conn, err := dialStationSocket(path)
 		if err != nil {
-			r.logOnce("station "+iface, "ROAM: cannot monitor %s: %v", iface, err)
-			continue
+			return
 		}
-		m := &stationMonitor{bss: b, socket: socket, conn: conn}
-		if r.monitors == nil {
-			r.monitors = make(map[string]*stationMonitor)
+		limit := time.Now().Add(100 * time.Millisecond)
+		if deadline.Before(limit) {
+			limit = deadline
 		}
-		r.monitors[iface] = m
-		go r.readStations(m)
+		id, ok := stationBSSID(conn, limit)
+		if ok {
+			for iface, b := range want {
+				if b.BSSID != id {
+					continue
+				}
+				m := &stationMonitor{bss: b, socket: socket, conn: conn}
+				if r.monitors == nil {
+					r.monitors = make(map[string]*stationMonitor)
+				}
+				r.monitors[iface] = m
+				delete(want, iface)
+				go r.readStations(m)
+				return
+			}
+		}
+		conn.Close()
+	}
+	for iface := range want {
+		probe(iface)
+	}
+	if len(want) > 0 {
+		entries, _ := os.ReadDir(r.HostapdDir)
+		for _, entry := range entries {
+			if len(want) == 0 || time.Now().After(deadline) {
+				break
+			}
+			if entry.Type()&os.ModeSocket != 0 {
+				probe(entry.Name())
+			}
+		}
+	}
+	for iface := range want {
+		r.logOnce("station "+iface, "ROAM: cannot monitor %s: no matching hostapd control socket", iface)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,6 +47,29 @@ func startFT(ap *openwrt.Client, verbose bool) {
 	}
 }
 
+// When netifd renumbers an existing BSS, the interface keeps its
+// address even if the generated hostapd file lists a new one. Relay
+// frames and subscriptions must use the address actually on the air.
+func liveFTBSS(config []ftrelay.BSS, interfaces []net.Interface) []ftrelay.BSS {
+	live := make(map[string]ftrelay.MAC)
+	for _, i := range interfaces {
+		if len(i.HardwareAddr) == 6 && i.Flags&net.FlagUp != 0 {
+			mac := ftrelay.MAC(i.HardwareAddr)
+			if mac != (ftrelay.MAC{}) && mac[0]&1 == 0 {
+				live[i.Name] = mac
+			}
+		}
+	}
+	var out []ftrelay.BSS
+	for _, b := range config {
+		if mac, ok := live[b.Iface]; ok {
+			b.BSSID = mac
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
 // syncFT points the relay at the BSSes hostapd runs right now. Called after
 // every Wi-Fi change and every few informs: hostapd needs some seconds to
 // bring a changed BSS up, and a network reload takes the relay's bridge
@@ -55,7 +79,12 @@ func syncFT(ap *openwrt.Client) {
 		return
 	}
 	out, _ := ap.Run("cat /var/run/hostapd-*.conf 2>/dev/null")
-	err := ftRelay.Sync(ftrelay.ParseHostapd(string(out)))
+	interfaces, err := net.Interfaces()
+	if err == nil {
+		err = ftRelay.Sync(liveFTBSS(ftrelay.ParseHostapd(string(out)), interfaces))
+	} else {
+		ftRelay.Sync(nil)
+	}
 	var names []string
 	for _, b := range ftRelay.Serving() {
 		names = append(names, fmt.Sprintf("%s (%s, on %s)", b.Iface, b.BSSID, b.Bridge))

@@ -89,7 +89,24 @@ func TestStationMonitor(t *testing.T) {
 		}
 		return addr
 	}
+	// GET_CONFIG is synchronous. Reply on the same socket that will
+	// accept ATTACH once the BSSID matches.
+	identify := func(s *net.UnixConn) {
+		t.Helper()
+		id := r.bss[0].BSSID.String()
+		go func() {
+			var buf [64]byte
+			s.SetReadDeadline(time.Now().Add(3 * time.Second))
+			n, addr, err := s.ReadFromUnix(buf[:])
+			if err != nil || string(buf[:n]) != "GET_CONFIG" {
+				t.Errorf("missing BSS lookup: %v", err)
+				return
+			}
+			s.WriteToUnix([]byte("bssid="+id+"\n"), addr)
+		}()
+	}
 	s := listen()
+	identify(s)
 	sync()
 	addr := expect(s, "ATTACH")
 	send := func(event string) {
@@ -121,10 +138,11 @@ func TestStationMonitor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer other.Close()
+	t.Cleanup(func() { other.Close() })
 	if _, err := other.WriteToUnix([]byte("<3>AP-STA-CONNECTED 02:00:00:00:00:02"), addr); err == nil {
 		t.Error("unrelated socket could send station events")
 	}
+	other.Close()
 	send("daemon.notice hostapd: phy0-ap0: AP-STA-CONNECTED 02:00:00:00:00:02")
 	send("<3>AP-STA-CONNECTED 02:00:00:00:00:02 " + strings.Repeat("x", 3000))
 	send("<3>AP-STA-CONNECTED " + client.String())
@@ -141,6 +159,7 @@ func TestStationMonitor(t *testing.T) {
 	}
 	previous := s
 	s = listen()
+	identify(s)
 	sync()
 	expect(previous, "DETACH")
 	check(false)
@@ -152,16 +171,42 @@ func TestStationMonitor(t *testing.T) {
 	// A key change on the same socket starts a new subscription too.
 	r.mu.Lock()
 	r.bss[0].Key = make([]byte, 16)
-	r.syncMonitors()
 	r.mu.Unlock()
+	done := make(chan struct{})
+	go func() { sync(); close(done) }()
 	expect(s, "DETACH")
+	identify(s)
+	<-done
 	check(false)
 	addr = expect(s, "ATTACH")
 	send("OK\n")
 	send("<3>AP-STA-CONNECTED " + client.String())
 	check(true)
 
-	if err := os.Remove(path); err != nil {
+	// OpenWrt renames the interface but keeps the old control socket.
+	// The new name may already be the socket of a different BSS.
+	iface = "phy0-ap2"
+	r.mu.Lock()
+	r.bss[0].Iface = iface
+	r.mu.Unlock()
+	path = filepath.Join(r.HostapdDir, iface)
+	wrong := listen()
+	done = make(chan struct{})
+	go func() { sync(); close(done) }()
+	expect(s, "DETACH")
+	peer := expect(wrong, "GET_CONFIG")
+	wrong.WriteToUnix([]byte("bssid=02:00:00:00:00:99\n"), peer)
+	identify(s)
+	<-done
+	check(false)
+	addr = expect(s, "ATTACH")
+	send("OK\n")
+	send("<3>AP-STA-CONNECTED " + client.String())
+	check(true)
+	sync()
+	check(true)
+	wrong.Close()
+	if err := os.Remove(s.LocalAddr().String()); err != nil {
 		t.Fatal(err)
 	}
 	sync()
