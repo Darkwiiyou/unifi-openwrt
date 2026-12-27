@@ -44,8 +44,10 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, brMAC strin
 	nets := func(vs []string) (string, error) {
 		var out []string
 		for _, v := range vs {
-			if _, err := netip.ParsePrefix(v); err != nil {
-				if _, err := netip.ParseAddr(v); err != nil {
+			// IPv4 only: An IPv6 address may carry a zone of any text, which
+			// would go into the ruleset as it is
+			if p, err := netip.ParsePrefix(v); err != nil || !p.Addr().Is4() {
+				if a, err := netip.ParseAddr(v); err != nil || !a.Is4() {
 					return "", fmt.Errorf("bad address %q", v)
 				}
 			}
@@ -82,8 +84,11 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, brMAC strin
 	// the rest is dropped (the controller's GUESTIN policy DROP)
 	portalAllow, portalTail := "", ""
 	if g.Portal {
-		if _, err := netip.ParseAddr(g.PortalHost); err != nil {
+		if a, err := netip.ParseAddr(g.PortalHost); err != nil || !a.Is4() {
 			return "", fmt.Errorf("portal host %q is not an IPv4 address", g.PortalHost)
+		}
+		if !portalURLOK.MatchString(g.PortalURL) {
+			return "", fmt.Errorf("portal URL %q has characters that are not taken", g.PortalURL)
 		}
 		portalAllow = fmt.Sprintf("\t\tip daddr %s tcp dport { 8880, 8843, 8881, 8882 } accept\n", g.PortalHost)
 		portalTail = "\t\tether saddr @authorized accept\n\t\tdrop\n"
@@ -202,11 +207,29 @@ NAT
 		brMAC = "" // no forwarder: guests use the LAN's DNS directly
 	}
 	rs, err := guestRuleset(ifnames, g, dns, brMAC)
-	if err != nil {
-		return err
+	if err == nil {
+		err = cl.loadGuestRules("set -e\n"+fwd, rs)
 	}
-	script := "set -e\n" + fwd + "nft -f /tmp/unifi-guest.nft\nrm -f /tmp/unifi-guest.nft\n"
-	if _, err := cl.RunStdin(`cat > /tmp/unifi-guest.nft`, []byte(rs)); err != nil {
+	if err == nil {
+		return nil
+	}
+	// The controller's guest settings could not be applied. The guest WLAN
+	// is on the air all the same, so its clients are cut off: Without rules
+	// they would be ordinary clients of the LAN.
+	closed, cerr := guestClosed(ifnames)
+	if cerr == nil {
+		cerr = cl.loadGuestRules("set -e\n", closed)
+	}
+	if cerr != nil {
+		return fmt.Errorf("%v; cutting the guests off failed too: %v", err, cerr)
+	}
+	return fmt.Errorf("%v: guests are cut off until the guest settings can be applied", err)
+}
+
+// loadGuestRules runs pre and loads ruleset rs.
+func (cl *Client) loadGuestRules(pre, rs string) error {
+	script := pre + "nft -f /var/run/unifi-openwrt/guest.nft\nrm -f /var/run/unifi-openwrt/guest.nft\n"
+	if _, err := cl.RunStdin(runDirScript+` && cat > /var/run/unifi-openwrt/guest.nft`, []byte(rs)); err != nil {
 		return fmt.Errorf("guest rules: %v", err)
 	}
 	if out, err := cl.Run("sh -c " + shQuote(script)); err != nil {
@@ -215,12 +238,49 @@ NAT
 	return nil
 }
 
+// guestClosed is the ruleset for guest interfaces whose settings could not
+// be applied: Nothing of theirs is forwarded or reaches the AP. The sets the
+// rest of the daemon adds to are kept, empty.
+func guestClosed(ifnames []string) (string, error) {
+	q := make([]string, len(ifnames))
+	for i, n := range ifnames {
+		if !ifnameOK.MatchString(n) {
+			return "", fmt.Errorf("bad interface name %q", n)
+		}
+		q[i] = `"` + n + `"`
+	}
+	return fmt.Sprintf(`table bridge unifi_guest
+delete table bridge unifi_guest
+table bridge unifi_guest {
+	set guest_ifs { type ifname; elements = { %s }; }
+	set authorized { type ether_addr; flags timeout; }
+	chain forward_hook { type filter hook forward priority 0; policy accept;
+		iifname @guest_ifs drop
+		oifname @guest_ifs drop
+	}
+	chain input_hook { type filter hook input priority 0; policy accept;
+		iifname @guest_ifs ether type 0x888e accept
+		iifname @guest_ifs drop
+	}
+}
+`, strings.Join(q, ", ")), nil
+}
+
 // PortalPort is the AP-side redirector for unauthorized guests' HTTP (a
 // separate uhttpd instance; LuCI's stays on 80/443).
 const PortalPort = 8085
 
-const portalStop = `[ -f /var/run/unifi-portal.pid ] && kill $(cat /var/run/unifi-portal.pid) 2>/dev/null; rm -f /var/run/unifi-portal.pid; true
+// portalOurs: the pid file names a running redirector of ours. The pid may be
+// stale and belong to another program by now, which must not be stopped.
+const portalOurs = `[ -f /var/run/unifi-portal.pid ] && [ -r /proc/$(cat /var/run/unifi-portal.pid)/cmdline ] && tr '\0' ' ' < /proc/$(cat /var/run/unifi-portal.pid)/cmdline | grep -q "unifi-openwrt/portal \|/tmp/unifi-portal "`
+
+const portalStop = `if ` + portalOurs + `; then kill $(cat /var/run/unifi-portal.pid) 2>/dev/null || true; fi; rm -f /var/run/unifi-portal.pid
 `
+
+// portalURLOK: the characters of a portal URL. It becomes part of a shell
+// script (the redirect CGI), inside double quotes, so nothing that the shell
+// expands there may be in it.
+var portalURLOK = regexp.MustCompile(`^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~/%:@?&=+,-]*)?$`)
 
 // portalStart writes the redirect CGI and starts the redirector. The CGI
 // answers every request with a 302 to the controller's portal, with the
@@ -239,12 +299,20 @@ orig="http://$HTTP_HOST$REQUEST_URI"
 loc="` + portalURL + `?id=$mac&ap=$ap&t=$(date +%s)&url=$(enc "$orig")&ssid=$(enc "$ssid")"
 printf 'Status: 302 Found\r\nLocation: %s\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<a href="%s">Login</a>\n' "$loc" "$loc"
 `
-	return fmt.Sprintf(`mkdir -p /tmp/unifi-portal/cgi-bin
-cat > /tmp/unifi-portal/cgi-bin/r <<'CGI'
+	return fmt.Sprintf(runDirScript+`
+P=/var/run/unifi-openwrt/portal
+mkdir -p $P/cgi-bin
+cat > $P/cgi-bin/r <<'CGI'
 %sCGI
-chmod 755 /tmp/unifi-portal/cgi-bin/r
-if ! { [ -f /var/run/unifi-portal.pid ] && kill -0 $(cat /var/run/unifi-portal.pid) 2>/dev/null; }; then
-  uhttpd -f -p 0.0.0.0:%d -h /tmp/unifi-portal -x /cgi-bin -E /cgi-bin/r -D -t 10 -T 5 -A 0 -N 50 &
+chmod 755 $P/cgi-bin/r
+# a redirector of an older version serves a directory under /tmp: replace it
+# (only a process that names that directory is stopped: the pid may be stale)
+if [ -f /var/run/unifi-portal.pid ] && [ -r /proc/$(cat /var/run/unifi-portal.pid)/cmdline ] && tr '\0' ' ' < /proc/$(cat /var/run/unifi-portal.pid)/cmdline | grep -q " /tmp/unifi-portal "; then
+  kill $(cat /var/run/unifi-portal.pid) 2>/dev/null || true
+  rm -f /var/run/unifi-portal.pid; rm -rf /tmp/unifi-portal
+fi
+if ! { `+portalOurs+`; }; then
+  uhttpd -f -p 0.0.0.0:%d -h $P -x /cgi-bin -E /cgi-bin/r -D -t 10 -T 5 -A 0 -N 50 &
   echo $! > /var/run/unifi-portal.pid
 fi
 `, cgi, PortalPort)

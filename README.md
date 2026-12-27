@@ -115,6 +115,12 @@ To stop managing the AP: Remove it in the UniFi (the daemon goes back to
 pending; OpenWrt and its Wi-Fi are not reset), then
 `/etc/init.d/unifi-openwrt disable; /etc/init.d/unifi-openwrt stop`.
 
+To adopt the AP into another controller, remove it in its old one first. If
+the old controller is gone:
+`/etc/init.d/unifi-openwrt stop; rm /etc/unifi-openwrt/state/state.json; /etc/init.d/unifi-openwrt start`.
+The AP is then pending again. An adopted AP takes a new key over SSH only
+with the site's device login.
+
 ## Tested devices
 
 Running it on another device? It gets a row here. [CONTRIBUTING.md](CONTRIBUTING.md#reporting-a-device)
@@ -369,7 +375,7 @@ Contributors:
 - [@Firefishy](https://github.com/Firefishy): Reported and tested the port
   detection on a Cisco Meraki MR52.
 - [@krystofkrticka](https://github.com/krystofkrticka): Reported and tested
-  a TP-Link Deco M5.
+  a TP-Link Deco M5. Reported a renamed WLAN being left off.
 - [@luciust](https://github.com/luciust): Reported and tested a Cisco
   Meraki MR42.
 - [@lujimin](https://github.com/lujimin): Reported that 802.11k stayed
@@ -392,12 +398,19 @@ Contributors:
 - [@Darkwiiyou](https://github.com/Darkwiiyou): Found and fixed the missing
   Wi-Fi 6E capability that made UniFi prohibit 6 GHz, and fixed a wired
   AP being shown as meshing when a Wi-Fi client interface on it was
-  connected. Tested private pre-shared keys on the MX8500. Tested on
-  Linksys MX8500.
+  connected. Fixed a renamed WLAN being left off. Tested private
+  pre-shared keys on the MX8500. Reported the adoption and file handling
+  flaws fixed in 0.5.2 (GHSA-crjg-cg6v-j653), and reviewed and tested the
+  fixes. Tested on Linksys MX8500.
 - [@bi119aTe5hXk](https://github.com/bi119aTe5hXk): Built WPA2 private
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Tested on
   ELECOM WAB-I1750-PS.
+- [@deWethouder](https://github.com/deWethouder): Found and fixed the mesh
+  parent missing in UniFi when the uplink station is on a separate bridge,
+  and the LAN switched to DHCP on an AP with a separate management
+  interface. Both tested by [@Darkwiiyou](https://github.com/Darkwiiyou) on
+  a Linksys MX8500.
 
 Similar projects:
 

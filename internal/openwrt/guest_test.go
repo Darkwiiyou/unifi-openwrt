@@ -4,6 +4,8 @@ package openwrt
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -55,4 +57,137 @@ func TestGuestDump(t *testing.T) {
 	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.168.1.1:8880/guest/s/default/", PortalHost: "192.168.1.1"}
 	rs, _ := guestRuleset([]string{"nosuch-ap9"}, g, []string{"192.168.1.53"}, "08:55:66:77:00:01")
 	os.WriteFile(out, []byte(strings.Replace(rs, "unifi_guest", "unifi_guest_check", -1)), 0o644)
+}
+
+// What the controller's guest settings may carry into the ruleset and into
+// the redirect script.
+func TestGuestHostileSettings(t *testing.T) {
+	ok := translate.Guest{Portal: true, PortalHost: "192.0.2.1", PortalURL: "http://192.0.2.1:8880/guest/s/default/"}
+	if _, err := guestRuleset([]string{"a"}, ok, nil, ""); err != nil {
+		t.Fatalf("an ordinary portal was refused: %v", err)
+	}
+	for _, u := range []string{
+		"http://192.0.2.1:8880/guest/$(reboot)/", "http://192.0.2.1:8880/guest/`reboot`/", `http://192.0.2.1:8880/guest/"; reboot; "`,
+		"http://192.0.2.1:8880/guest/\\", "http://192.0.2.1:8880/gu est/", "http://192.0.2.1:8880/guest/\nreboot", "ftp://192.0.2.1/", "",
+	} {
+		g := ok
+		g.PortalURL = u
+		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+			t.Errorf("portal URL %q was taken", u)
+		}
+	}
+	zone := "fe80::1% }; } table ip evil { chain c { type filter hook input priority 0; } }"
+	for name, g := range map[string]translate.Guest{
+		"portal host": {Portal: true, PortalHost: zone, PortalURL: ok.PortalURL},
+		"restricted":  {Restricted: []string{zone}},
+		"pre-allow":   {PreAllow: []string{zone}},
+		"IPv6":        {Restricted: []string{"2001:db8::/32"}},
+	} {
+		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+			t.Errorf("%s: an address that is not IPv4 was taken", name)
+		}
+	}
+}
+
+// When the guest settings cannot be applied the guests are cut off.
+func TestGuestClosed(t *testing.T) {
+	rs, err := guestClosed([]string{"phy0-ap2", "phy1-ap2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`elements = { "phy0-ap2", "phy1-ap2" }`, "iifname @guest_ifs drop", "oifname @guest_ifs drop", "set authorized", "delete table bridge unifi_guest"} {
+		if !strings.Contains(rs, want) {
+			t.Errorf("missing %q in\n%s", want, rs)
+		}
+	}
+	// both directions of forwarding and the way to the AP itself
+	if strings.Count(rs, "iifname @guest_ifs drop") != 2 || strings.Contains(rs, "jump") || strings.Count(rs, "accept;") != 2 {
+		t.Errorf("the closed ruleset lets something through:\n%s", rs)
+	}
+	if _, err := guestClosed([]string{"x; flush ruleset"}); err == nil {
+		t.Error("a bad interface name was taken")
+	}
+}
+
+// The portal scripts run under set -e, as SetGuest runs them. The pid file
+// may name a process that is gone, or another program by now: Neither may
+// stop the script, and the other program is not ours to stop.
+func TestPortalScriptPid(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	run := func(script, pid, cmdline string) (string, error) {
+		os.RemoveAll(filepath.Join(dir, "proc"))
+		os.WriteFile(filepath.Join(dir, "pid"), []byte(pid), 0o644)
+		if cmdline != "" {
+			os.MkdirAll(filepath.Join(dir, "proc", pid), 0o755)
+			os.WriteFile(filepath.Join(dir, "proc", pid, "cmdline"), []byte(cmdline), 0o644)
+		}
+		s := strings.NewReplacer("/var/run/unifi-portal.pid", dir+"/pid", "/var/run/unifi-openwrt", dir+"/run", "/proc/", dir+"/proc/").Replace(script)
+		pre := "set -e\nkill() { echo \"kill $*\" >> " + dir + "/calls; return 1; }\nuhttpd() { echo started >> " + dir + "/calls; }\nchmod() { :; }\n"
+		os.Remove(filepath.Join(dir, "calls"))
+		out, err := exec.Command(sh, "-c", pre+s+"\necho end").CombinedOutput()
+		calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+		return string(out) + string(calls), err
+	}
+	start := portalStart("http://192.0.2.1:8880/guest/s/default/")
+	if !strings.HasPrefix(start, runDirScript+"\n") {
+		t.Error("the portal script does not make the runtime directory first")
+	}
+	ours := "uhttpd\x00-f\x00-h\x00/var/run/unifi-openwrt/portal\x00-x\x00/cgi-bin\x00"
+	old := "uhttpd\x00-f\x00-h\x00/tmp/unifi-portal\x00-x\x00/cgi-bin\x00"
+	other := "dnsmasq\x00--conf-file=/dev/null\x00"
+	for _, tc := range []struct {
+		name, script, cmdline string
+		kill, started         bool
+	}{
+		{"start, our redirector runs", start, ours, false, false},
+		{"start, an older redirector runs", start, old, true, true},
+		{"start, the pid is another program", start, other, false, true},
+		{"start, the pid is gone", start, "", false, true},
+		{"stop, our redirector runs", portalStop, ours, true, false},
+		{"stop, an older redirector runs", portalStop, old, true, false},
+		{"stop, the pid is another program", portalStop, other, false, false},
+		{"stop, the pid is gone", portalStop, "", false, false},
+	} {
+		got, err := run(tc.script, "4242", tc.cmdline)
+		if err != nil || !strings.Contains(got, "end") || strings.Contains(got, "kill 4242\n") != tc.kill || strings.Contains(got, "started") != tc.started {
+			t.Errorf("%s: %v, want kill=%v started=%v\n%s", tc.name, err, tc.kill, tc.started, got)
+		}
+	}
+}
+
+// Scripts that write into the runtime directory make it first, root-only.
+func TestRuntimeDirectory(t *testing.T) {
+	if !strings.Contains(runDirScript, "chmod 700 /var/run/unifi-openwrt") {
+		t.Errorf("the runtime directory is not made root-only: %s", runDirScript)
+	}
+	if !strings.HasPrefix(rollbackNowScript("ID1"), runDirScript+"\n") {
+		t.Error("the rollback script does not make the runtime directory first")
+	}
+}
+
+// A value from the controller with a control character never reaches uci:
+// A newline ends the batch line, a NUL the string that uci reads.
+func TestUCIBatchControlCharacters(t *testing.T) {
+	for _, v := range []string{"a\nb", "a\rb", "a\x00b", "a\tb", "a\x1bb", "a\x7fb"} {
+		if _, err := UCIBatch([]translate.Op{{Key: "wireless.ap0.ssid", Value: v}}); err == nil {
+			t.Errorf("%q was taken as a value", v)
+		}
+		if _, err := UCIBatch([]translate.Op{{Key: "wireless.ap0.list", List: []string{"ok", v}}}); err == nil {
+			t.Errorf("%q was taken as a list entry", v)
+		}
+	}
+	if _, err := UCIBatch([]translate.Op{{Key: "wireless.ap0.ssid", Value: "Caf\u00e9 d'Or \"5G\" $x `y`"}}); err != nil {
+		t.Errorf("an ordinary value was refused: %v", err)
+	}
+}
+
+// The device logins' hashes are written with nobody else able to read.
+func TestUsersScriptUmask(t *testing.T) {
+	if !strings.HasPrefix(usersScript, "set -e\numask 077\n") {
+		t.Error("the users script does not start with umask 077")
+	}
 }

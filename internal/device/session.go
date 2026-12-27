@@ -32,6 +32,7 @@ type State struct {
 	Key        string           `json:"key"`                   // current authkey (hex); secret
 	GCM        bool             `json:"gcm"`                   // encrypt informs with AES-GCM
 	Adopted    bool             `json:"adopted"`               // holds a per-device key
+	Confirmed  bool             `json:"confirmed"`             // the controller has answered with that key
 	CfgVersion string           `json:"cfgversion"`            // echoed in every inform
 	InformURL  string           `json:"inform_url"`            // where to inform
 	Version    string           `json:"version"`               // firmware version we report
@@ -63,6 +64,14 @@ func Load(path string) (State, bool, error) {
 	var s State
 	if err := json.Unmarshal(b, &s); err != nil {
 		return State{}, false, err
+	}
+	// A state file from before "confirmed": An AP that holds a key was
+	// adopted and running, so its controller has answered under that key.
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b, &raw) == nil {
+		if _, ok := raw["confirmed"]; !ok && s.Adopted && s.Key != inform.DefaultKeyHex {
+			s.Confirmed = true
+		}
 	}
 	return s, true, nil
 }
@@ -224,6 +233,7 @@ type Outcome struct {
 	Immediate bool          // inform again right away
 	Changed   bool          // state changed: save it
 	Reset     bool          // controller sent setdefault (device was removed)
+	Unknown   bool          // the reply was of no type the daemon knows
 	Actions   []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
 	// ServerTime is the controller's clock from the reply (zero = not sent).
 	ServerTime time.Time
@@ -249,6 +259,11 @@ func (x *Session) Handle(js []byte, now time.Time) (Outcome, error) {
 	var r Reply
 	if err := json.Unmarshal(js, &r); err != nil {
 		return Outcome{}, fmt.Errorf("reply is not JSON: %w", err)
+	}
+	if r.Type == "" {
+		// e.g. the AP's own inform sent back to it: It decodes under the
+		// AP's key, but it is no answer of the controller
+		return Outcome{}, errors.New("reply has no type: ignored")
 	}
 	var o Outcome
 	o.ServerTime = serverTime(r.ServerTime)
@@ -276,6 +291,7 @@ func (x *Session) Handle(js []byte, now time.Time) (Outcome, error) {
 	case "cmd":
 		x.cmd(r, js, now, &o)
 	default:
+		o.Unknown = true
 		o.Events = append(o.Events, fmt.Sprintf("reply type %q: ignored", r.Type))
 		x.note("reply", r.Type, redactReply(js), now, &o)
 	}
@@ -336,7 +352,7 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 	// "Override inform host" (or a migration): the controller names the
 	// address to inform to and repeats the setparam until we report it.
 	if informURL != "" && informURL != x.S.InformURL {
-		if u, err := url.Parse(informURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+		if ValidInformURL(informURL) {
 			ev += fmt.Sprintf(" inform_url %s -> %s", x.S.InformURL, informURL)
 			x.setInformURL(informURL, "")
 			o.Changed = true
@@ -351,7 +367,9 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 	}
 	// Take a new key only while still on the factory key (unifi-emu: the
 	// classic stuck-adopt bug otherwise).
-	if authkey != "" && authkey != inform.DefaultKeyHex {
+	if _, err := inform.ParseKey(authkey); authkey != "" && err != nil {
+		ev += " (ignored an authkey that is no key)"
+	} else if authkey != "" && authkey != inform.DefaultKeyHex {
 		if x.S.Key == inform.DefaultKeyHex {
 			x.S.Key = authkey
 			x.S.Adopted = true
@@ -376,7 +394,7 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 		// keep every version, to see what the controller changed
 		hist := filepath.Join(x.StateDir, "system_cfg.history")
 		os.MkdirAll(hist, 0o700)
-		os.WriteFile(filepath.Join(hist, time.Now().Format("20060102-150405")+"-"+x.S.CfgVersion+".txt"), []byte(r.SystemCfg), 0o600)
+		os.WriteFile(filepath.Join(hist, time.Now().Format("20060102-150405")+"-"+safeName(x.S.CfgVersion)+".txt"), []byte(r.SystemCfg), 0o600)
 		pruneHistory(hist, HistoryKeep)
 		ev += fmt.Sprintf(" system_cfg %d bytes saved (not applied), sections=%v", len(r.SystemCfg), sections(r.SystemCfg))
 		if x.KnownSection != nil {
@@ -487,6 +505,7 @@ func (x *Session) setdefault(o *Outcome) {
 	x.S.Key = inform.DefaultKeyHex
 	x.S.GCM = false
 	x.S.Adopted = false
+	x.S.Confirmed = false
 	x.S.CfgVersion = "0"
 	x.S.MgmtCfg = ""
 	o.Changed = true
@@ -498,11 +517,18 @@ func (x *Session) setdefault(o *Outcome) {
 func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 	switch r.Cmd {
 	case "set-adopt", "adopt":
+		if _, err := inform.ParseKey(r.Key); r.Key != "" && err != nil {
+			o.Events = append(o.Events, "cmd "+r.Cmd+": ignored, the key is no key")
+			return
+		}
 		if r.Key != "" {
+			if r.Key != x.S.Key {
+				x.newKey()
+			}
 			x.S.Key = r.Key
 			x.S.Adopted = true
 		}
-		if r.URI != "" {
+		if r.URI != "" && ValidInformURL(r.URI) {
 			x.setInformURL(r.URI, "")
 		}
 		o.Changed = true
@@ -670,6 +696,33 @@ func (x *Session) setBlocked(list []string, o *Outcome) {
 // HistoryKeep is how many system_cfg versions are kept (on an AP the state
 // directory is on flash: it must not grow).
 var HistoryKeep = 20
+
+// newKey: the AP is about to hold another key. That key has not been
+// answered under yet, and GCM is something its controller switches on anew:
+// Kept on, a first answer in CBC would be ignored for good.
+func (x *Session) newKey() {
+	x.S.Confirmed = false
+	x.S.GCM = false
+}
+
+// ValidInformURL reports whether u can be an inform URL: http or https with
+// a host. Anything else, once stored, would fail every inform from then on.
+func ValidInformURL(u string) bool {
+	p, err := url.Parse(u)
+	return err == nil && (p.Scheme == "http" || p.Scheme == "https") && p.Hostname() != "" && !strings.ContainsAny(u, " \t\r\n")
+}
+
+// safeName is s as a part of a file name: letters and digits only, at most
+// 32 of them. The version text comes from the controller's reply.
+func safeName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() < 32 && (r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // pruneHistory keeps the newest n files in dir (names sort by time).
 func pruneHistory(dir string, n int) {

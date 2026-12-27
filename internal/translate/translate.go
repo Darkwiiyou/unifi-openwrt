@@ -4,12 +4,11 @@
 // settings and diffs them against the AP's current UCI.
 //
 // Log-only first: Plan returns the changes; nothing here applies them.
-// Secrets (passphrases) are compared by hash and never printed.
+// Secrets (passphrases) are never printed, nor anything worked out from them.
 package translate
 
 import (
 	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -81,8 +80,9 @@ func mask(v string, secret bool) string {
 	if !secret || v == "" {
 		return "'" + v + "'"
 	}
-	h := sha256.Sum256([]byte(v))
-	return fmt.Sprintf("<secret %x…>", h[:3])
+	// nothing derived from the value: Even a short hash lets whoever reads
+	// the log test guesses against it
+	return "<secret>"
 }
 
 // Result is the plan plus what was deliberately not translated.
@@ -269,6 +269,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	// --- WLANs: aaa.N (security) + wireless.N (vap) per radio ---
 	type iface struct{ ssid, device string }
 	wanted := map[iface]bool{}
+	reused := map[string]bool{}
 	keepPrivate := map[string]bool{}
 	vlanNet, _ := vlanNetworks(cfg, f) // VAP devname -> network of its VLAN (vlan.go)
 	radioRates := map[string][]wlanRate{}
@@ -314,8 +315,14 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		}
 		if ifs == "" {
 			ifs = fmt.Sprintf("unifi_%s_%s", sec, n)
-			r.Notes = append(r.Notes, fmt.Sprintf("new wifi-iface %s for %q on %s", ifs, ssid, sec))
-			r.Ops = append(r.Ops, Op{Key: "wireless." + ifs, Value: "wifi-iface"})
+			if cur["wireless."+ifs] == "wifi-iface" {
+				// A rename can keep the same wireless.N. Cleanup below
+				// still sees the old SSID on the section we just chose.
+				reused[ifs] = true
+			} else {
+				r.Notes = append(r.Notes, fmt.Sprintf("new wifi-iface %s for %q on %s", ifs, ssid, sec))
+				r.Ops = append(r.Ops, Op{Key: "wireless." + ifs, Value: "wifi-iface"})
+			}
 		}
 		k := "wireless." + ifs + "."
 		sched := wlanSchedule(cfg, w, ifs)
@@ -468,7 +475,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			continue
 		}
 		s := strings.TrimPrefix(key, "wireless.")
-		if cur[key+".mode"] != "ap" {
+		if cur[key+".mode"] != "ap" || reused[s] {
 			continue
 		}
 		if !wanted[iface{cur[key+".ssid"], cur[key+".device"]}] && cur[key+".disabled"] != "1" {

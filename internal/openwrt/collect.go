@@ -131,7 +131,9 @@ echo "=== route"; ip route show default
 echo "=== cpu"; head -1 /proc/stat
 echo "=== arp"; cat /proc/net/arp
 ` + wifi6eProbe + `
-echo "=== apvlans"; iw dev 2>/dev/null | awk '$1=="Interface"{i=$2} $1=="type" && $2=="AP/VLAN" && i!="" {print i}'
+iwdev=$(iw dev 2>/dev/null)
+stas=$(printf '%s\n' "$iwdev" | awk '$1=="Interface"{i=$2} $1=="type" && $2=="managed" && i!="" {print i}')
+echo "=== apvlans"; printf '%s\n' "$iwdev" | awk '$1=="Interface"{i=$2} $1=="type" && $2=="AP/VLAN" && i!="" {print i}'
 for i in $(ubus call iwinfo devices | jsonfilter -e '@.devices[*]'); do
   case $i in uowscan*) continue;; esac
   p=$(cat /sys/class/net/$i/phy80211/name 2>/dev/null)
@@ -169,11 +171,21 @@ if [ -n "$sws" ]; then
     echo "=== swconfig $sw"
     swconfig dev "$sw" show 2>/dev/null | awk '/^[[:space:]]*(Port [0-9]+:|VLAN [0-9]+:|link:|pvid:|vid:|ports:|RxGoodByte[[:space:]]*:|TxByte[[:space:]]*:|arl_table:)/'
   done
-  # The VLAN of a wired client: the bridge port (<cpu>.<vid>) it was learned on.
-  # br-lan's forwarding database is the "fdb" section above.
+fi
+# swconfig needs all bridges for wired client VLANs. Otherwise only
+# collect extra bridges carrying a station, for mesh parent discovery.
+if [ -n "$sws$stas" ]; then
   for f in /sys/class/net/*/brforward; do
     [ -e "$f" ] || continue
     b=${f%/brforward}; b=${b##*/}
+    if [ -z "$sws" ]; then
+      [ "$b" = br-lan ] && continue
+      found=
+      for sta in $stas; do
+        if [ -e "/sys/class/net/$b/brif/$sta/port_no" ]; then found=1; break; fi
+      done
+      [ -n "$found" ] || continue
+    fi
     echo "=== brif $b"; for i in /sys/class/net/$b/brif/*; do [ -e "$i/port_no" ] && printf '%s %s\n' "$(cat "$i/port_no")" "${i##*/}"; done
     [ "$b" = br-lan ] && continue
     echo "=== brfdb $b"; hexdump -v -e '6/1 "%02x" 1/1 " %u" 1/1 " %u" 1/4 " %u" 1/1 " %u" 3/1 "" "\n"' "$f" 2>/dev/null
@@ -248,6 +260,9 @@ type Radio struct {
 	Survey      Survey
 	Stats       map[string]int64
 	Stations    []Station
+	// uplinkMACs holds addresses learned on this station outside br-lan.
+	uplinkMACs []string
+
 	// VAPs: on a phy-level Radio, one entry per AP interface on that radio
 	// (each carries its own SSID, BSSID, Stats, Stations).
 	VAPs []Radio
@@ -392,7 +407,7 @@ func Parse(out []byte, now time.Time) (*Snapshot, error) {
 		case "port":
 			kv := keyvals(secs.get(name))
 			p := Port{Name: f[1], MAC: kv["mac"], Up: kv["oper"] == "up", FullDuplex: kv["duplex"] == "full"}
-			p.Speed = int(atoi(kv["speed"]))
+			p.Speed = atoi32(kv["speed"])
 			p.RxBytes, p.TxBytes = atoi(kv["rx_bytes"]), atoi(kv["tx_bytes"])
 			p.RxPkts, p.TxPkts = atoi(kv["rx_packets"]), atoi(kv["tx_packets"])
 			if n, err := strconv.ParseInt(kv["brport"], 0, 32); err == nil {
@@ -453,6 +468,36 @@ func Parse(out []byte, now time.Time) (*Snapshot, error) {
 	return s, nil
 }
 
+// stationMACs keeps port numbers scoped to their bridge. br-lan is
+// already included in Snapshot.Neighbours. Do not mix other bridges
+// into the global neighbour set used for RF scans.
+func stationMACs(secs *secMap, iface string) []string {
+	for _, name := range secs.order {
+		br, ok := strings.CutPrefix(name, "brif ")
+		if !ok || br == "br-lan" {
+			continue
+		}
+		for _, line := range strings.Split(string(secs.get(name)), "\n") {
+			f := strings.Fields(line)
+			if len(f) != 2 || f[1] != iface {
+				continue
+			}
+			port, err := strconv.ParseUint(f[0], 0, 16)
+			if err != nil || port == 0 {
+				continue
+			}
+			var macs []string
+			for _, e := range parseFDB(secs.get("brfdb " + br)) {
+				if !e.Local && e.Port == int(port) {
+					macs = append(macs, strings.ToLower(e.MAC))
+				}
+			}
+			return macs
+		}
+	}
+	return nil
+}
+
 // parseFDB reads the hexdump of brforward: "mac port_no is_local ageing
 // port_hi" per line, the ageing timer in clock ticks (USER_HZ, 100/s).
 func parseFDB(b []byte) []FDBEntry {
@@ -502,9 +547,9 @@ func parseWirelessStatus(b []byte) []wifiDevice {
 		if r.Disabled || band == "" {
 			continue
 		}
-		d := wifiDevice{Section: sec, Band: band, Channel: int(atoi(r.Config.Channel)), Width: 20}
-		if w := atoi(strings.Trim(r.Config.HTMode, "EHTV+-")); w > 20 {
-			d.Width = int(w)
+		d := wifiDevice{Section: sec, Band: band, Channel: atoi32(r.Config.Channel), Width: 20}
+		if w := atoi32(strings.Trim(r.Config.HTMode, "EHTV+-")); w > 20 {
+			d.Width = w
 		}
 		for _, i := range r.Interfaces {
 			if i.Ifname != "" {
@@ -702,6 +747,9 @@ func parseRadio(iface, phy string, secs *secMap) (Radio, error) {
 		return r, err
 	}
 	r.SSID, r.BSSID, r.Mode = info.SSID, strings.ToLower(info.BSSID), info.Mode
+	if r.Mode == "Client" {
+		r.uplinkMACs = stationMACs(secs, iface)
+	}
 	r.Channel, r.TxPower, r.Noise, r.HWName = info.Channel, info.TxPower, info.Noise, info.Hardware.Name
 	r.Band = "na"
 	switch {
@@ -905,6 +953,16 @@ func keyvals(b []byte) map[string]string {
 func atoi(s string) int64 {
 	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	return n
+}
+
+// atoi32 is atoi for small numbers kept as int (a speed, a channel, a
+// width): A value that does not fit 32 bits is zero, not cut off.
+func atoi32(s string) int {
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
+	if err != nil {
+		return 0
+	}
+	return int(n)
 }
 
 // CollectScript returns the read-only shell script Collect runs.

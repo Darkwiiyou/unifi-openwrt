@@ -15,6 +15,7 @@ import (
 // it does not manage is never changed. Logins are uid 0 (UniFi's device
 // login is an admin login), shell /bin/ash.
 const usersScript = `set -e
+umask 077
 M=/etc/unifi-openwrt/users; mkdir -p /etc/unifi-openwrt; touch $M; chmod 600 $M
 want=" "
 while IFS=: read -r n h; do
@@ -33,7 +34,7 @@ while IFS=: read -r n h; do
 done
 for n in $(cat $M); do
   case "$want" in *" $n "*) continue;; esac
-  grep -v "^$n:" /etc/passwd > /etc/passwd.uow; mv /etc/passwd.uow /etc/passwd; chmod 644 /etc/passwd
+  grep -v "^$n:" /etc/passwd > /etc/passwd.uow; chmod 644 /etc/passwd.uow; mv /etc/passwd.uow /etc/passwd
   grep -v "^$n:" /etc/shadow > /etc/shadow.uow; chmod 600 /etc/shadow.uow; mv /etc/shadow.uow /etc/shadow
   grep -vx "$n" $M > $M.uow || true; mv $M.uow $M
   echo "removed $n"

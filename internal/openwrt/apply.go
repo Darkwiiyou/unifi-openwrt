@@ -57,8 +57,8 @@ func UCIBatch(ops []translate.Op) (string, error) {
 		if op.List != nil {
 			fmt.Fprintf(&b, "delete %s\n", op.Key)
 			for _, v := range op.List {
-				if strings.ContainsAny(v, "\n\r") {
-					return "", fmt.Errorf("refusing value with a newline for %s", op.Key)
+				if hasControl(v) {
+					return "", fmt.Errorf("refusing value with a control character for %s", op.Key)
 				}
 				fmt.Fprintf(&b, "add_list %s=%s\n", op.Key, uciQuote(v))
 			}
@@ -68,12 +68,18 @@ func UCIBatch(ops []translate.Op) (string, error) {
 			fmt.Fprintf(&b, "delete %s\n", op.Key)
 			continue
 		}
-		if strings.ContainsAny(op.Value, "\n\r") {
-			return "", fmt.Errorf("refusing value with a newline for %s", op.Key)
+		if hasControl(op.Value) {
+			return "", fmt.Errorf("refusing value with a control character for %s", op.Key)
 		}
 		fmt.Fprintf(&b, "set %s=%s\n", op.Key, uciQuote(op.Value))
 	}
 	return b.String(), nil
+}
+
+// hasControl: a newline would end the batch line, a NUL the string that uci
+// reads; no UCI value needs any control character.
+func hasControl(v string) bool {
+	return strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 func uciQuote(v string) string {
@@ -205,11 +211,12 @@ func applyScript(ops []translate.Op, rollback time.Duration, id string) (string,
 	}
 	rbReload := strings.ReplaceAll(strings.Join(reload, "\n"), "wifi reload", "wifi")
 	script := fmt.Sprintf(`set -e
+`+runDirScript+`
 %[3]s
-cat > /tmp/unifi-rollback-%[1]s.sh <<'RB'
+cat > /var/run/unifi-openwrt/rollback-%[1]s.sh <<'RB'
 #!/bin/sh
 sleep %[2]d
-if [ -f /tmp/unifi-ok-%[1]s ]; then
+if [ -f /var/run/unifi-openwrt/ok-%[1]s ]; then
 %[8]s
 exit 0
 fi
@@ -218,13 +225,13 @@ logger -t unifi-openwrt "apply %[1]s not confirmed: rolling back"
 %[5]s
 %[8]s
 RB
-chmod +x /tmp/unifi-rollback-%[1]s.sh
+chmod +x /var/run/unifi-openwrt/rollback-%[1]s.sh
 # the timer must outlive this session; not every image has setsid (a
 # BusyBox without the applet: the timer would silently never run)
 if command -v setsid >/dev/null 2>&1; then
-	setsid sh /tmp/unifi-rollback-%[1]s.sh </dev/null >/dev/null 2>&1 &
+	setsid sh /var/run/unifi-openwrt/rollback-%[1]s.sh </dev/null >/dev/null 2>&1 &
 else
-	(trap "" HUP; exec sh /tmp/unifi-rollback-%[1]s.sh) </dev/null >/dev/null 2>&1 &
+	(trap "" HUP; exec sh /var/run/unifi-openwrt/rollback-%[1]s.sh) </dev/null >/dev/null 2>&1 &
 fi
 uci batch
 %[6]s
@@ -235,11 +242,16 @@ echo applied
 	return batch, script, nil
 }
 
+// runDirScript makes the daemon's runtime directory. Its files are written
+// and then run or trusted by root, so they must not sit in /tmp, where any
+// local user can put a file of that name first. /var/run itself is root's.
+const runDirScript = `mkdir -p /var/run/unifi-openwrt && chmod 700 /var/run/unifi-openwrt`
+
 // Confirm cancels the rollback of apply id.
 func (cl *Client) Confirm(id string) error {
 	// only the marker: the rollback timer, still sleeping, checks it and then
 	// cleans up after itself (deleting the marker here would roll back)
-	_, err := cl.Run(fmt.Sprintf("touch /tmp/unifi-ok-%s", id))
+	_, err := cl.Run(fmt.Sprintf(runDirScript+"\ntouch /var/run/unifi-openwrt/ok-%s", id))
 	return err
 }
 
@@ -247,13 +259,14 @@ func (cl *Client) Confirm(id string) error {
 // most 3 backups per package (the AP's /etc is flash). Run only by the
 // rollback timer itself (after it decided) or after RollbackNow.
 func cleanupScript(id string) string {
-	return fmt.Sprintf(`rm -f /etc/config/*.pre-unifi-%[1]s /tmp/unifi-rollback-%[1]s.sh /tmp/unifi-ok-%[1]s
+	return fmt.Sprintf(`rm -f /etc/config/*.pre-unifi-%[1]s /var/run/unifi-openwrt/rollback-%[1]s.sh /var/run/unifi-openwrt/ok-%[1]s
 for p in wireless system network; do ls -1 /etc/config/$p.pre-unifi-* 2>/dev/null | sort -r | tail -n +4 | xargs -r rm -f; done`, id)
 }
 
 // rollbackNowScript builds the immediate rollback script for apply id.
 func rollbackNowScript(id string) string {
-	return fmt.Sprintf(`touch /tmp/unifi-ok-%[1]s
+	return fmt.Sprintf(runDirScript+`
+touch /var/run/unifi-openwrt/ok-%[1]s
 for p in wireless system network; do [ -f /etc/config/$p.pre-unifi-%[1]s ] && cp -p /etc/config/$p.pre-unifi-%[1]s /etc/config/$p; done
 [ -f /etc/config/system.pre-unifi-%[1]s ] && { /etc/init.d/system reload; /etc/init.d/sysntpd restart; }
 if [ -f /etc/config/network.pre-unifi-%[1]s ]; then

@@ -3,6 +3,7 @@
 How unifi-openwrt works, for contributors. Everything here was worked out against
 UniFi Network 10.6 and UAP firmware 6.8.2; other versions may differ.
 
+- [Security model](#security-model)
 - [Protocol: Inform, adoption, keys](#protocol-inform-adoption-keys)
 - [Config translation: System_cfg to UCI](#config-translation-systemcfg-to-uci)
 - [Stats in the inform](#stats-in-the-inform)
@@ -13,6 +14,91 @@ UniFi Network 10.6 and UAP firmware 6.8.2; other versions may differ.
 - [VLANs](#vlans)
 - [Guest WLANs and the guest portal](#guest-wlans-and-the-guest-portal)
 - [RF scan and 802.11k neighbour list](#rf-scan-and-80211k-neighbour-list)
+
+## Security model
+
+The daemon runs as root on the AP and changes its Wi-Fi, network and logins
+on a controller's word. This is whom it believes, and the rules the code
+keeps to. A change that breaks one of them is a bug, whatever else it does.
+
+**Trusted**
+
+- Root on the AP.
+- The controller that adopted the AP. It is known by one thing only: The
+  AP's own key, handed over at adoption. Not by its address, and not by the
+  factory key.
+
+**Not trusted**
+
+- Other hosts of the AP's network, also when they use the controller's
+  address.
+- Guests, before and after they log in to a portal.
+- Programs on the AP that do not run as root.
+- Whatever is on the air: Beacons, neighbouring APs, client frames.
+- Any packet that is not encrypted under the AP's own key, once it has one.
+
+**What UniFi's protocol does not allow to fix**
+
+- Before adoption every device uses the same public factory key, over plain
+  HTTP. Whoever answers a new AP first can adopt it, as with a new UniFi AP.
+  Adopt on a network you trust. Discovery widens this to the AP's subnet for
+  its 15 minutes, which is why it is off by default.
+- Replies carry no counter. A reply recorded on the way can be sent again
+  while the key is the same. With AES-GCM it cannot be altered. The AP's
+  own inform sent back to it is refused, as it has no reply type.
+- AES-CBC, used until the controller switches GCM on, has no integrity
+  check.
+- The guest portal's cookie format is the controller's.
+
+**Rules**
+
+1. After adoption, a reply counts only if it decodes under the AP's own key.
+   A packet that is not encrypted is never taken. Once the controller has
+   switched GCM on, only GCM replies count.
+2. A new key for an adopted AP comes from the controller under the old key,
+   or over SSH from a client with the site's device login. A source address
+   alone is enough only until the controller has answered under the AP's
+   key for the first time (a second try of an adoption), never after.
+3. Text from the controller (replies, `system_cfg`) is data. Before it
+   becomes part of a file name, a shell script, a `uci` batch or an `nft`
+   ruleset it is checked against the characters that place allows, or
+   quoted by the one function for that place (`shQuote`, the UCI batch
+   writer). When in doubt the value is refused and the log says so.
+4. A file that root writes and then runs, or reads back and believes, never
+   sits in `/tmp` or another directory others can write to. The daemon's
+   runtime directory is `/var/run/unifi-openwrt` (mode 700), its state
+   directory `/etc/unifi-openwrt` (mode 700).
+5. Secrets (keys, passphrases, password hashes) travel on stdin and are
+   stored mode 600. They are never part of a command line, and a log line
+   shows `<secret>` in their place, nothing worked out from them.
+6. When a security setting cannot be applied as the controller asked, the
+   WLAN or the feature stays off. It is never opened with weaker settings.
+   A guest WLAN whose rules cannot be built or loaded is cut off: Its
+   clients would otherwise be ordinary clients of the LAN. Not yet closed:
+   The rules are loaded some seconds after a new guest WLAN is on the air,
+   and they are not loaded when the AP cannot be read at that moment.
+7. Every listener is named here with who may reach it. The adoption
+   responder (TCP 2222 by default): The controller's addresses (the inform
+   host, `option console`), the AP's own address, and with discovery the
+   AP's subnet for its 15 minutes. Two commands, no shell. `snmpd` (UDP
+   161) runs only when the controller switches SNMP on, with its
+   community. The portal callback (TCP 8882): Any host of the LAN
+   and guests, takes only a cookie made with the AP's portal token. The
+   portal redirector (TCP 8085) and the guest DNS forwarder (5300) listen
+   on the AP's address, so any host of the LAN can reach them: The first
+   only answers with a redirect to the portal, the second only forwards
+   DNS to the LAN's servers.
+
+Tests that fail when a rule is broken: Rule 1 `TestInformOnceKey`,
+`TestInformOnceGCMOnly`, `TestInformOnceReflected`. Rule 2
+`TestApplyAdoptOnAdoptedAP`, `TestLoadOldState`, `TestKeysFromReplies`.
+Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
+`TestUCIBatchControlCharacters`. Rule 4 `TestNoSharedTempFiles`,
+`TestRuntimeDirectory`. Rule 5 `TestSecretsInThePlanText`,
+`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`. Rule 7 has none yet. A
+change near one of these places adds to them.
+
+Found a hole? See `SECURITY.md`: Report it in private.
 
 ## Protocol: Inform, adoption, keys
 
@@ -106,6 +192,21 @@ Network 10.6 uses two paths; handle both.
 2. **Inform reply.** A `setparam` whose `mgmt_cfg` holds `authkey=` and
    `use_aes_gcm=true`. Accept a new key from `mgmt_cfg` only while still on
    the factory key (otherwise a device can get stuck re-adopting).
+
+**Once adopted**, the AP's key is what proves the controller:
+
+- A reply counts only under the AP's own key. One under the factory key is
+  ignored and logged: That key is public, so anyone who can answer in the
+  controller's place could send it.
+- Over SSH, a `set-adopt` with another key is taken only from a client that
+  logged in with the site's device login (`users.N` in `system_cfg`, a
+  SHA-512 crypt hash). The source address alone is not enough, as a host of
+  the same network can borrow it. This holds from the controller's first
+  answer under the AP's key. Until then a repeated `set-adopt` replaces the
+  key, as after an adoption that did not complete.
+- `set-inform` only moves the inform URL. It is taken as before.
+- An AP whose controller is gone is made pending again by deleting
+  `state.json` in the daemon's state directory and restarting the service.
 
 After the key: A `setparam` with `mgmt_cfg` (cfgversion, LED, STUN and
 management URLs) and then the full `system_cfg` (several KB of
@@ -273,7 +374,10 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    AP interfaces re-attach to rebuilt bridges such as `br-lan` / `br-lan.1` —
    and system reload). Before that the daemon backs up the touched packages
    and starts an on-AP timer that restores them after 5 minutes unless
-   confirmed.
+   confirmed. The timer's script and the confirmation marker are in
+   `/var/run/unifi-openwrt` (mode 700), like every file the daemon writes
+   and then runs or trusts: In `/tmp` any local user could put a file of the
+   same name there first.
 4. **Health check.** 20 s later: Every enabled radio that has interfaces must
    be up (`ubus call network.wireless status`) and each of its AP interfaces
    must be on the air. netifd reports a radio as up once its setup has run,
@@ -301,8 +405,10 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    confirm (the timer exits, backups are removed); not OK -> roll back at
    once. A radio left with no interfaces (Disable device) is fine.
 
-The translator only disables AP interfaces the controller no longer lists;
-it never deletes them.
+The translator disables AP interfaces the controller no longer lists and
+keeps their UCI sections. When a WLAN is renamed and keeps the same radio
+and `wireless.N` index, the translator reuses its `unifi_<radio>_<N>`
+section. Cleanup skips that section even though it still has the old SSID.
 
 **Automatic channel that hostapd cannot choose.** `channel 'auto'` leaves
 the choice to hostapd (ACS). On `mwl8k` (Linksys E4200 v2) hostapd chose
@@ -361,7 +467,7 @@ A requested feature the AP lacks is left off and noted ("clamped").
 | `vlan.N`, `bridge.N` | per-VLAN bridge on the cable port. See [VLANs](#vlans) |
 | `mesh.*`, the `vwire` VAP | mesh-uplink watcher. See [Mesh](#mesh-wireless-uplink) |
 | `system.timezone`, `ntpclient.N.server` | `system.@system[0].timezone`, `system.ntp.server`. The daemon also compares the AP's clock with the controller's once a minute (`server_time_in_utc` in every reply). More than 30 s apart: It restarts `sysntpd`, and if the clock is still off two minutes later it sets the controller's time. Reason: On an AP with a DHCP address, OpenWrt can start the jailed `ntpd` before the lease arrives; the jail keeps the empty `resolv.conf` of that moment, so `ntpd` never resolves its servers and the clock stays wrong after every boot |
-| `netconf`, `dhcpc`, `route`, `resolv` (management IP) | `network.lan` `proto dhcp` or `static` (`ipaddr`, `netmask`, `gateway`, `dns`). A static address other than the one the daemon reaches the AP on is refused |
+| `netconf`, `dhcpc`, `route`, `resolv` (management IP) | `network.lan` `proto dhcp` or `static` (`ipaddr`, `netmask`, `gateway`, `dns`). An explicit `proto none` leaves the LAN unnumbered so a separate management interface can own the default route. A static address other than the one the daemon reaches the AP on is refused |
 | `users.N` (site Device SSH Authentication, sha512-crypt) | extra uid-0 logins in `/etc/passwd` / `/etc/shadow`; only accounts listed in `/etc/unifi-openwrt/users` are touched, never root or system accounts |
 | `syslog.remote.*` | Plain: `logd` with `log_ip` / `log_port` / `log_proto`; encrypted: The daemon forwards itself ([Encrypted remote syslog](#encrypted-remote-syslog)) |
 | `snmp.*` (`version`, `community`, `user.N`) | `/etc/unifi-openwrt/snmpd.conf` (mode 600) and an snmpd procd instance while it exists. OpenWrt's own `snmpd` service is stopped and disabled then, because it would hold port 161 with its default config. OpenWrt's `snmpd` package is `snmpd-nossl`, so SNMPv3 auth/priv is not available |
@@ -959,6 +1065,9 @@ inform VAP whose `name` equals the inform's `uplink`, with `usage: "uplink"`,
 site mesh ESSID has 16 hex digits, so `serialno` is needed. The daemon sends
 the parent BSSID as the one station and, as `serialno`, the LAN device that
 BSSID belongs to (matched as in [RF scan](#rf-scan-and-80211k-neighbour-list)).
+For a station on another bridge, parent matching also considers non-local
+MACs learned on that station's bridge port. The device MAC must be visible
+in ARP or a forwarding table and match uniquely. No probes are sent.
 The controller then sets `uplink.type=wireless`, `uplink_ap_mac`,
 `is_mesh_v3`, signal and rates.
 

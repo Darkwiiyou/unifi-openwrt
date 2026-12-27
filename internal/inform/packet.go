@@ -199,6 +199,11 @@ func Decode(body []byte, keyHex string) (*Header, []byte, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// A packet that is not encrypted proves nothing about its sender, so it
+	// is never taken: Neither controller nor device sends one.
+	if h.Flags&(FlagGCM|FlagEncrypted) == 0 {
+		return nil, nil, errors.New("inform: packet is not encrypted")
+	}
 	data := payload
 	switch {
 	case h.Flags&FlagGCM != 0:
