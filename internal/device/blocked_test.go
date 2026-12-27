@@ -67,6 +67,18 @@ func TestGuestAuth(t *testing.T) {
 	}
 }
 
+func TestExpiredGuestDeadline(t *testing.T) {
+	x := newSession(t)
+	x.S.Key, x.S.Adopted = newKey, true
+	now := time.Unix(1800000000, 0)
+	for _, end := range []int64{now.Unix() - 1, now.Unix()} {
+		o, err := x.Handle([]byte(fmt.Sprintf(`{"_type":"cmd","cmd":"authorize-guest","mac":"02:00:00:00:00:03","end":%d,"minutes":60}`, end)), now)
+		if err != nil || len(o.Actions) > 0 || len(x.S.Guests) > 0 {
+			t.Fatalf("expired grant: %v %v", o.Actions, err)
+		}
+	}
+}
+
 func TestPruneHistory(t *testing.T) {
 	d := t.TempDir()
 	for i := 0; i < 25; i++ {

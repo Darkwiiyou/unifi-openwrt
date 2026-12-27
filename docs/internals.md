@@ -1154,8 +1154,10 @@ controller copies both to the device record. Without the token the login
 can never reach the AP.
 
 The AP decrypts the cookie, checks `ap` is its own MAC and that it has not
-expired, adds the client to the nftables `authorized` set with the remaining
-time as timeout, and redirects to `url`. A forged cookie gets 403.
+expired, installs the grant and redirects to `url`. An invalid cookie gets
+403. The timeout uses whole seconds rounded down. The daemon declines
+a grant with less than one second left and ignores expired controller
+deadlines even when the same command includes a duration.
 
 ## RF scan and 802.11k neighbour list
 

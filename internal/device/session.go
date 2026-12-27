@@ -582,6 +582,9 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 		}
 		end := now.Add(8 * time.Hour).Unix() // the controller's default (expire 480 min)
 		switch {
+		case r.End != 0 && r.End <= now.Unix():
+			o.Events = append(o.Events, "cmd authorize-guest: expired grant ignored")
+			return
 		case r.End > now.Unix():
 			end = r.End
 		case r.Minutes > 0:

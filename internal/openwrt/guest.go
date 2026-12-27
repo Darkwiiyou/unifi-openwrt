@@ -313,12 +313,13 @@ func (cl *Client) AuthorizeGuest(mac string, ttl time.Duration) error {
 	if !macOK.MatchString(mac) {
 		return fmt.Errorf("bad MAC %q", mac)
 	}
-	if ttl < time.Minute {
-		ttl = time.Minute
+	seconds, err := guestSeconds(ttl)
+	if err != nil {
+		return err
 	}
-	_, err := cl.Run(fmt.Sprintf(`nft list table bridge unifi_guest >/dev/null 2>&1 || exit 0
+	_, err = cl.Run(fmt.Sprintf(`nft list table bridge unifi_guest >/dev/null 2>&1 || exit 0
 nft delete element bridge unifi_guest authorized { %[1]s } 2>/dev/null
-nft add element bridge unifi_guest authorized { %[1]s timeout %[2]ds }`, mac, int(ttl.Seconds())))
+nft add element bridge unifi_guest authorized { %[1]s timeout %[2]ds }`, mac, seconds))
 	return err
 }
 
