@@ -152,9 +152,14 @@ func TestPortalScriptPid(t *testing.T) {
 			os.WriteFile(filepath.Join(dir, "proc", pid, "cmdline"), []byte(cmdline), 0o644)
 		}
 		s := strings.NewReplacer("/var/run/unifi-portal.pid", dir+"/pid", "/var/run/unifi-openwrt", dir+"/run", "/proc/", dir+"/proc/").Replace(script)
-		pre := "set -e\nkill() { echo \"kill $*\" >> " + dir + "/calls; return 1; }\nuhttpd() { echo started >> " + dir + "/calls; }\nchmod() { :; }\n"
+		pre := "set -e\nkill() { echo \"kill $*\" >> " + dir + "/calls; return 1; }\nuhttpd() { echo stdout; echo stderr >&2; echo started >> " + dir + "/calls; }\nchmod() { :; }\n"
 		os.Remove(filepath.Join(dir, "calls"))
-		out, err := exec.Command(sh, "-c", pre+s+"\necho end").CombinedOutput()
+		out, err := exec.Command(sh, "-c", pre+s+"\nwait\necho end").CombinedOutput()
+		// A real redirector stays up. An inherited pipe keeps Run waiting
+		// for EOF and the inform loop never gets to open the listener.
+		if strings.Contains(string(out), "stdout") || strings.Contains(string(out), "stderr") {
+			t.Errorf("redirector inherited the provisioning pipes: %s", out)
+		}
 		calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 		return string(out) + string(calls), err
 	}

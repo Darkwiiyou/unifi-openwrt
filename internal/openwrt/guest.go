@@ -308,7 +308,7 @@ if [ -f /var/run/unifi-portal.pid ] && [ -r /proc/$(cat /var/run/unifi-portal.pi
   rm -f /var/run/unifi-portal.pid; rm -rf /tmp/unifi-portal
 fi
 if ! { `+portalOurs+`; }; then
-  uhttpd -f -p 0.0.0.0:%d -h $P -x /cgi-bin -E /cgi-bin/r -D -t 10 -T 5 -A 0 -N 50 &
+  uhttpd -f -p 0.0.0.0:%d -h $P -x /cgi-bin -E /cgi-bin/r -D -t 10 -T 5 -A 0 -N 50 </dev/null >/dev/null 2>&1 &
   echo $! > /var/run/unifi-portal.pid
 fi
 `, cgi, PortalPort)
