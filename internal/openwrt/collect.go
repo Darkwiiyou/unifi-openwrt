@@ -407,7 +407,7 @@ func Parse(out []byte, now time.Time) (*Snapshot, error) {
 		case "port":
 			kv := keyvals(secs.get(name))
 			p := Port{Name: f[1], MAC: kv["mac"], Up: kv["oper"] == "up", FullDuplex: kv["duplex"] == "full"}
-			p.Speed = int(atoi(kv["speed"]))
+			p.Speed = atoi32(kv["speed"])
 			p.RxBytes, p.TxBytes = atoi(kv["rx_bytes"]), atoi(kv["tx_bytes"])
 			p.RxPkts, p.TxPkts = atoi(kv["rx_packets"]), atoi(kv["tx_packets"])
 			if n, err := strconv.ParseInt(kv["brport"], 0, 32); err == nil {
@@ -547,9 +547,9 @@ func parseWirelessStatus(b []byte) []wifiDevice {
 		if r.Disabled || band == "" {
 			continue
 		}
-		d := wifiDevice{Section: sec, Band: band, Channel: int(atoi(r.Config.Channel)), Width: 20}
-		if w := atoi(strings.Trim(r.Config.HTMode, "EHTV+-")); w > 20 {
-			d.Width = int(w)
+		d := wifiDevice{Section: sec, Band: band, Channel: atoi32(r.Config.Channel), Width: 20}
+		if w := atoi32(strings.Trim(r.Config.HTMode, "EHTV+-")); w > 20 {
+			d.Width = w
 		}
 		for _, i := range r.Interfaces {
 			if i.Ifname != "" {
@@ -953,6 +953,16 @@ func keyvals(b []byte) map[string]string {
 func atoi(s string) int64 {
 	n, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	return n
+}
+
+// atoi32 is atoi for small numbers kept as int (a speed, a channel, a
+// width): A value that does not fit 32 bits is zero, not cut off.
+func atoi32(s string) int {
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
+	if err != nil {
+		return 0
+	}
+	return int(n)
 }
 
 // CollectScript returns the read-only shell script Collect runs.
