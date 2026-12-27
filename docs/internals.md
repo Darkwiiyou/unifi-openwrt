@@ -394,10 +394,11 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    BSSes are marked still starting so the retry loop rides out a 60 s CAC and
    judges them once on the air; if only DFS-waiting siblings remain when the
    tries run out on a 10-minute weather-radar channel, DFS alone is accepted). A
-   daemon on the AP must still get a TCP connection to the controller's
-   inform port (the radios say nothing about the wired side: A controller
-   that sets a static AP to DHCP on a network without a DHCP server leaves
-   the radios up and the AP unreachable). IP settings rolled back for that
+   daemon on the AP must reach the inform host on its explicit port or the
+   scheme default (80 for HTTP, 443 for HTTPS). HTTPS also requires a TLS
+   handshake with a valid certificate for the URL host. The check sends no
+   inform and uses the same address lookup as the POST. A failed check
+   triggers rollback even with healthy radios. IP settings rolled back for that
    reason are remembered (`network-refused.txt` in the state directory) and
    left out of later plans, with a note in the log, until the controller
    asks for other IP settings: Without that, every later change would take

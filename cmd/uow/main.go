@@ -708,24 +708,12 @@ func netSig(ops []translate.Op) string {
 	return strings.Join(l, "\n")
 }
 
-// reachable: a TCP connection to the controller's inform port opens (to
-// the address the inform POST uses, see inform.DialContext).
+// Use the inform POST's routing and system trust roots, without posting
+// another inform while an apply is waiting for confirmation.
 func reachable(informURL string) error {
-	u, err := url.Parse(informURL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("bad inform URL %q", informURL)
-	}
-	host := u.Host
-	if u.Port() == "" {
-		host = net.JoinHostPort(u.Hostname(), "80")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := inform.DialContext(ctx, "tcp", host)
-	if err != nil {
-		return err
-	}
-	return c.Close()
+	return checkInformEndpoint(ctx, informURL, inform.DialContext, nil)
 }
 
 // sameAddr: a and b are one address, whatever their spelling.
