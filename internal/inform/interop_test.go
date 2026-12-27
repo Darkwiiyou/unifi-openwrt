@@ -3,7 +3,7 @@
 package inform
 
 // Interop with other implementations, by files (no import of their code):
-//   INFORM_INTEROP_OUT=dir  writes our packets (pending-cbc.bin, adopted-gcm.bin)
+//   INFORM_INTEROP_OUT=dir  writes our packets (pending-gcm.bin, adopted-gcm.bin)
 //   INFORM_INTEROP_IN=dir   decodes *.reply.bin written by the other side
 // Skipped unless one of them is set. See docs/internals.md.
 
@@ -25,7 +25,7 @@ func TestInteropWrite(t *testing.T) {
 	for name, c := range map[string]struct {
 		c   Cipher
 		key string
-	}{"pending-cbc": {CBC, DefaultKeyHex}, "adopted-gcm": {GCM, interopAdoptedKey}} {
+	}{"pending-gcm": {GCM, DefaultKeyHex}, "adopted-gcm": {GCM, interopAdoptedKey}} {
 		pkt, err := Encode(testMAC, c.key, c.c, body, nil)
 		if err != nil {
 			t.Fatal(err)

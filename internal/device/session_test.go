@@ -17,13 +17,26 @@ import (
 const newKey = "a066a066a066a066a066a066a066a066"
 
 func newSession(t *testing.T) *Session {
-	return &Session{
+	now := time.Now()
+	x := &Session{
 		S: NewState("http://192.168.1.1:8080/inform"),
 		Dev: inform.Device{MAC: net.HardwareAddr{2, 0x6f, 0x77, 0x72, 0x74, 1}, IP: "192.168.1.50",
 			Netmask: "255.255.255.0", Gateway: "192.168.1.1", Hostname: "t"},
-		Boot:     time.Now(),
+		Boot:     now,
 		StateDir: t.TempDir(),
 	}
+	x.OpenInformAdoption(now)
+	return x
+}
+
+func adoptedSession(t *testing.T) *Session {
+	x := newSession(t)
+	x.ApplyAdopt(AdoptRequest{Key: newKey})
+	return x
+}
+
+func authenticatedSession() *Session {
+	return &Session{S: State{Key: newKey, GCM: true, Adopted: true}}
 }
 
 func handle(t *testing.T, x *Session, reply string) Outcome {
@@ -39,13 +52,18 @@ func handle(t *testing.T, x *Session, reply string) Outcome {
 // setparam{mgmt_cfg with authkey, use_aes_gcm} -> device switches key + GCM.
 func TestAdoptionViaMgmtCfg(t *testing.T) {
 	x := newSession(t)
-	o := handle(t, x, `{"_type":"setparam","mgmt_cfg":"capability=notif,notif-assoc-stat\nselfrun_guest_mode=pass\ncfgversion=1111222233334444\nled_enabled=true\nstun_url=stun://192.168.1.1:3478/\nmgmt_url=https://192.168.1.1:8443/manage/site/default\nauthkey=`+newKey+`\nuse_aes_gcm=true\nreport_crash=true\n","server_time_in_utc":"1"}`)
-	if !x.S.Adopted || x.S.Key != newKey || !x.S.GCM || x.S.CfgVersion != "1111222233334444" {
+	o, err := x.AdoptFromInform([]byte(`{"_type":"setparam","mgmt_cfg":"capability=notif,notif-assoc-stat\nselfrun_guest_mode=pass\ncfgversion=1111222233334444\nled_enabled=true\nstun_url=stun://192.168.1.1:3478/\nmgmt_url=https://192.168.1.1:8443/manage/site/default\nauthkey=`+newKey+`\nuse_aes_gcm=true\nreport_crash=true\n","server_time_in_utc":"1"}`), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !x.S.Adopted || x.S.Key != newKey || !x.S.GCM || x.S.CfgVersion != "0" || x.InformAdoptionOpen(time.Now()) {
 		t.Fatalf("state after adoption: %+v", x.S)
 	}
 	if !o.Immediate || !o.Changed {
 		t.Errorf("outcome %+v", o)
 	}
+	// Provisioning is a separate reply authenticated with the new key.
+	handle(t, x, `{"_type":"setparam","mgmt_cfg":"cfgversion=1111222233334444\nled_enabled=true\n"}`)
 	js, _ := x.Payload(time.Now())
 	var m map[string]any
 	json.Unmarshal(js, &m)
@@ -101,7 +119,9 @@ func TestAdoptedPayloadStats(t *testing.T) {
 // A later mgmt_cfg must not replace an adopted key (stuck-adopt bug).
 func TestAuthkeyOnlyFromDefault(t *testing.T) {
 	x := newSession(t)
-	handle(t, x, `{"_type":"setparam","mgmt_cfg":"authkey=`+newKey+`\n"}`)
+	if _, err := x.AdoptFromInform([]byte(`{"_type":"setparam","mgmt_cfg":"authkey=`+newKey+`\nuse_aes_gcm=true\n"}`), time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	handle(t, x, `{"_type":"setparam","mgmt_cfg":"authkey=ffffffffffffffffffffffffffffffff\n"}`)
 	if x.S.Key != newKey {
 		t.Fatalf("key replaced: %s", x.S.Key)
@@ -109,8 +129,7 @@ func TestAuthkeyOnlyFromDefault(t *testing.T) {
 }
 
 func TestFullProvisioningSavesButDoesNotLogSystemCfg(t *testing.T) {
-	x := newSession(t)
-	handle(t, x, `{"_type":"setparam","mgmt_cfg":"authkey=`+newKey+`\n"}`)
+	x := adoptedSession(t)
 	o := handle(t, x, `{"_type":"setparam","cfgversion":"abcdabcdabcdabcd","system_cfg":"aaa.1.ssid=HomeWiFi\naaa.1.wpa_psk=SECRETSECRET\nradio.1.phyname=wifi0\n","blocked_sta":"","mgmt_cfg":"cfgversion=abcdabcdabcdabcd\n"}`)
 	if x.S.CfgVersion != "abcdabcdabcdabcd" {
 		t.Errorf("cfgversion %s", x.S.CfgVersion)
@@ -122,8 +141,75 @@ func TestFullProvisioningSavesButDoesNotLogSystemCfg(t *testing.T) {
 	}
 }
 
+func TestPendingReplyCannotApplyConfiguration(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	x := &Session{S: NewState("http://192.0.2.1:8080/inform"), StateDir: t.TempDir()}
+	x.OpenInformAdoption(now)
+	js := []byte(`{"_type":"setparam","mgmt_cfg":"authkey=` + newKey + `\nuse_aes_gcm=true\n","system_cfg":"users.1.name=admin\nusers.1.password=$1$example\n"}`)
+	if _, err := x.AdoptFromInform(js, now); err == nil {
+		t.Fatal("factory-key reply with system_cfg accepted")
+	}
+	if x.S.Adopted || x.S.Key != inform.DefaultKeyHex {
+		t.Fatalf("pending state changed: %+v", x.S)
+	}
+	if _, err := os.Stat(x.StateDir + "/system_cfg.txt"); !os.IsNotExist(err) {
+		t.Fatalf("system_cfg was written: %v", err)
+	}
+	if _, err := x.Handle([]byte(`{"_type":"setparam","system_cfg":"users.1.name=admin\n"}`), now); err == nil {
+		t.Fatal("ordinary reply handler accepted a pending session")
+	}
+}
+
+func TestInformAdoptionWindowExpires(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	x := &Session{S: NewState("http://192.0.2.1:8080/inform")}
+	x.OpenInformAdoption(now)
+	js := []byte(`{"_type":"setparam","mgmt_cfg":"authkey=` + newKey + `\nuse_aes_gcm=true\n"}`)
+	if _, err := x.AdoptFromInform(js, now.Add(InitialAdoptionWindow+time.Second)); err == nil {
+		t.Fatal("expired factory-key adoption accepted")
+	}
+}
+
+func TestInformAdoptionRejectsEncodedFactoryKey(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	x := &Session{S: NewState("http://192.0.2.1:8080/inform")}
+	x.OpenInformAdoption(now)
+	js := []byte(`{"_type":"setparam","mgmt_cfg":"authkey=` + strings.ToUpper(inform.DefaultKeyHex) + `\nuse_aes_gcm=true\n"}`)
+	if _, err := x.AdoptFromInform(js, now); err == nil {
+		t.Fatal("uppercase factory key accepted as a per-device key")
+	}
+	if x.S.Adopted || x.S.Key != inform.DefaultKeyHex {
+		t.Fatalf("pending state changed: %+v", x.S)
+	}
+}
+
+func TestAdoptedStateRequiresPrivateKey(t *testing.T) {
+	x := authenticatedSession()
+	x.S.Key = strings.ToUpper(inform.DefaultKeyHex)
+	if _, err := x.Handle([]byte(`{"_type":"setparam","system_cfg":"users.1.name=admin\n"}`), time.Now()); err == nil {
+		t.Fatal("adopted state with the public factory key handled configuration")
+	}
+}
+
+func TestInformAdoptionWindowIsNotRestored(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	x := &Session{S: NewState("http://192.0.2.1:8080/inform")}
+	x.OpenInformAdoption(now)
+	p := t.TempDir() + "/state.json"
+	if err := x.S.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	s, ok, err := Load(p)
+	if err != nil || !ok {
+		t.Fatalf("load: ok=%v err=%v", ok, err)
+	}
+	if (&Session{S: s}).InformAdoptionOpen(now.Add(time.Minute)) {
+		t.Fatal("restart restored the factory-key adoption window")
+	}
+}
+
 func TestUpgradeIsNeverApplied(t *testing.T) {
-	x := newSession(t)
+	x := adoptedSession(t)
 	before := x.Boot
 	time.Sleep(time.Millisecond)
 	o := handle(t, x, `{"_type":"upgrade","version":"6.8.9.99999","url":"http://192.168.1.1:8080/dl/firmware/x.bin","sha256sum":"00"}`)
@@ -133,13 +219,12 @@ func TestUpgradeIsNeverApplied(t *testing.T) {
 }
 
 func TestSetdefaultAndCmds(t *testing.T) {
-	x := newSession(t)
-	handle(t, x, `{"_type":"setparam","mgmt_cfg":"authkey=`+newKey+`\nuse_aes_gcm=true\n"}`)
+	x := adoptedSession(t)
 	handle(t, x, `{"_type":"cmd","cmd":"setdefault"}`)
-	if x.S.Adopted || x.S.Key != inform.DefaultKeyHex || x.S.GCM || x.S.CfgVersion != "0" {
+	if x.S.Adopted || x.S.Key != inform.DefaultKeyHex || !x.S.GCM || x.S.CfgVersion != "0" || !x.InformAdoptionOpen(time.Now()) {
 		t.Fatalf("after setdefault: %+v", x.S)
 	}
-	handle(t, x, `{"_type":"cmd","cmd":"set-adopt","key":"`+newKey+`","uri":"http://192.168.1.1:8080/inform"}`)
+	x.ApplyAdopt(AdoptRequest{URL: "http://192.168.1.1:8080/inform", Key: newKey})
 	if !x.S.Adopted || x.S.Key != newKey {
 		t.Fatalf("after set-adopt: %+v", x.S)
 	}
@@ -219,7 +304,7 @@ func TestApplyAdoptLearnsInformAddr(t *testing.T) {
 // mgmt_cfg moves the inform URL to a name: the controller has just
 // answered at the previous address, so that is the name's address.
 func TestInformURLNameFromMgmtCfgLearnsAddr(t *testing.T) {
-	x := newSession(t)
+	x := adoptedSession(t)
 	handle(t, x, `{"_type":"setparam","mgmt_cfg":"cfgversion=1\ninform_url=http://unifi.test:8080/inform\n"}`)
 	if x.S.InformURL != "http://unifi.test:8080/inform" || x.S.InformAddr["unifi.test"] != "192.168.1.1" {
 		t.Fatalf("inform_url %q, learned %v", x.S.InformURL, x.S.InformAddr)
@@ -229,8 +314,8 @@ func TestInformURLNameFromMgmtCfgLearnsAddr(t *testing.T) {
 // "Override inform host": the controller repeats the setparam until the
 // device reports the new address.
 func TestInformURLFromMgmtCfg(t *testing.T) {
-	x := newSession(t)
-	handle(t, x, `{"_type":"setparam","mgmt_cfg":"authkey=`+newKey+`\ncfgversion=1\n"}`)
+	x := adoptedSession(t)
+	handle(t, x, `{"_type":"setparam","mgmt_cfg":"cfgversion=1\n"}`)
 	o := handle(t, x, `{"_type":"setparam","mgmt_cfg":"cfgversion=1\ninform_url=http://192.168.1.9:8080/inform\n"}`)
 	if x.S.InformURL != "http://192.168.1.9:8080/inform" || !o.Changed || !o.Immediate {
 		t.Fatalf("inform_url %q changed=%v immediate=%v", x.S.InformURL, o.Changed, o.Immediate)
@@ -255,7 +340,7 @@ func TestInformURLFromMgmtCfg(t *testing.T) {
 // A setparam the controller keeps repeating unchanged must not keep the
 // device informing twice a second for ever.
 func TestRepeatedSetparamStopsHurrying(t *testing.T) {
-	x := newSession(t)
+	x := adoptedSession(t)
 	same := `{"_type":"setparam","mgmt_cfg":"cfgversion=7\nsomething_new=1\n"}`
 	var got []bool
 	for i := 0; i < 6; i++ {
@@ -292,7 +377,7 @@ func TestSSHAdoptAllowed(t *testing.T) {
 
 func TestServerTime(t *testing.T) {
 	for v, want := range map[string]int64{`"1700000000000"`: 1700000000, `1700000000000`: 1700000000, `""`: 0, `"x"`: 0} {
-		x := &Session{}
+		x := authenticatedSession()
 		o, err := x.Handle([]byte(`{"_type":"noop","interval":10,"server_time_in_utc":`+v+`}`), time.Now())
 		if err != nil {
 			t.Fatal(err)
@@ -301,7 +386,7 @@ func TestServerTime(t *testing.T) {
 			t.Errorf("server_time_in_utc %s: %v", v, got)
 		}
 	}
-	if o, _ := (&Session{}).Handle([]byte(`{"_type":"noop"}`), time.Now()); !o.ServerTime.IsZero() {
+	if o, _ := authenticatedSession().Handle([]byte(`{"_type":"noop"}`), time.Now()); !o.ServerTime.IsZero() {
 		t.Errorf("no server time sent: %v", o.ServerTime)
 	}
 }
@@ -314,7 +399,7 @@ func TestRefusedCommands(t *testing.T) {
 		"close-ssh-session": "not supported",
 		"run":               "refused",
 	} {
-		x := &Session{}
+		x := authenticatedSession()
 		o, err := x.Handle([]byte(`{"_type":"cmd","cmd":"`+cmd+`","token":"`+token+`","password":"p4ss","shellcmd":"reboot","upload_url":"https://192.0.2.1:28082/x"}`), time.Now())
 		if err != nil {
 			t.Fatal(err)
@@ -331,7 +416,7 @@ func TestRefusedCommands(t *testing.T) {
 
 func TestRawReplyHidesSecrets(t *testing.T) {
 	const token = "VGhpcyBpcyBhIG9uZS10aW1lIHRva2VuIGZvciBhbiB1cGxvYWQ="
-	x := &Session{}
+	x := authenticatedSession()
 	o, err := x.Handle([]byte(`{"_type":"cmd","cmd":"something-new","token":"`+token+`","pinned_pubkey":"sha256//abc","note":"kept"}`), time.Now())
 	if err != nil {
 		t.Fatal(err)

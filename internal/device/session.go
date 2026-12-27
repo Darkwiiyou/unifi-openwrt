@@ -48,8 +48,10 @@ type State struct {
 	InformAddr map[string]string `json:"inform_addr,omitempty"`
 }
 
+const InitialAdoptionWindow = 15 * time.Minute
+
 func NewState(informURL string) State {
-	return State{Key: inform.DefaultKeyHex, CfgVersion: "0", InformURL: informURL, Version: inform.U7PG2Version}
+	return State{Key: inform.DefaultKeyHex, GCM: true, CfgVersion: "0", InformURL: informURL, Version: inform.U7PG2Version}
 }
 
 func Load(path string) (State, bool, error) {
@@ -64,6 +66,9 @@ func Load(path string) (State, bool, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return State{}, false, err
 	}
+	// Replies are accepted only in GCM mode. Normalize older saved states so
+	// an upgrade cannot resume legacy CBC informs.
+	s.GCM = true
 	return s, true, nil
 }
 
@@ -89,6 +94,10 @@ type Session struct {
 	StateDir string // where state.json and system_cfg.txt live (mode 700)
 	SSHPort  int    // reported as sshd_port: where the console SSHes to adopt
 	ledKnown bool
+	// informAdoptUntil is deliberately process-local: a restart closes, rather
+	// than reopens, the factory-key adoption window. time.Time's monotonic part
+	// keeps a wall-clock correction from extending it.
+	informAdoptUntil time.Time
 	// the last setparam and how often it was repeated unchanged
 	lastParam  [sha256.Size]byte
 	sameParams int
@@ -111,10 +120,17 @@ type Session struct {
 }
 
 func (x *Session) Cipher() inform.Cipher {
-	if x.S.GCM {
-		return inform.GCM
+	return inform.GCM
+}
+
+func (x *Session) OpenInformAdoption(now time.Time) {
+	if !x.S.Adopted && x.S.Key == inform.DefaultKeyHex {
+		x.informAdoptUntil = now.Add(InitialAdoptionWindow)
 	}
-	return inform.CBC
+}
+
+func (x *Session) InformAdoptionOpen(now time.Time) bool {
+	return !x.S.Adopted && x.S.Key == inform.DefaultKeyHex && !x.informAdoptUntil.IsZero() && !now.After(x.informAdoptUntil)
 }
 
 // Payload builds the next inform body.
@@ -244,8 +260,17 @@ func serverTime(v any) time.Time {
 	return time.UnixMilli(ms)
 }
 
-// Handle applies a decoded reply to the session.
+// Handle applies a decoded reply to an adopted session. The caller must first
+// authenticate the packet with the session key; pending sessions use
+// AdoptFromInform, whose deliberately smaller state transition cannot apply
+// controller configuration.
 func (x *Session) Handle(js []byte, now time.Time) (Outcome, error) {
+	if !x.S.Adopted || strings.EqualFold(x.S.Key, inform.DefaultKeyHex) {
+		return Outcome{}, errors.New("reply refused before authenticated adoption")
+	}
+	if _, err := inform.ParseKey(x.S.Key); err != nil {
+		return Outcome{}, fmt.Errorf("reply refused with invalid session key: %w", err)
+	}
 	var r Reply
 	if err := json.Unmarshal(js, &r); err != nil {
 		return Outcome{}, fmt.Errorf("reply is not JSON: %w", err)
@@ -272,7 +297,7 @@ func (x *Session) Handle(js []byte, now time.Time) (Outcome, error) {
 		o.Actions = append(o.Actions, "reboot")
 		o.Events = append(o.Events, "reboot requested")
 	case "setdefault":
-		x.setdefault(&o)
+		x.setdefault(now, &o)
 	case "cmd":
 		x.cmd(r, js, now, &o)
 	default:
@@ -292,6 +317,63 @@ func (x *Session) Handle(js []byte, now time.Time) (Outcome, error) {
 			break
 		}
 	}
+	return o, nil
+}
+
+// AdoptFromInform handles the only reply allowed under the public factory
+// key. During the process-local initial-adoption window it may install a valid
+// per-device key and turn on GCM, but it cannot apply system_cfg, client
+// blocks, commands, URLs, LEDs, or any other controller state. The controller
+// sends those again under the new key after adoption.
+func (x *Session) AdoptFromInform(js []byte, now time.Time) (Outcome, error) {
+	if !x.InformAdoptionOpen(now) {
+		return Outcome{}, errors.New("factory-key inform adoption is not open")
+	}
+	var r Reply
+	if err := json.Unmarshal(js, &r); err != nil {
+		return Outcome{}, fmt.Errorf("reply is not JSON: %w", err)
+	}
+	if r.Type != "setparam" {
+		return Outcome{}, fmt.Errorf("factory-key reply type %q refused", r.Type)
+	}
+	if r.SystemCfg != "" || r.BlockedSta != nil {
+		return Outcome{}, errors.New("factory-key adoption reply carries privileged configuration")
+	}
+	var authkey string
+	gcm := false
+	for _, line := range strings.Split(r.MgmtCfg, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "authkey":
+			if authkey != "" && authkey != v {
+				return Outcome{}, errors.New("factory-key adoption reply carries conflicting authkeys")
+			}
+			authkey = v
+		case "use_aes_gcm":
+			gcm = v == "true"
+		}
+	}
+	if authkey == "" || strings.EqualFold(authkey, inform.DefaultKeyHex) {
+		return Outcome{}, errors.New("factory-key adoption reply has no per-device authkey")
+	}
+	if _, err := inform.ParseKey(authkey); err != nil {
+		return Outcome{}, fmt.Errorf("factory-key adoption reply has an invalid authkey: %w", err)
+	}
+	if !gcm {
+		return Outcome{}, errors.New("factory-key adoption reply did not require GCM")
+	}
+	x.S.Key = strings.ToLower(authkey)
+	x.S.GCM = true
+	x.S.Adopted = true
+	x.informAdoptUntil = time.Time{}
+	o := Outcome{Changed: true, Immediate: true, ServerTime: serverTime(r.ServerTime)}
+	if r.Interval > 0 {
+		o.Interval = time.Duration(r.Interval) * time.Second
+	}
+	o.Events = append(o.Events, "ADOPTED from bounded inform reply: new authkey stored, GCM on")
 	return o, nil
 }
 
@@ -349,17 +431,11 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 		x.S.CfgVersion = cv
 		o.Changed = true
 	}
-	// Take a new key only while still on the factory key (unifi-emu: the
-	// classic stuck-adopt bug otherwise).
-	if authkey != "" && authkey != inform.DefaultKeyHex {
-		if x.S.Key == inform.DefaultKeyHex {
-			x.S.Key = authkey
-			x.S.Adopted = true
-			o.Changed = true
-			ev += " ADOPTED: new authkey stored"
-		} else if authkey != x.S.Key {
-			ev += " (ignored a different authkey: already hold a non-default key)"
-		}
+	// Adoption is a separate, bounded transition in AdoptFromInform. An
+	// authenticated controller may repeat the current key, but cannot replace
+	// it through ordinary provisioning.
+	if authkey != "" && authkey != x.S.Key {
+		ev += " (ignored a different authkey: already adopted)"
 	}
 	if gcm == "true" && !x.S.GCM {
 		x.S.GCM = true
@@ -483,10 +559,11 @@ func (x *Session) upgrade(version, url string, now time.Time, o *Outcome) {
 	o.Immediate = true
 }
 
-func (x *Session) setdefault(o *Outcome) {
+func (x *Session) setdefault(now time.Time, o *Outcome) {
 	x.S.Key = inform.DefaultKeyHex
-	x.S.GCM = false
+	x.S.GCM = true
 	x.S.Adopted = false
+	x.OpenInformAdoption(now)
 	x.S.CfgVersion = "0"
 	x.S.MgmtCfg = ""
 	o.Changed = true
@@ -500,7 +577,9 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 	case "set-adopt", "adopt":
 		if r.Key != "" {
 			x.S.Key = r.Key
+			x.S.GCM = true
 			x.S.Adopted = true
+			x.informAdoptUntil = time.Time{}
 		}
 		if r.URI != "" {
 			x.setInformURL(r.URI, "")
@@ -524,7 +603,7 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 		o.Actions = append(o.Actions, "locate:off")
 		o.Events = append(o.Events, "cmd "+r.Cmd+": locate off")
 	case "setdefault":
-		x.setdefault(o)
+		x.setdefault(now, o)
 	case "upgrade":
 		x.upgrade(r.Version, r.URL, now, o)
 	case "kick-sta", "kick", "disassoc-sta":

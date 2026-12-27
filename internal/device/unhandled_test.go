@@ -15,7 +15,7 @@ import (
 func TestUnhandledLedger(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "unhandled.json")
-	x := &Session{S: NewState("http://192.0.2.1:8080/inform"), StateDir: dir, Unhandled: OpenLedger(path),
+	x := &Session{S: State{Key: newKey, GCM: true, Adopted: true, InformURL: "http://192.0.2.1:8080/inform"}, StateDir: dir, Unhandled: OpenLedger(path),
 		KnownSection: func(s string) bool { return s == "radio" }}
 	now := time.Unix(1700000000, 0)
 	for i := 0; i < 2; i++ {

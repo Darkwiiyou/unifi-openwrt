@@ -12,7 +12,8 @@ import (
 )
 
 func TestBlockedSta(t *testing.T) {
-	x := &Session{StateDir: t.TempDir()}
+	x := authenticatedSession()
+	x.StateDir = t.TempDir()
 	o, err := x.Handle([]byte(`{"_type":"setparam","blocked_sta":"AA:BB:CC:00:11:22\n02:00:00:00:00:01\nbogus\naa:bb:cc:00:11:22"}`), time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +44,8 @@ func TestBlockedSta(t *testing.T) {
 }
 
 func TestKickSta(t *testing.T) {
-	x := &Session{StateDir: t.TempDir()}
+	x := authenticatedSession()
+	x.StateDir = t.TempDir()
 	o, _ := x.Handle([]byte(`{"_type":"cmd","cmd":"kick-sta","mac":"02:00:00:00:00:01"}`), time.Now())
 	if !reflect.DeepEqual(o.Actions, []string{"kick:02:00:00:00:00:01"}) {
 		t.Fatalf("actions %v", o.Actions)
@@ -55,7 +57,8 @@ func TestKickSta(t *testing.T) {
 }
 
 func TestGuestAuth(t *testing.T) {
-	x := &Session{StateDir: t.TempDir()}
+	x := authenticatedSession()
+	x.StateDir = t.TempDir()
 	now := time.Unix(1_800_000_000, 0)
 	o, _ := x.Handle([]byte(`{"_type":"cmd","cmd":"authorize-guest","mac":"02:00:00:00:00:A2","minutes":60}`), now)
 	if !reflect.DeepEqual(o.Actions, []string{"guest-auth:02:00:00:00:00:a2"}) || x.S.Guests["02:00:00:00:00:a2"] != now.Add(time.Hour).Unix() {

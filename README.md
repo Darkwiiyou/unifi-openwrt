@@ -106,7 +106,9 @@ device.
    `discovery_from` (the AP announces itself, see [What works](#what-works)), `ft_relay` (fast roaming
    with UniFi APs, on by default) and `ft_verbose`.
 5. **Adopt.** The AP shows up in the UniFi as pending adoption, with the
-   chosen model's name. Click Adopt.
+   chosen model's name. Click Adopt. Inform-reply adoption is accepted for
+   15 minutes after the initial state is created; SSH adoption remains
+   available afterward.
 6. **Watch the log:** `logread -e uow`. It shows the adoption, every plan of
    changes, what was applied, clamped or skipped, and each rollback.
    When the plans look right, set `apply '1'` and restart the service.
@@ -144,7 +146,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 
 | UniFi feature | Status |
 |---|---|
-| Adoption, Remove, adopt again | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (SSH and inform-reply adoption) |
+| Adoption, Remove, adopt again | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (SSH and 15-minute inform-reply adoption) |
 | Firmware update | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Answered, **never applied**: Nothing is downloaded; the offered version is reported so the controller stops asking (never offered in testing) |
 | Clients as wireless clients of the AP, with signal, rates, channel width, spatial streams, transmit power and retries | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | Radio and VAP stats, channel use, interference, history graphs, CPU and memory | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. On `mwl8k` radios (Marvell 88W8366) channel use does not update: The driver only gives one sample from the last channel change. Reported by [@rbferreira](https://github.com/rbferreira) |

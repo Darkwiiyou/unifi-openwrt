@@ -192,12 +192,19 @@ func Encode(mac net.HardwareAddr, keyHex string, c Cipher, plain []byte, iv []by
 	return append(hdr, payload...), nil
 }
 
-// Decode parses a packet and returns its header and the decrypted,
-// decompressed JSON. A controller's reply is decoded with the same function.
+// Decode parses an encrypted packet and returns its header and the decrypted,
+// decompressed JSON. Controller replies must use the stricter DecodeReply.
 func Decode(body []byte, keyHex string) (*Header, []byte, error) {
 	h, payload, err := ParseHeader(body)
 	if err != nil {
 		return nil, nil, err
+	}
+	const knownFlags = FlagEncrypted | FlagZlib | FlagSnappy | FlagGCM
+	if unknown := h.Flags &^ knownFlags; unknown != 0 {
+		return nil, nil, fmt.Errorf("inform: unsupported flags %#04x", unknown)
+	}
+	if h.Flags&FlagEncrypted == 0 {
+		return nil, nil, errors.New("inform: unencrypted payload refused")
 	}
 	data := payload
 	switch {
@@ -253,6 +260,36 @@ func Decode(body []byte, keyHex string) (*Header, []byte, error) {
 		}
 	}
 	return h, data, nil
+}
+
+// DecodeReply decodes the response to request. Inform replies are accepted
+// only in authenticated GCM mode under keyHex, and must name the same packet
+// version and device MAC as the outstanding request. The HTTP exchange binds
+// this response to that one synchronous request; these header checks prevent a
+// valid packet for another device or protocol mode from being dispatched.
+func DecodeReply(body []byte, keyHex string, request *Header) (*Header, []byte, error) {
+	if request == nil {
+		return nil, nil, errors.New("inform: reply has no request")
+	}
+	const required = FlagEncrypted | FlagGCM
+	const allowed = required | FlagZlib
+	if request.Flags&required != required || request.Flags&^allowed != 0 {
+		return nil, nil, fmt.Errorf("inform: request flags %#04x are not authenticated GCM", request.Flags)
+	}
+	h, _, err := ParseHeader(body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if h.Version != request.Version {
+		return nil, nil, fmt.Errorf("inform: reply version %d does not match request %d", h.Version, request.Version)
+	}
+	if !bytes.Equal(h.MAC, request.MAC) {
+		return nil, nil, fmt.Errorf("inform: reply MAC %s does not match request %s", h.MAC, request.MAC)
+	}
+	if h.Flags&required != required || h.Flags&^allowed != 0 {
+		return nil, nil, fmt.Errorf("inform: reply flags %#04x are not authenticated GCM", h.Flags)
+	}
+	return Decode(body, keyHex)
 }
 
 func pkcs7Pad(b []byte, bs int) []byte {

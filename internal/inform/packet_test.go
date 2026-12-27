@@ -143,13 +143,22 @@ func TestParseHeaderRejects(t *testing.T) {
 	}
 }
 
+func TestDecodeRejectsPlaintext(t *testing.T) {
+	plain := []byte(`{"_type":"setparam"}`)
+	h := &Header{Version: PacketVersion, MAC: testMAC, DataVersion: DataVersion, PayloadLen: uint32(len(plain))}
+	hdr, _ := h.marshal()
+	if _, _, err := Decode(append(hdr, plain...), DefaultKeyHex); err == nil {
+		t.Fatal("plaintext packet accepted")
+	}
+}
+
 // TestControllerReply decodes replies built the way the controller builds
 // them (open-unifi codec.Respond): CBC request -> flags 0x0001, no zlib;
 // GCM request -> flags 0x0009. Our decoder must accept both.
 func TestControllerReply(t *testing.T) {
 	noop := []byte(`{"_type":"noop","interval":10,"server_time_in_utc":"1700000000000"}`)
 	for _, gcm := range []bool{false, true} {
-		reply := controllerStyleReply(t, gcm, noop)
+		reply := controllerStyleReply(t, gcm, DefaultKeyHex, noop)
 		_, got, err := Decode(reply, DefaultKeyHex)
 		if err != nil {
 			t.Fatalf("gcm=%v: %v", gcm, err)
@@ -161,11 +170,50 @@ func TestControllerReply(t *testing.T) {
 	}
 }
 
+func TestDecodeReplyRequiresCurrentGCMRequest(t *testing.T) {
+	const currentKey = "0123456789abcdef0123456789abcdef"
+	requestBody, err := Encode(testMAC, currentKey, GCM, []byte(`{"mac":"02:00:5e:10:00:01"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _, err := ParseHeader(requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noop := []byte(`{"_type":"noop","interval":10}`)
+	good := controllerStyleReply(t, true, currentKey, noop)
+	if _, got, err := DecodeReply(good, currentKey, request); err != nil || !bytes.Equal(got, noop) {
+		t.Fatalf("current-key GCM reply: %q, %v", got, err)
+	}
+
+	wrongMAC := append([]byte(nil), good...)
+	wrongMAC[13] ^= 1
+	wrongVersion := append([]byte(nil), good...)
+	wrongVersion[7] ^= 1
+	cases := map[string][]byte{
+		"legacy CBC":    controllerStyleReply(t, false, currentKey, noop),
+		"factory key":   controllerStyleReply(t, true, DefaultKeyHex, noop),
+		"wrong MAC":     wrongMAC,
+		"wrong version": wrongVersion,
+	}
+	for name, reply := range cases {
+		if _, _, err := DecodeReply(reply, currentKey, request); err == nil {
+			t.Errorf("%s reply accepted", name)
+		}
+	}
+
+	cbcBody, _ := Encode(testMAC, currentKey, CBC, []byte(`{}`), nil)
+	cbcRequest, _, _ := ParseHeader(cbcBody)
+	if _, _, err := DecodeReply(good, currentKey, cbcRequest); err == nil {
+		t.Fatal("GCM reply accepted for a legacy CBC request")
+	}
+}
+
 // controllerStyleReply mimics the controller: uncompressed JSON, flags
 // 0x0001 (CBC) or 0x0009 (GCM|encrypted).
-func controllerStyleReply(t *testing.T, gcm bool, plain []byte) []byte {
+func controllerStyleReply(t *testing.T, gcm bool, keyHex string, plain []byte) []byte {
 	t.Helper()
-	key, _ := ParseKey(DefaultKeyHex)
+	key, _ := ParseKey(keyHex)
 	h := &Header{Version: PacketVersion, MAC: testMAC, DataVersion: 1, Flags: FlagEncrypted}
 	copy(h.IV[:], bytes.Repeat([]byte{7}, 16))
 	var payload []byte

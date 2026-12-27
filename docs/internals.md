@@ -47,8 +47,9 @@ off size field
 - The key is the hex-decoded 32-hex-digit `authkey` (no key derivation).
   Before adoption every device uses the public factory key, MD5 of `ubnt`.
 - A real UAP-AC-Pro sends flags `0x0003` (CBC + zlib) while pending and
-  `0x000b` (GCM + zlib) once adopted. Replies come back uncompressed
-  (`0x0001` or `0x0009`) with a fresh IV and the same key.
+  `0x000b` (GCM + zlib) once adopted. unifi-openwrt always sends `0x000b`
+  and accepts only GCM replies (`0x0009`, or `0x000b` when compressed), so
+  a reply is authenticated before it can reach session handling.
 - Plain-text informs are rejected; bodies over 10 MB too.
 - HTTP 404 to a pending device is normal: Keep informing.
 - `inform_url` must have an IP literal as host; the controller answers
@@ -103,9 +104,13 @@ Network 10.6 uses two paths; handle both.
    URL, the host the device informs to now (the controller can move the
    inform URL at runtime; a host name is looked up), the address in
    `option console` and the AP's own address. Any other source is refused.
-2. **Inform reply.** A `setparam` whose `mgmt_cfg` holds `authkey=` and
-   `use_aes_gcm=true`. Accept a new key from `mgmt_cfg` only while still on
-   the factory key (otherwise a device can get stuck re-adopting).
+2. **Inform reply.** For 15 minutes after a new state is created, accept one
+   GCM `setparam` whose `mgmt_cfg` holds a valid non-factory `authkey=` and
+   `use_aes_gcm=true`. This factory-key transition can only install that key:
+   it cannot apply `system_cfg`, blocked clients, commands or other management
+   fields. Later replies must authenticate under the installed key. The
+   deadline uses the process's monotonic clock; restarting the daemon closes
+   the window instead of reopening it.
 
 After the key: A `setparam` with `mgmt_cfg` (cfgversion, LED, STUN and
 management URLs) and then the full `system_cfg` (several KB of
@@ -230,7 +235,8 @@ does not loop on the upgrade.
 **`setdefault`** (the user clicked Remove) means "forget the controller":
 The daemon goes back to the factory key, `cfgversion` "0" and no
 `mgmt_cfg`, i.e. pending. It never factory-resets OpenWrt and leaves the
-AP's Wi-Fi as it is.
+AP's Wi-Fi as it is. Because `setdefault` arrived through the authenticated
+session, it opens a new 15-minute inform-adoption window.
 
 ### Encrypted remote syslog
 

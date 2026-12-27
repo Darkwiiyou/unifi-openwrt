@@ -3,13 +3,21 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/antoniocosta/unifi-openwrt/internal/device"
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // After a restart the daemon must start even when the AP cannot resolve
 // the inform host (.invalid never resolves): it uses the learned address.
@@ -88,4 +96,40 @@ func TestWaitWifiHealth(t *testing.T) {
 			t.Fatalf("got ok=%v why=%q calls=%d, want ok=false after 16 checks", ok, why, calls)
 		}
 	})
+}
+
+func TestInformOnceUsesOnlyCurrentReplyKey(t *testing.T) {
+	const currentKey = "0123456789abcdef0123456789abcdef"
+	mac := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	newAdopted := func() *device.Session {
+		return &device.Session{
+			S:    device.State{Key: currentKey, GCM: true, Adopted: true, CfgVersion: "0", InformURL: "http://192.0.2.1:8080/inform", Version: inform.U7PG2Version},
+			Dev:  inform.Device{MAC: mac, IP: "192.0.2.2", Netmask: "255.255.255.0", Gateway: "192.0.2.1", Hostname: "test"},
+			Boot: time.Now(), StateDir: t.TempDir(),
+		}
+	}
+	clientFor := func(reply []byte) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+		})}
+	}
+	noop := []byte(`{"_type":"noop","interval":10}`)
+
+	factoryReply, err := inform.Encode(mac, inform.DefaultKeyHex, inform.GCM, noop, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := newAdopted()
+	if _, ok := informOnce(x, clientFor(factoryReply), x.StateDir+"/state.json"); ok {
+		t.Fatal("adopted session accepted a factory-key reply")
+	}
+
+	currentReply, err := inform.Encode(mac, currentKey, inform.GCM, noop, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x = newAdopted()
+	if o, ok := informOnce(x, clientFor(currentReply), x.StateDir+"/state.json"); !ok || o.Interval != 10*time.Second {
+		t.Fatalf("current-key GCM reply failed: ok=%v outcome=%+v", ok, o)
+	}
 }

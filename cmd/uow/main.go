@@ -212,6 +212,9 @@ func main() {
 		Dev: inform.Device{MAC: mac, IP: myIP, Netmask: "255.255.255.0", Gateway: "192.168.1.1",
 			Hostname: *hostname, Model: profile.Model, ModelDisplay: profile.Display},
 	}
+	if !found {
+		x.OpenInformAdoption(x.Boot)
+	}
 	x.Unhandled, x.KnownSection = device.OpenLedger(filepath.Join(*stateDir, "unhandled.json")), translate.Handled
 	guestSession = x
 	if x.S.HashID == "" {
@@ -590,6 +593,11 @@ func informOnce(x *device.Session, c *http.Client, statePath string) (device.Out
 		log.Printf("encode: %v", err)
 		return device.Outcome{}, false
 	}
+	requestHeader, _, err := inform.ParseHeader(pkt)
+	if err != nil {
+		log.Printf("encoded request header: %v", err)
+		return device.Outcome{}, false
+	}
 	req, _ := http.NewRequest(http.MethodPost, x.S.InformURL, bytes.NewReader(pkt))
 	req.Header.Set("Content-Type", "application/x-binary")
 	resp, err := c.Do(req)
@@ -616,15 +624,17 @@ func informOnce(x *device.Session, c *http.Client, statePath string) (device.Out
 	if len(body) == 0 {
 		return device.Outcome{}, true // nothing for us this time
 	}
-	_, plain, err := inform.Decode(body, x.S.Key)
-	if err != nil && x.S.Key != inform.DefaultKeyHex {
-		_, plain, err = inform.Decode(body, inform.DefaultKeyHex)
-	}
+	_, plain, err := inform.DecodeReply(body, x.S.Key, requestHeader)
 	if err != nil {
 		log.Printf("reply did not decode: %v", err)
 		return device.Outcome{}, false
 	}
-	o, err := x.Handle(plain, time.Now())
+	var o device.Outcome
+	if x.S.Adopted {
+		o, err = x.Handle(plain, time.Now())
+	} else {
+		o, err = x.AdoptFromInform(plain, time.Now())
+	}
 	if err != nil {
 		log.Printf("%v", err)
 		return o, false
