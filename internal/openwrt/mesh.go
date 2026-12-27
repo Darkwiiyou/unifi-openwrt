@@ -119,15 +119,40 @@ func MeshAccept(serials ...string) []string {
 	return out
 }
 
-// Install by rename. A running watcher keeps reading its old inode until
-// the service restarts. In particular, never unlink mesh.conf to disarm:
-// older watchers interpret a missing config as an instruction to drop.
+// Install by rename. A running watcher keeps reading its old inode, and a
+// watcher from before the marker knows only mesh.conf: It would still join
+// with mesh disabled. So when the script changed, the running watcher is
+// stopped and procd starts the new file (respawn in the init script). Never
+// unlink mesh.conf to disarm: Older watchers take a missing config as an
+// instruction to drop.
 const publishMeshWatcher = `
 cat > /etc/unifi-openwrt/mesh.sh.new <<'SCRIPT'
 ` + meshScript + `SCRIPT
 chmod 755 /etc/unifi-openwrt/mesh.sh.new
-cmp -s /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh && rm -f /etc/unifi-openwrt/mesh.sh.new || mv /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh
+restarted=
+if cmp -s /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh; then
+	rm -f /etc/unifi-openwrt/mesh.sh.new
+else
+	mv /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh
+	pid=$(ubus call service list '{"name":"unifi-openwrt"}' 2>/dev/null | jsonfilter -e '@[*].instances.mesh.pid' 2>/dev/null) || pid=
+	if [ -n "$pid" ]; then kill "$pid" 2>/dev/null && restarted=1 || true; fi
+fi
 `
+
+// removeMesh is for the AP owner's own switch (mesh_uplink off). With it off
+// the init script starts no watcher, so a saved uplink would stay beside a
+// cable with nothing to drop it. Take the uplink out, with the config (it
+// holds the passphrase) and the marker.
+const removeMesh = `rm -f /etc/unifi-openwrt/mesh.conf /etc/unifi-openwrt/mesh.disabled
+[ "$(uci -q get wireless.unifi_mesh)" = wifi-iface ] && { uci delete wireless.unifi_mesh; uci commit wireless; wifi reload; }; true`
+
+// RemoveMesh removes the wireless uplink and its config. Only for
+// mesh_uplink off: Controller policy goes through SyncMesh, which never
+// touches a working uplink.
+func (cl *Client) RemoveMesh() error {
+	_, err := cl.Run(removeMesh)
+	return err
+}
 
 const disarmMesh = `set -e
 [ -f /etc/unifi-openwrt/mesh.sh ] || exit 0
@@ -162,7 +187,7 @@ rm -f /etc/unifi-openwrt/mesh.disabled
 ` + publishMeshWatcher + `
 # procd starts the "mesh" instance only if mesh.sh exists at service start:
 # on the first sync, reload so it starts (unchanged instances keep running)
-if [ "$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.running')" != true ]; then
+if [ -z "$restarted" ] && [ "$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.running')" != true ]; then
 	/etc/init.d/unifi-openwrt reload
 fi
 echo ok`

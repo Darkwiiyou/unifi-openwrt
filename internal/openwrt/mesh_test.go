@@ -6,8 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMeshDisarm(t *testing.T) {
@@ -100,5 +102,81 @@ func TestMeshScript(t *testing.T) {
 	}
 	if meshSafe.MatchString("a'b") || meshSafe.MatchString("a\nb") {
 		t.Fatal("quote/newline accepted")
+	}
+}
+
+// With mesh_uplink off no watcher runs: The saved uplink, the config and the
+// marker go. With no uplink saved, Wi-Fi is left alone.
+func TestMeshRemove(t *testing.T) {
+	for _, tc := range []struct{ section, want string }{
+		{"wifi-iface", "delete wireless.unifi_mesh\ncommit wireless\nwifi reload"},
+		{"", ""},
+	} {
+		dir := t.TempDir()
+		for _, f := range []string{"mesh.conf", "mesh.disabled", "mesh.sh"} {
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("x\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := exec.Command("sh", "-c", `uci() { if [ "$1" = -q ]; then echo "$SECTION"; else echo "$@"; fi; }
+wifi() { echo wifi "$@"; }
+`+strings.ReplaceAll(removeMesh, "/etc/unifi-openwrt", dir))
+		c.Env = append(os.Environ(), "SECTION="+tc.section)
+		out, err := c.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != tc.want {
+			t.Fatalf("section %q: %v %q, want %q", tc.section, err, out, tc.want)
+		}
+		for _, f := range []string{"mesh.conf", "mesh.disabled"} {
+			if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+				t.Errorf("section %q: %s left behind", tc.section, f)
+			}
+		}
+	}
+}
+
+// A changed mesh.sh stops the running watcher (procd starts the new file).
+// An unchanged one leaves it running.
+func TestMeshWatcherRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name, old string
+		stopped   bool
+	}{
+		{"changed", "# a watcher from before the marker\n", true},
+		{"unchanged", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			old := tc.old
+			if old == "" {
+				old = strings.ReplaceAll(meshScript, "/etc/unifi-openwrt", dir)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "mesh.sh"), []byte(old), 0755); err != nil {
+				t.Fatal(err)
+			}
+			watcher := exec.Command("sleep", "30")
+			if err := watcher.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- watcher.Wait() }()
+			defer watcher.Process.Kill()
+			c := exec.Command("sh", "-c", `ubus() { echo "$WATCHER"; }
+jsonfilter() { cat; }
+`+strings.ReplaceAll(disarmMesh, "/etc/unifi-openwrt", dir))
+			c.Env = append(os.Environ(), "WATCHER="+strconv.Itoa(watcher.Process.Pid))
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("disarm: %v %s", err, out)
+			}
+			select {
+			case <-done:
+				if !tc.stopped {
+					t.Fatal("an unchanged script stopped the watcher")
+				}
+			case <-time.After(300 * time.Millisecond):
+				if tc.stopped {
+					t.Fatal("the old watcher is still running after the script changed")
+				}
+			}
+		})
 	}
 }

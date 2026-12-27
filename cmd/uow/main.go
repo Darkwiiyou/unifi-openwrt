@@ -776,6 +776,15 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if apply {
 		defer syncSNMP(ap, cfgPath)
 	}
+	if apply && !meshUplink {
+		// The owner's own switch, not the controller's policy: No watcher
+		// runs, so a saved uplink goes, whatever happens to the plan.
+		defer func() {
+			if err := ap.RemoveMesh(); err != nil {
+				log.Printf("MESH FAILED: %v", err)
+			}
+		}()
+	}
 	r, err := plan(ap, cfgPath)
 	if err != nil {
 		log.Printf("plan: %v", err)
@@ -1320,7 +1329,10 @@ func syncMesh(ap *openwrt.Client, cfgPath string) {
 		return
 	}
 	cfg := translate.ParseCfg(string(b))
-	if !meshUplink || cfg["mesh.status"] == "disabled" {
+	if !meshUplink {
+		return // removed in syncAP, on every path
+	}
+	if cfg["mesh.status"] == "disabled" {
 		if err := ap.SyncMesh(false, "", "", "", nil); err != nil {
 			log.Printf("MESH FAILED: %v", err)
 		}

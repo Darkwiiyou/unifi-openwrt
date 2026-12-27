@@ -945,15 +945,20 @@ passphrase, 5 GHz radio, accepted parents) and `mesh.sh`; procd runs
 `mesh.sh` as its own instance, so it keeps working if the daemon stops.
 
 The daemon updates join policy after a successful plan or confirmation.
-Disabling mesh creates `mesh.disabled` and leaves any active station in
-place. A missing or empty `mesh.conf` also prevents new joins. An
-incomplete controller update leaves the previous policy in place.
-Reconciliation never
-commits wireless settings or reloads Wi-Fi. The root-only configuration
-stays in place because older watchers drop the station if the file goes
-missing. Restart the service once after publishing the updated watcher
-so a legacy process picks up the marker. The independent cable check
+Disabling mesh in the controller creates `mesh.disabled` and leaves any
+active station in place, also one that is not associated: It stays until a
+cable comes back. A missing or empty `mesh.conf` also prevents new joins.
+An incomplete controller update leaves the previous policy in place.
+Reconciliation never commits wireless settings or reloads Wi-Fi. The
+root-only configuration stays in place because older watchers drop the
+station if the file goes missing. When `mesh.sh` changed, the daemon stops
+the running watcher and procd starts the new file, so a watcher from before
+an upgrade does not go on without the marker. The independent cable check
 still takes precedence to prevent bridge loops.
+
+Switching `mesh_uplink` off on the AP is the owner's own choice and not
+controller policy: The init script then starts no watcher, so the daemon
+removes `wireless.unifi_mesh`, `mesh.conf` and the marker on every sync.
 
 - Every second: Wired = any non-Wi-Fi `br-lan` member with carrier.
 - Wired: Drop the wireless uplink (link down first, then delete
