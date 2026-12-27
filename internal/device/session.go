@@ -42,7 +42,7 @@ type State struct {
 	Guests     map[string]int64 `json:"guests,omitempty"`      // portal-authorized guest MAC -> expiry (unix s)
 	GuestToken string           `json:"guest_token,omitempty"` // portal cookie key (32 hex), sent in informs; secret
 	HashID     string           `json:"hash_id,omitempty"`     // device hash (16 hex), sent in informs; names us in encrypted syslog
-	SystemCfgN int              `json:"system_cfg_bytes"`
+	SystemCfgN int              `json:"system_cfg_bytes"`      // bytes confirmed by the current controller
 	// InformAddr: the controller's IPv4 per inform host name, learned when
 	// the inform URL moved to that name; used while the AP cannot resolve it.
 	InformAddr map[string]string `json:"inform_addr,omitempty"`
@@ -71,6 +71,13 @@ func Load(path string) (State, bool, error) {
 		if _, ok := raw["confirmed"]; !ok && s.Adopted && s.Key != inform.DefaultKeyHex {
 			s.Confirmed = true
 		}
+	}
+	if !s.Adopted && s.SystemCfgN > 0 {
+		// Earlier versions retained portal state on removal. Startup will
+		// create a fresh token if the portal is configured.
+		s.SystemCfgN = 0
+		s.GuestToken = ""
+		s.Guests = nil
 	}
 	return s, true, nil
 }
@@ -225,13 +232,14 @@ type Reply struct {
 
 // Outcome tells the loop what happened and what to do next.
 type Outcome struct {
-	Events    []string      // human log lines (no secrets)
-	Interval  time.Duration // 0 = keep the current interval
-	Immediate bool          // inform again right away
-	Changed   bool          // state changed: save it
-	Reset     bool          // controller sent setdefault (device was removed)
-	Unknown   bool          // the reply was of no type the daemon knows
-	Actions   []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
+	Events               []string      // human log lines (no secrets)
+	Interval             time.Duration // 0 = keep the current interval
+	Immediate            bool          // inform again right away
+	Changed              bool          // state changed: save it
+	Reset                bool          // controller sent setdefault (device was removed)
+	Unknown              bool          // the reply was of no type the daemon knows
+	Actions              []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
+	GuestConfigConfirmed bool          // first full configuration saved since adoption
 	// ServerTime is the controller's clock from the reply (zero = not sent).
 	ServerTime time.Time
 }
@@ -382,11 +390,13 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 		ev += " GCM on"
 	}
 	if r.SystemCfg != "" {
-		x.S.SystemCfgN = len(r.SystemCfg)
 		o.Changed = true
 		path := filepath.Join(x.StateDir, "system_cfg.txt")
 		if err := os.WriteFile(path, []byte(r.SystemCfg), 0o600); err != nil {
 			ev += " (saving system_cfg failed: " + err.Error() + ")"
+		} else {
+			o.GuestConfigConfirmed = x.S.SystemCfgN == 0
+			x.S.SystemCfgN = len(r.SystemCfg)
 		}
 		// keep every version, to see what the controller changed
 		hist := filepath.Join(x.StateDir, "system_cfg.history")
@@ -505,6 +515,17 @@ func (x *Session) setdefault(o *Outcome) {
 	x.S.Confirmed = false
 	x.S.CfgVersion = "0"
 	x.S.MgmtCfg = ""
+	// Keep the working AP configuration, but require the next controller
+	// to confirm the file before reopening its portal. Retire old grants.
+	x.S.SystemCfgN = 0
+	x.S.Guests = nil
+	if x.S.GuestToken != "" {
+		token, err := NewGuestToken()
+		if err != nil {
+			o.Events = append(o.Events, "portal token unavailable until restart")
+		}
+		x.S.GuestToken = token
+	}
 	o.Changed = true
 	o.Immediate = true
 	o.Reset = true

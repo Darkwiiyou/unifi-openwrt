@@ -213,7 +213,7 @@ func main() {
 			Hostname: *hostname, Model: profile.Model, ModelDisplay: profile.Display},
 	}
 	x.Unhandled, x.KnownSection = device.OpenLedger(filepath.Join(*stateDir, "unhandled.json")), translate.Handled
-	guestSession = x
+	var portal *portalService
 	if x.S.HashID == "" {
 		h, err := device.NewHashID()
 		if err != nil {
@@ -384,9 +384,15 @@ func main() {
 	if ap != nil && *apply {
 		loadACS(filepath.Join(*stateDir, "auto_channel.json"))
 	}
+	guests := guestRuntime{ap: ap, session: x, apply: *apply, portal: portal}
+	cfgPath := filepath.Join(*stateDir, "system_cfg.txt")
+	syncAll := func() {
+		syncAP(ap, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
+		guests.sync()
+	}
 	if ap != nil {
-		if _, err := os.Stat(filepath.Join(*stateDir, "system_cfg.txt")); err == nil {
-			syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+		if _, err := os.Stat(cfgPath); err == nil {
+			syncAll()
 		}
 		syncFT(ap)
 	}
@@ -413,14 +419,14 @@ func main() {
 		liveInformURL.Store(x.S.InformURL)
 		disc.observe(x.S.Adopted)
 		next, ok := informOnce(x, client, statePath)
-		if next.Reset {
-			portal.stop()
+		if ap != nil && ok && (next.Reset || x.S.CfgVersion == cfgBefore) {
+			guests.afterReply(next)
 		}
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
 			if updateFTPeers(scans.siblingFT()) {
 				log.Printf("FT: the other APs of a WLAN offer fast roaming for other key types than this AP: planning again")
-				syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+				syncAll()
 			}
 			syncFT(ap)
 		}
@@ -431,7 +437,7 @@ func main() {
 		if ap != nil && *apply && time.Since(acsChecked) >= time.Minute {
 			acsChecked = time.Now()
 			if checkACS(ap) {
-				syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+				syncAll()
 			}
 		}
 		if ok && !ledStarted {
@@ -439,11 +445,11 @@ func main() {
 		}
 		if ap != nil {
 			for _, a := range next.Actions {
-				runAction(ap, x, a)
+				runAction(ap, a, &guests)
 			}
 		}
 		if ap != nil && x.S.CfgVersion != cfgBefore {
-			syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+			syncAll()
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
 			scans.rrmSoon()       // ... and its neighbour lists
 		}
@@ -796,7 +802,6 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // reached (a daemon on the AP) and the console stays healthy.
 func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
-	defer syncGuest(ap, cfgPath, apply)
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
 	defer syncMesh(ap, cfgPath, apply)
@@ -987,7 +992,8 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 }
 
 // runAction carries out a controller action on the real AP.
-func runAction(ap *openwrt.Client, x *device.Session, a string) {
+func runAction(ap *openwrt.Client, a string, guests *guestRuntime) {
+	x := guests.session
 	if mac, ok := strings.CutPrefix(a, "guest-auth:"); ok {
 		ttl := time.Until(time.Unix(x.S.Guests[mac], 0))
 		log.Printf("GUEST AUTHORIZED: %s for %s", mac, ttl.Round(time.Minute))
@@ -1044,13 +1050,16 @@ func runAction(ap *openwrt.Client, x *device.Session, a string) {
 			log.Printf("reboot: %v", err)
 			return
 		}
-		waitForAP(ap, x)
+		guests.portal.stop()
+		if waitForAP(ap, x) {
+			guests.afterReboot()
+		}
 	}
 }
 
 // waitForAP pauses informing while the AP reboots (a real AP goes quiet
 // too), then re-applies the LED state.
-func waitForAP(ap *openwrt.Client, x *device.Session) {
+func waitForAP(ap *openwrt.Client, x *device.Session) bool {
 	time.Sleep(20 * time.Second)
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
@@ -1058,14 +1067,12 @@ func waitForAP(ap *openwrt.Client, x *device.Session) {
 			log.Printf("AP back after reboot (uptime %ds)", s.Uptime)
 			x.Boot = time.Now().Add(-time.Duration(s.Uptime) * time.Second)
 			ledUpdate(ap, x)
-			if guestCfgPath != "" {
-				syncGuest(ap, guestCfgPath, true)
-			}
-			return
+			return true
 		}
 		time.Sleep(5 * time.Second)
 	}
 	log.Printf("AP not back 5 min after reboot; resuming informs anyway")
+	return false
 }
 
 // apHost: the AP address (from -ap), which a static IP must keep.
@@ -1123,59 +1130,6 @@ func syncUsers(ap *openwrt.Client, cfgPath string, apply bool) {
 	}
 	for _, c := range changed {
 		log.Printf("USERS: %s", c)
-	}
-}
-
-// guestSession: the session (for re-adding authorized guests).
-var guestSession *device.Session
-
-// guestCfgPath: system_cfg path, for re-applying guest rules after a reboot.
-var guestCfgPath string
-
-// syncGuest installs the controller's guest-network restrictions on the AP's
-// guest interfaces (nftables bridge table unifi_guest), or removes them.
-func syncGuest(ap *openwrt.Client, cfgPath string, apply bool) {
-	guestCfgPath = cfgPath
-	enabled := false
-	defer func() { portal.configure(enabled) }()
-	b, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return
-	}
-	g := translate.GuestPolicy(translate.ParseCfg(string(b)))
-	snap, err := ap.Collect()
-	if err != nil {
-		log.Printf("guest: %v", err)
-		return
-	}
-	byDev := snap.IfnamesByDevname(openwrt.InfoFromCfg(string(b)))
-	var ifs []string
-	for _, d := range g.Devnames {
-		if i := byDev[d]; i != "" {
-			ifs = append(ifs, i)
-		}
-	}
-	if !apply {
-		log.Printf("GUEST (log-only): guest interfaces %v", ifs)
-		return
-	}
-	if err := ap.SetGuest(ifs, g); err != nil {
-		log.Printf("GUEST FAILED: %v", err)
-		return
-	}
-	enabled = g.Portal && len(ifs) > 0 && guestSession != nil && guestSession.S.Adopted
-	// the table was rebuilt: put the portal-authorized guests back
-	if guestSession != nil {
-		for m, end := range guestSession.S.Guests {
-			if ttl := time.Until(time.Unix(end, 0)); ttl > 0 {
-				ap.AuthorizeGuest(m, ttl)
-			} else {
-				delete(guestSession.S.Guests, m)
-			}
-		}
-	}
-	if len(ifs) > 0 {
-		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)
 	}
 }
 

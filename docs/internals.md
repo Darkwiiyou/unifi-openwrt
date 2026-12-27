@@ -332,6 +332,9 @@ does not loop on the upgrade.
 The daemon goes back to the factory key, `cfgversion` "0" and no
 `mgmt_cfg`, i.e. pending. It never factory-resets OpenWrt and leaves the
 AP's Wi-Fi as it is.
+Removal closes the portal listener, rotates its token and clears guest
+grants. The AP waits for a full configuration after adoption before
+reopening the listener, even if the configuration version is unchanged.
 
 ### Encrypted remote syslog
 
@@ -1097,7 +1100,7 @@ port list.
 ## Guest WLANs and the guest portal
 
 Code: `internal/translate/guest.go`, `internal/openwrt/guest.go`,
-`internal/device/portal.go`.
+`internal/device/portal.go`, `cmd/uow/portal.go`.
 
 ### Isolation
 
@@ -1160,7 +1163,13 @@ Clients behind one NAT share a quota. The listener disables keep-alive,
 sets read and write deadlines, and accepts GET requests with a request target
 up to 8 KiB and cookie up to 4096 bytes. The inform loop processes up to four
 queued requests, skips repeated grants, and limits new grants to five per
-second and 512 active portal clients. A busy portal returns HTTP 503.
+second and 512 active portal clients. If the queue is full or a long apply
+keeps the inform loop busy for five seconds, the portal returns HTTP 503
+with `Retry-After: 5`. Expired requests still in the queue are discarded.
+A listener bind failure schedules a retry on a successful inform at least
+30 seconds later. Remote reboot recovery honors log-only mode and leaves
+the listener closed in that mode. A grant already active in the firewall
+remains valid in memory if saving it fails. It may be lost on restart.
 
 The cookie: The guest context as JSON plus `\n` (`mac`, `ap`, `url`, `ssid`,
 `t`, `expire` in Unix seconds, `kicks`, ...), AES-128-CBC with PKCS#5

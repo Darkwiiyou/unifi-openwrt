@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/antoniocosta/unifi-openwrt/internal/device"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
+	"github.com/antoniocosta/unifi-openwrt/internal/translate"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,13 +33,12 @@ const (
 
 // Only the inform loop touches session state or runs nft. Each listener
 // gets its own queue so a request cannot survive a portal shutdown.
-var portal *portalService
-
 type portalService struct {
 	addr, token, mac string
 	server           *http.Server
 	queue            chan portalRequest
 	nextWrite        time.Time
+	retryAt          time.Time
 }
 
 type portalRequest struct {
@@ -53,7 +55,11 @@ func (p *portalService) requests() <-chan portalRequest {
 }
 
 func (p *portalService) stop() {
-	if p != nil && p.server != nil {
+	if p == nil {
+		return
+	}
+	p.retryAt = time.Time{}
+	if p.server != nil {
 		p.server.Close()
 		p.server, p.queue = nil, nil
 	}
@@ -67,12 +73,14 @@ func (p *portalService) configure(enabled bool) {
 	if p == nil || p.server != nil {
 		return
 	}
+	p.retryAt = time.Time{}
 	// Attach before bind. Losing the nft rules must block callbacks rather
 	// than exposing all of the connection slots to the LAN.
 	lc := net.ListenConfig{Control: portalFilter}
 	ln, err := lc.Listen(context.Background(), "tcp4", p.addr)
 	if err != nil {
 		log.Printf("PORTAL: %v", err)
+		p.retryAt = time.Now().Add(30 * time.Second)
 		return
 	}
 	p.queue = make(chan portalRequest, 4)
@@ -247,6 +255,7 @@ func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {
 			}
 		default:
 		}
+		w.Header().Set("Retry-After", "5")
 		http.Error(w, "portal busy", http.StatusServiceUnavailable)
 	})
 }
@@ -282,8 +291,101 @@ func (p *portalService) authorize(req portalRequest, x *device.Session, statePat
 		x.S.Guests = make(map[string]int64)
 	}
 	x.S.Guests[g.MAC] = g.Expire
+	// The firewall grant is already live. Keep it in memory even when
+	// persistence fails so a retry cannot repeat the firewall operation.
 	if err := x.S.Save(statePath); err != nil {
-		log.Printf("PORTAL: saving state: %v", err)
+		log.Printf("PORTAL: guest grant active but not persisted: %v", err)
 	}
 	ok = true
+}
+
+type guestAP interface {
+	Collect() (*openwrt.Snapshot, error)
+	SetGuest([]string, translate.Guest) error
+	AuthorizeGuest(string, time.Duration) error
+}
+
+type guestRuntime struct {
+	ap      guestAP
+	session *device.Session
+	apply   bool
+	portal  *portalService
+}
+
+// The guest policy sometimes needs restoring without a UCI change.
+// A fresh full configuration can confirm the cached bytes after removal.
+func (r *guestRuntime) afterReply(o device.Outcome) {
+	switch {
+	case o.Reset:
+		r.portal.stop()
+	case o.GuestConfigConfirmed:
+		r.sync()
+	case r.portal != nil:
+		// Retry the listener alone after a bind failure.
+		at := r.portal.retryAt
+		if !at.IsZero() && !time.Now().Before(at) {
+			r.portal.configure(r.apply && r.session.S.Adopted && r.session.S.SystemCfgN > 0)
+		}
+	}
+}
+
+func (r *guestRuntime) afterReboot() {
+	// The remote AP lost its runtime rules. In log-only mode there
+	// were no rules from this daemon to restore.
+	if r.apply {
+		r.sync()
+	}
+}
+
+// sync installs guest restrictions and replays unexpired grants only in
+// apply mode. A failed policy update closes the redirect listener.
+func (r *guestRuntime) sync() {
+	enabled := false
+	defer func() { r.portal.configure(enabled) }()
+	b, err := os.ReadFile(filepath.Join(r.session.StateDir, "system_cfg.txt"))
+	if err != nil {
+		return
+	}
+	g := translate.GuestPolicy(translate.ParseCfg(string(b)))
+	snap, err := r.ap.Collect()
+	if err != nil {
+		log.Printf("guest: %v", err)
+		return
+	}
+	byDev := snap.IfnamesByDevname(openwrt.InfoFromCfg(string(b)))
+	var ifs []string
+	for _, d := range g.Devnames {
+		if i := byDev[d]; i != "" {
+			ifs = append(ifs, i)
+		}
+	}
+	if !r.apply {
+		log.Printf("GUEST (log-only): guest interfaces %v", ifs)
+		return
+	}
+	if err := r.ap.SetGuest(ifs, g); err != nil {
+		log.Printf("GUEST FAILED: %v", err)
+		return
+	}
+	if r.session.S.Adopted && r.session.S.SystemCfgN > 0 && g.Portal && len(ifs) > 0 {
+		if r.portal != nil {
+			r.portal.token = r.session.S.GuestToken
+			enabled = r.portal.token != ""
+		}
+		// The table was rebuilt. Restore unexpired grants for this site.
+		for m, end := range r.session.S.Guests {
+			if ttl := time.Until(time.Unix(end, 0)); ttl > 0 {
+				if err := r.ap.AuthorizeGuest(m, ttl); err == nil {
+					continue
+				} else {
+					log.Printf("PORTAL: restoring guest grant: %v", err)
+				}
+			}
+			// A failed restore must not suppress the next valid login.
+			delete(r.session.S.Guests, m)
+		}
+	}
+	if len(ifs) > 0 {
+		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)
+	}
 }
