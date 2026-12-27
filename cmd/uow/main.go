@@ -1332,17 +1332,11 @@ func syncMesh(ap *openwrt.Client, cfgPath string) {
 	if !meshUplink {
 		return // removed in syncAP, on every path
 	}
-	if cfg["mesh.status"] == "disabled" {
+	if want, _, _ := meshWant(cfg, ""); want == "disarm" {
 		if err := ap.SyncMesh(false, "", "", "", nil); err != nil {
 			log.Printf("MESH FAILED: %v", err)
 		}
 		return
-	}
-	ssid, psk := cfg["mesh.essid"], ""
-	for k, v := range cfg {
-		if strings.HasPrefix(k, "aaa.") && strings.HasSuffix(k, ".ssid") && v == ssid && ssid != "" {
-			psk = cfg[strings.TrimSuffix(k, "ssid")+"wpa.psk"]
-		}
 	}
 	radio := ""
 	if out, err := ap.Run("uci show wireless"); err == nil {
@@ -1355,7 +1349,8 @@ func syncMesh(ap *openwrt.Client, cfgPath string) {
 			}
 		}
 	}
-	if cfg["mesh.status"] != "enabled" || ssid == "" || psk == "" || radio == "" {
+	want, ssid, psk := meshWant(cfg, radio)
+	if want != "arm" {
 		log.Print("MESH: incomplete configuration or missing 5 GHz radio, leaving uplink unchanged")
 		return
 	}
@@ -1370,6 +1365,26 @@ func syncMesh(ap *openwrt.Client, cfgPath string) {
 		parent = "parent " + strings.TrimSpace(cfg["mesh.serial1"]+" "+cfg["mesh.serial2"])
 	}
 	log.Printf("MESH: wireless uplink armed on %s, %s (joins only when no cable has link)", radio, parent)
+}
+
+// meshWant: what the controller's settings ask of the watcher. "disarm" only
+// for an explicit mesh.status=disabled, "arm" only for a complete
+// configuration with a 5 GHz radio, "leave" for everything else: A half-sent
+// configuration must not change the policy.
+func meshWant(cfg translate.Cfg, radio string) (want, ssid, psk string) {
+	if cfg["mesh.status"] == "disabled" {
+		return "disarm", "", ""
+	}
+	ssid = cfg["mesh.essid"]
+	for k, v := range cfg {
+		if strings.HasPrefix(k, "aaa.") && strings.HasSuffix(k, ".ssid") && v == ssid && ssid != "" {
+			psk = cfg[strings.TrimSuffix(k, "ssid")+"wpa.psk"]
+		}
+	}
+	if cfg["mesh.status"] != "enabled" || ssid == "" || psk == "" || radio == "" {
+		return "leave", "", ""
+	}
+	return "arm", ssid, psk
 }
 
 // portalListen: -portal-listen.

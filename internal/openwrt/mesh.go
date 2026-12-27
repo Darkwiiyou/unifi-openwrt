@@ -160,25 +160,8 @@ umask 077
 [ -e /etc/unifi-openwrt/mesh.disabled ] || touch /etc/unifi-openwrt/mesh.disabled
 ` + publishMeshWatcher
 
-// SyncMesh arms or disarms future joins only. It must never change the
-// station, commit wireless or reload Wi-Fi outside Apply's rollback. The PSK
-// is a secret: it travels on stdin and is stored root-only. accept: the
-// Mesh Parent BSSID masks (MeshAccept); empty = any parent.
-func (cl *Client) SyncMesh(enabled bool, ssid, psk, radio string, accept []string) error {
-	if !enabled {
-		_, err := cl.Run(disarmMesh)
-		return err
-	}
-	for _, v := range []string{ssid, psk} {
-		if !meshSafe.MatchString(v) {
-			return fmt.Errorf("mesh ssid/psk with characters this AP will not put in a config")
-		}
-	}
-	if !sectionOK.MatchString(radio) {
-		return fmt.Errorf("bad radio %q", radio)
-	}
-	conf := fmt.Sprintf("MESH_SSID='%s'\nMESH_PSK='%s'\nMESH_RADIO='%s'\nMESH_ACCEPT='%s'\n", ssid, psk, radio, strings.Join(accept, " "))
-	script := `set -e
+// armMesh reads the new mesh.conf on stdin.
+const armMesh = `set -e
 mkdir -p /etc/unifi-openwrt
 umask 077
 cat > /etc/unifi-openwrt/mesh.conf.new
@@ -191,7 +174,35 @@ if [ -z "$restarted" ] && [ "$(ubus call service list '{"name":"unifi-openwrt"}'
 	/etc/init.d/unifi-openwrt reload
 fi
 echo ok`
-	out, err := cl.RunStdin("sh -c "+shQuote(script), []byte(conf))
+
+// syncMeshScript is what SyncMesh runs. Neither script may change the
+// station, commit wireless or reload Wi-Fi.
+func syncMeshScript(enabled bool) string {
+	if enabled {
+		return armMesh
+	}
+	return disarmMesh
+}
+
+// SyncMesh arms or disarms future joins only. It must never change the
+// station, commit wireless or reload Wi-Fi outside Apply's rollback. The PSK
+// is a secret: it travels on stdin and is stored root-only. accept: the
+// Mesh Parent BSSID masks (MeshAccept); empty = any parent.
+func (cl *Client) SyncMesh(enabled bool, ssid, psk, radio string, accept []string) error {
+	if !enabled {
+		_, err := cl.Run(syncMeshScript(false))
+		return err
+	}
+	for _, v := range []string{ssid, psk} {
+		if !meshSafe.MatchString(v) {
+			return fmt.Errorf("mesh ssid/psk with characters this AP will not put in a config")
+		}
+	}
+	if !sectionOK.MatchString(radio) {
+		return fmt.Errorf("bad radio %q", radio)
+	}
+	conf := fmt.Sprintf("MESH_SSID='%s'\nMESH_PSK='%s'\nMESH_RADIO='%s'\nMESH_ACCEPT='%s'\n", ssid, psk, radio, strings.Join(accept, " "))
+	out, err := cl.RunStdin("sh -c "+shQuote(syncMeshScript(true)), []byte(conf))
 	if err != nil {
 		return fmt.Errorf("mesh: %v (%s)", err, strings.TrimSpace(string(out)))
 	}

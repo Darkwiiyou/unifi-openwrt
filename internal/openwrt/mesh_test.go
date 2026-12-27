@@ -25,7 +25,7 @@ func TestMeshDisarm(t *testing.T) {
 	// when a legacy watcher is still running from the original inode.
 	c := exec.Command("sh", "-c", `uci() { exit 11; }
 wifi() { exit 12; }
-`+strings.ReplaceAll(disarmMesh, "/etc/unifi-openwrt", dir))
+`+strings.ReplaceAll(syncMeshScript(false), "/etc/unifi-openwrt", dir))
 	if out, err := c.CombinedOutput(); err != nil {
 		t.Fatalf("disarm: %v %s", err, out)
 	}
@@ -178,5 +178,34 @@ jsonfilter() { cat; }
 				}
 			}
 		})
+	}
+}
+
+// Arming writes the config from stdin, takes the marker away and leaves
+// Wi-Fi alone.
+func TestMeshArm(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"mesh.disabled", "mesh.sh"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("# previous\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := exec.Command("sh", "-c", `uci() { exit 11; }
+wifi() { exit 12; }
+ubus() { echo true; }
+jsonfilter() { cat; }
+`+strings.ReplaceAll(syncMeshScript(true), "/etc/unifi-openwrt", dir))
+	c.Stdin = strings.NewReader("MESH_SSID='x'\n")
+	if out, err := c.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("arm: %v %q", err, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "mesh.conf")); err != nil || string(data) != "MESH_SSID='x'\n" {
+		t.Fatalf("config not written: %v %q", err, data)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "mesh.disabled")); err == nil {
+		t.Fatal("arming left the marker: the watcher would stay disarmed")
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "mesh.conf")); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("config mode: %v", fi.Mode())
 	}
 }
