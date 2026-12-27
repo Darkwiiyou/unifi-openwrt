@@ -21,7 +21,8 @@ const bgScanEvery = 15 * time.Minute
 type scanner struct {
 	mu       sync.Mutex
 	running  bool
-	spectrum bool // an RF scan (spectrum-scan) is running
+	spectrum bool                 // an RF scan (spectrum-scan) is running
+	peers    openwrt.RoamingPeers // immutable after startup
 	results  map[string]openwrt.ScanResult
 	lastBG   time.Time
 	snap     *openwrt.Snapshot // last AP reading (from the inform)
@@ -48,7 +49,6 @@ func (sc *scanner) start(ap *openwrt.Client, force, spectrum bool) {
 			sc.running, sc.spectrum = false, false
 			sc.lastBG = time.Now()
 			sc.mu.Unlock()
-			sc.syncRRM(ap)
 		}()
 		// a spare radio scans without touching the client radios
 		if ap.EnsureScanIface() {
@@ -113,46 +113,38 @@ func (sc *scanner) start(ap *openwrt.Client, force, spectrum bool) {
 }
 
 // background: called each loop; starts a gentle scan when due.
-func (sc *scanner) background(ap *openwrt.Client) {
+func (sc *scanner) background(ap *openwrt.Client, apply bool) {
 	sc.mu.Lock()
 	due := !sc.running && time.Since(sc.lastBG) >= bgScanEvery
-	rrmDue := !sc.running && time.Since(sc.lastRRM) >= 5*time.Minute
+	rrmDue := apply && sc.snap != nil && !sc.running && time.Since(sc.lastRRM) >= 5*time.Minute
 	sc.mu.Unlock()
 	if due {
 		sc.start(ap, false, false)
-	} else if rrmDue {
+	}
+	if rrmDue {
 		sc.syncRRM(ap)
 	}
 }
 
-// syncRRM puts the sibling APs found by the scans into each AP interface's
-// 802.11k neighbour list (docs/internals.md); hostapd forgets it on restart.
-func (sc *scanner) syncRRM(ap *openwrt.Client) {
+// syncRRM restores the local and explicitly configured neighbours after a
+// hostapd restart. The contents of sc.results never enter the list.
+func (sc *scanner) syncRRM(ap interface {
+	SyncNeighbors(string, []openwrt.Neighbor) (bool, error)
+}) {
 	sc.mu.Lock()
 	s := sc.snap
-	var res []openwrt.ScanResult
-	for _, r := range sc.results {
-		res = append(res, r)
-	}
 	sc.lastRRM = time.Now()
 	sc.mu.Unlock()
-	if s == nil || len(res) == 0 {
+	if s == nil {
 		return
 	}
-	own := map[string]bool{}
-	for _, r := range s.Radios {
-		for _, v := range r.VAPs {
-			own[v.BSSID] = true
-		}
-	}
-	neigh := s.Neighbours()
 	var errs []string
 	for _, r := range s.Radios {
 		for _, v := range r.VAPs {
 			if v.Mode != "Master" || v.SSID == "" {
 				continue
 			}
-			nb := append(openwrt.OwnOtherBands(s, v.SSID, v.Iface), openwrt.Siblings(res, v.SSID, own, neigh)...)
+			nb := sc.peers.Neighbors(s, v.SSID, v.Iface)
 			changed, err := ap.SyncNeighbors(v.Iface, nb)
 			if err != nil {
 				errs = append(errs, err.Error())
@@ -215,39 +207,6 @@ func (sc *scanner) rrmSoon() {
 	sc.mu.Lock()
 	sc.lastRRM = time.Time{}
 	sc.mu.Unlock()
-}
-
-// siblingFT reports, per SSID this AP carries, which fast-roaming key types
-// the other APs of the LAN lack (from the last scans).
-func (sc *scanner) siblingFT() map[string]openwrt.PeerFT {
-	sc.mu.Lock()
-	s := sc.snap
-	var res []openwrt.ScanResult
-	for _, r := range sc.results {
-		res = append(res, r)
-	}
-	sc.mu.Unlock()
-	out := map[string]openwrt.PeerFT{}
-	if s == nil || len(res) == 0 {
-		return out
-	}
-	own := map[string]bool{}
-	for _, r := range s.Radios {
-		for _, v := range r.VAPs {
-			own[v.BSSID] = true
-		}
-	}
-	neigh := s.Neighbours()
-	for _, r := range s.Radios {
-		for _, v := range r.VAPs {
-			if v.Mode == "Master" && v.SSID != "" {
-				if _, done := out[v.SSID]; !done {
-					out[v.SSID] = openwrt.SiblingFT(res, v.SSID, own, neigh)
-				}
-			}
-		}
-	}
-	return out
 }
 
 // bssPerChannel counts the networks of the last scans by their channel.

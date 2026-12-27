@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/ftrelay"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
@@ -87,85 +87,20 @@ func closeFT() {
 	}
 }
 
-// Which fast-roaming key types the other APs of each WLAN lack, from the
-// scans (openwrt.SiblingFT). Remembered in the state directory and kept for
-// a week after the last sighting: a scan that misses the neighbour must not
-// change the Wi-Fi configuration back and forth.
-type ftLack struct {
-	PSK time.Time `json:"psk,omitempty"` // last time a sibling without FT-PSK was seen
-	SAE time.Time `json:"sae,omitempty"`
-}
-
-const ftLackKeep = 7 * 24 * time.Hour
-
-var (
-	ftPeers     = map[string]ftLack{} // by SSID
-	ftPeersPath string
-	ftPeersSig  string
-)
-
-func loadFTPeers(path string) {
-	ftPeersPath = path
-	if b, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(b, &ftPeers)
+// Only an administrator can supply remote BSSes. Never import the old
+// ft_peers.json cache: its entries came from unauthenticated scan results.
+func loadRoamingPeers(dir string) openwrt.RoamingPeers {
+	b, err := os.ReadFile(filepath.Join(dir, "roaming_peers.json"))
+	if os.IsNotExist(err) {
+		return nil
 	}
-	ftPeersSig = ftLimitsSig()
-}
-
-// ftLimits is what the plan withholds right now.
-func ftLimits() (noPSK, noSAE map[string]bool) {
-	noPSK, noSAE = map[string]bool{}, map[string]bool{}
-	for ssid, l := range ftPeers {
-		if time.Since(l.PSK) < ftLackKeep {
-			noPSK[ssid] = true
-		}
-		if time.Since(l.SAE) < ftLackKeep {
-			noSAE[ssid] = true
-		}
+	var peers openwrt.RoamingPeers
+	if err == nil {
+		err = json.Unmarshal(b, &peers)
 	}
-	return
-}
-
-func ftLimitsSig() string {
-	p, s := ftLimits()
-	var out []string
-	for ssid := range p {
-		out = append(out, "psk "+ssid)
+	if err != nil {
+		log.Printf("ignoring roaming_peers.json: %v", err)
+		return nil
 	}
-	for ssid := range s {
-		out = append(out, "sae "+ssid)
-	}
-	sort.Strings(out)
-	return strings.Join(out, "\n")
-}
-
-// updateFTPeers takes in the latest scans. It returns true when what the
-// plan withholds has changed, so the caller plans again.
-func updateFTPeers(seen map[string]openwrt.PeerFT) bool {
-	if ftRelay == nil {
-		return false
-	}
-	now, dirty := time.Now(), false
-	for ssid, p := range seen {
-		l := ftPeers[ssid]
-		// one write an hour is enough to keep the week running
-		if p.LackPSK && now.Sub(l.PSK) > time.Hour {
-			l.PSK, dirty = now, true
-		}
-		if p.LackSAE && now.Sub(l.SAE) > time.Hour {
-			l.SAE, dirty = now, true
-		}
-		ftPeers[ssid] = l
-	}
-	if dirty && ftPeersPath != "" {
-		if b, err := json.Marshal(ftPeers); err == nil {
-			os.WriteFile(ftPeersPath, b, 0o600)
-		}
-	}
-	sig := ftLimitsSig()
-	if sig == ftPeersSig {
-		return false
-	}
-	ftPeersSig = sig
-	return true
+	return peers
 }

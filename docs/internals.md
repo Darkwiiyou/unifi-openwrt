@@ -1198,13 +1198,25 @@ survey data only for channel 1 and the channel in use.
 
 UniFi has no central steering: Each AP applies what system_cfg says. With a
 WLAN's 802.11k on (`aaa.N.11k.status=enabled` or `-force-11k` -> `ieee80211k 1`), hostapd's
-neighbour list still holds only itself. The daemon adds sibling BSSes from
-its scans (same SSID, matched to a LAN device as above, remembered for an
-hour) and its own BSS of the same SSID on the other band, with
+neighbour list still holds only itself. The daemon adds its own BSSes on other
+radios and locally configured peers on the same SSID with
 `ubus call hostapd.<if> rrm_nr_set` (own entry from `rrm_nr_get_own` first),
 every 5 minutes and right after each Wi-Fi reload (hostapd forgets the list
 on restart). Element: BSSID, BSSID info `0x08af` (+`0x1000` VHT on 5 GHz),
 the 20 MHz operating class (81, 115, 118, 121, 125), channel, PHY type 7/9.
+
+Radio scans supply telemetry. A match with a LAN device cannot establish
+a remote BSS's identity, channel or key types. To include remote APs, an
+administrator can put a JSON array in `roaming_peers.json` in the private
+state directory and restart the daemon. For example,
+
+```json
+[{"ssid":"example","bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK","SAE","FT/SAE"]}]
+```
+
+Use independently verified settings. Omit `freq` (primary MHz) for a peer
+without a fixed channel, or omit `akms` to leave fast roaming unchanged.
+Without this file only local radios are listed and no peer limits apply.
 
 ## 802.11r: Fast roaming with UniFi APs
 
@@ -1251,18 +1263,13 @@ can run:
 | `pmk_r1_push` | `1` |
 | `r0kh`, `r1kh` | The two wildcard entries with the controller's key, as UniFi firmware writes them. hostapd learns each UniFi BSS from the first exchange |
 
-**Only what the other APs offer.** A UniFi Express 7 gives fast roaming to
-WPA3 clients only (`PSK SAE FT-SAE` on air, whatever the controller's
-"WPA3 fast roaming" switch says), where OpenWrt would give it to WPA2
-clients too. A client that used FT-PSK here and then joined such an AP by a
-normal login can try a fast roam back with keys that are no longer good,
-and is refused once. So the daemon reads the key types of the WLAN's other
-APs from its scans (the BSSes it also uses for the 802.11k list) and leaves
-off the fast-roaming type that one of them lacks: `FT-PSK` if an AP offers
-`PSK` without it, `FT-SAE` if an AP offers `SAE` without it. What it saw is
-kept in `ft_peers.json` in the state directory for a week after the last
-sighting, so a scan that misses the neighbour does not change the Wi-Fi
-back and forth.
+**Mixed sites.** A UniFi AP may offer FT-SAE but omit FT-PSK on the same
+WLAN. A client that alternates between FT and a regular login may then
+try to reuse stale keys. For these sites, specify the peer's key types
+in `roaming_peers.json` as described above. The relay withholds FT-PSK
+or FT-SAE only if a configured peer lists the corresponding base type
+without its FT variant. The old scan-derived `ft_peers.json` is ignored.
+An upgrade may therefore restore controller-requested FT key types.
 
 `nasid` stays OpenWrt's default, the BSSID without colons, which is what
 UniFi APs use too. Without the relay, or with Fast Roaming off, these

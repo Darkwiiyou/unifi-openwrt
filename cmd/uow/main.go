@@ -371,12 +371,12 @@ func main() {
 	}
 	lastHealth := time.Now()
 	x.RestoreFromMgmtCfg()
+	scans.peers = loadRoamingPeers(*stateDir)
 	ledCfgPath = filepath.Join(*stateDir, "system_cfg.txt")
 	if ap != nil {
 		ledUpdate(ap, x) // flashing white until the controller answers
 	}
 	if ap != nil && *apply && *ftOn && *apAddr == "local" {
-		loadFTPeers(filepath.Join(*stateDir, "ft_peers.json"))
 		startFT(ap, *ftVerbose)
 		defer closeFT()
 	}
@@ -414,10 +414,6 @@ func main() {
 		next, ok := informOnce(x, client, statePath)
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
-			if updateFTPeers(scans.siblingFT()) {
-				log.Printf("FT: the other APs of a WLAN offer fast roaming for other key types than this AP: planning again")
-				syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
-			}
 			syncFT(ap)
 		}
 		if ap != nil && *apply && ok && !next.ServerTime.IsZero() && time.Since(clockChecked) >= time.Minute {
@@ -445,7 +441,7 @@ func main() {
 		}
 		if ap != nil {
 			ledUpdate(ap, x)
-			scans.background(ap)
+			scans.background(ap, *apply && x.S.CfgVersion == cfgBefore)
 		}
 		if ap != nil && len(x.S.Blocked) > 0 && time.Since(lastBan) >= openwrt.BanTime/3 {
 			if err := ap.EnforceBlocked(x.S.Blocked); err != nil {
@@ -962,7 +958,7 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 	}
 	f := ap.Features()
 	f.FTRelay = ftRelay != nil
-	f.NoFTPSK, f.NoFTSAE = ftLimits()
+	f.NoFTPSK, f.NoFTSAE = scans.peers.FTLimits()
 	f.AutoChannel = acsPicks
 	f.APAddr = apHost
 	f.UplinkPort = uplinkPort
