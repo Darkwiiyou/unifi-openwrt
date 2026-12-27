@@ -73,7 +73,7 @@ func TestApplyScriptRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	rb := sc[strings.Index(sc, "<<'RB'"):strings.Index(sc, "\nRB\n")]
-	ok := strings.Index(rb, "if [ -f /tmp/unifi-ok-ID1 ]; then")
+	ok := strings.Index(rb, "if [ -f /var/run/unifi-openwrt/ok-ID1 ]; then")
 	restore := strings.Index(rb, "cp -p /etc/config/wireless.pre-unifi-ID1 /etc/config/wireless")
 	if ok < 0 || restore < ok || strings.Count(rb, "rm -f /etc/config/*.pre-unifi-ID1") != 2 {
 		t.Fatalf("rollback script:\n%s", rb)
@@ -82,7 +82,7 @@ func TestApplyScriptRollback(t *testing.T) {
 		t.Fatalf("format error:\n%s", sc)
 	}
 	// the timer starts with or without setsid (BusyBox may lack the applet)
-	if !strings.Contains(sc, "command -v setsid") || !strings.Contains(sc, `(trap "" HUP; exec sh /tmp/unifi-rollback-ID1.sh) </dev/null >/dev/null 2>&1 &`) {
+	if !strings.Contains(sc, "command -v setsid") || !strings.Contains(sc, `(trap "" HUP; exec sh /var/run/unifi-openwrt/rollback-ID1.sh) </dev/null >/dev/null 2>&1 &`) {
 		t.Fatalf("rollback timer has no fallback without setsid:\n%s", sc)
 	}
 }
@@ -615,5 +615,38 @@ func TestAPVLANProbe(t *testing.T) {
 `+apVLANProbe)
 	if out, err := c.CombinedOutput(); err != nil || string(out) != "ap-vlan:wl1\n" {
 		t.Fatalf("%s %v", out, err)
+	}
+}
+
+// Nothing the daemon writes and then runs or trusts as root may sit in
+// /tmp: A local user could put a file of that name there first. The check
+// reads the package's own source, so that a new script is covered too.
+func TestNoSharedTempFiles(t *testing.T) {
+	files, _ := filepath.Glob("*.go")
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, l := range strings.Split(string(b), "\n") {
+			l = strings.ReplaceAll(l, "/tmp/resolv.conf.d/", "") // read only, written by netifd
+			l = strings.ReplaceAll(l, "/tmp/unifi-portal", "")   // an older version's directory: named and removed, never written
+			if c := strings.TrimSpace(l); strings.HasPrefix(c, "//") || strings.HasPrefix(c, "#") {
+				continue
+			}
+			if strings.Contains(l, "/tmp/") {
+				t.Errorf("%s:%d uses /tmp: %s", f, n+1, strings.TrimSpace(l))
+			}
+		}
+	}
+	_, sc, err := applyScript([]translate.Op{{Key: "wireless.ap0.ssid", Value: "x"}}, 5*time.Minute, "ID1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sc, "set -e\n"+runDirScript+"\n") {
+		t.Error("the apply script does not make the runtime directory first")
 	}
 }

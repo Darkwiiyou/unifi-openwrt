@@ -115,6 +115,12 @@ To stop managing the AP: Remove it in the UniFi (the daemon goes back to
 pending; OpenWrt and its Wi-Fi are not reset), then
 `/etc/init.d/unifi-openwrt disable; /etc/init.d/unifi-openwrt stop`.
 
+To adopt the AP into another controller, remove it in its old one first. If
+the old controller is gone:
+`/etc/init.d/unifi-openwrt stop; rm /etc/unifi-openwrt/state/state.json; /etc/init.d/unifi-openwrt start`.
+The AP is then pending again. An adopted AP takes a new key over SSH only
+with the site's device login.
+
 ## Tested devices
 
 Running it on another device? It gets a row here. [CONTRIBUTING.md](CONTRIBUTING.md#reporting-a-device)

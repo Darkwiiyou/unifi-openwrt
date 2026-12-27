@@ -48,7 +48,7 @@ func beepWAV() []byte {
 // and aplay. It returns false (no error) when the AP cannot beep.
 func (cl *Client) Beep() (bool, error) {
 	out, err := cl.RunStdin(`command -v aplay >/dev/null && grep -q . /proc/asound/cards 2>/dev/null || { echo nobeep; exit 0; }
-cat > /tmp/unifi-locate.wav && (aplay -q /tmp/unifi-locate.wav >/dev/null 2>&1 &) ; echo beep`, beepWAV())
+`+runDirScript+` && cat > /var/run/unifi-openwrt/locate.wav && (aplay -q /var/run/unifi-openwrt/locate.wav >/dev/null 2>&1 &) ; echo beep`, beepWAV())
 	if err != nil {
 		return false, fmt.Errorf("beep: %v", err)
 	}

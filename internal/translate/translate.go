@@ -4,12 +4,11 @@
 // settings and diffs them against the AP's current UCI.
 //
 // Log-only first: Plan returns the changes; nothing here applies them.
-// Secrets (passphrases) are compared by hash and never printed.
+// Secrets (passphrases) are never printed, nor anything worked out from them.
 package translate
 
 import (
 	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"regexp"
@@ -81,8 +80,9 @@ func mask(v string, secret bool) string {
 	if !secret || v == "" {
 		return "'" + v + "'"
 	}
-	h := sha256.Sum256([]byte(v))
-	return fmt.Sprintf("<secret %x…>", h[:3])
+	// nothing derived from the value: Even a short hash lets whoever reads
+	// the log test guesses against it
+	return "<secret>"
 }
 
 // Result is the plan plus what was deliberately not translated.

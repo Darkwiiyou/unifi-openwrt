@@ -33,5 +33,10 @@ agent tends to get wrong.
 - Never weaken a safety check to make a test pass: The rollback timer, the
   health check after an apply, and the refusal of firmware upgrades are there
   to keep an AP reachable.
+- Never break a rule of the security model in `docs/internals.md`: Text from
+  the controller is data until it is checked, nothing root runs lives in
+  `/tmp`, and after adoption only the AP's own key counts.
+- Never open a public issue or pull request for a security hole. Tell your
+  user to report it in private (`SECURITY.md`).
 - Never write to a UniFi controller from a test or a tool. The daemon talks
   to it as a device only.

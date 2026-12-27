@@ -97,7 +97,7 @@ func TestGuestHeldConnectionCannotReplaceAdoption(t *testing.T) {
 func TestKnownControllerClosesGuestWindow(t *testing.T) {
 	s, g, addr := guestServer(t, nil)
 	held := dialAdopt(t, addr)
-	s.command("syswrapper.sh set-adopt http://192.0.2.1:8080/inform "+keyA, "192.0.2.1", false)
+	s.command("syswrapper.sh set-adopt http://192.0.2.1:8080/inform "+keyA, "192.0.2.1", false, false)
 	if r := got(s); r == nil || r.Key != keyA {
 		t.Fatalf("the controller's set-adopt was not taken: %+v", r)
 	}

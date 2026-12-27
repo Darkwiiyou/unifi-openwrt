@@ -12,6 +12,9 @@ devices only, so a report from another device helps as much as code.
 - No secrets and no personal data in code, tests, logs or dumps: No real MAC
   or IP addresses, SSIDs, passphrases or keys.
 - Change `docs/internals.md` when the behaviour it describes changes.
+- Keep to the security model at the top of `docs/internals.md`. Code that
+  handles text from the controller, writes files as root or opens a
+  listener comes with a test for the hostile case.
 
 ## How to write it up
 
@@ -41,6 +44,8 @@ issue with the same facts. All six cells are needed:
 - **Tested**: Only what you ran yourself, and what did not work.
 
 ## Reporting a problem
+
+A security hole is reported in private, not as an issue: See `SECURITY.md`.
 
 Say which device, OpenWrt version, model (`-model`) and controller version,
 and attach `logread -e uow`. The daemon never logs keys or passphrases.

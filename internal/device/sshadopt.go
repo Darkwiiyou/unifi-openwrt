@@ -36,6 +36,8 @@ import (
 type AdoptRequest struct {
 	URL, Key string
 	Peer     string // the SSH client's IP (the controller)
+	// Verified: the client logged in with the site's device login (Verify).
+	Verified bool
 }
 
 type SSHAdopt struct {
@@ -49,6 +51,11 @@ type SSHAdopt struct {
 	// Guests admits sources that are not allowed otherwise, while the AP
 	// announces itself (discovery). Nil = none.
 	Guests GuestGate
+	// Verify reports whether user and password are the site's device login,
+	// as the controller sent it in its configuration. Nil = no login is.
+	// Every login is let in (the factory login adopts a new AP); what a
+	// client may do without the device login is decided per request.
+	Verify func(user, password string) bool
 	mu     sync.Mutex
 	ln     net.Listener
 	guests int // open guest connections
@@ -65,6 +72,9 @@ type GuestGate interface {
 	// the window and reports whether it was still open.
 	Claim() bool
 }
+
+// verifiedLogin marks a connection that logged in with the device login.
+const verifiedLogin = "device-login"
 
 const (
 	maxGuests     = 4 // guest connections at a time
@@ -88,11 +98,17 @@ func (s *SSHAdopt) Start() error {
 		return err
 	}
 	cfg := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 			// Any password: the console uses the factory login (ubnt) or the
 			// site's device password. The source IP is already restricted.
-			log.Printf("ssh-adopt: login user=%q from %s", c.User(), c.RemoteAddr())
-			return nil, nil
+			// Only the device login may replace the key of an adopted AP
+			// (ApplyAdopt).
+			p := &ssh.Permissions{Extensions: map[string]string{}}
+			if s.Verify != nil && s.Verify(c.User(), string(pass)) {
+				p.Extensions[verifiedLogin] = "1"
+			}
+			log.Printf("ssh-adopt: login user=%q from %s (device login: %v)", c.User(), c.RemoteAddr(), p.Extensions[verifiedLogin] != "")
+			return p, nil
 		},
 		ServerVersion: "SSH-2.0-dropbear_2019.78",
 	}
@@ -165,11 +181,12 @@ func (s *SSHAdopt) serve(c net.Conn, cfg *ssh.ServerConfig, peer string, guest b
 		defer s.guestSlot(-1)
 		c.SetDeadline(time.Now().Add(guestDeadline))
 	}
-	_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+	sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
 	if err != nil {
 		log.Printf("ssh-adopt: handshake: %v", err)
 		return
 	}
+	verified := sc.Permissions != nil && sc.Permissions.Extensions[verifiedLogin] != ""
 	go ssh.DiscardRequests(reqs)
 	for nc := range chans {
 		if nc.ChannelType() != "session" {
@@ -180,11 +197,11 @@ func (s *SSHAdopt) serve(c net.Conn, cfg *ssh.ServerConfig, peer string, guest b
 		if err != nil {
 			continue
 		}
-		go s.session(ch, in, peer, guest)
+		go s.session(ch, in, peer, guest, verified)
 	}
 }
 
-func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, guest bool) {
+func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, guest, verified bool) {
 	defer ch.Close()
 	for req := range in {
 		switch req.Type {
@@ -192,7 +209,7 @@ func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, 
 			var p struct{ Cmd string }
 			ssh.Unmarshal(req.Payload, &p)
 			req.Reply(true, nil)
-			s.command(p.Cmd, peer, guest)
+			s.command(p.Cmd, peer, guest, verified)
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			return
 		case "shell":
@@ -201,7 +218,7 @@ func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, 
 			buf, _ := io.ReadAll(io.LimitReader(ch, 64<<10))
 			for _, line := range strings.Split(string(buf), "\n") {
 				if strings.TrimSpace(line) != "" {
-					s.command(line, peer, guest)
+					s.command(line, peer, guest, verified)
 				}
 			}
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
@@ -212,7 +229,7 @@ func (s *SSHAdopt) session(ch ssh.Channel, in <-chan *ssh.Request, peer string, 
 	}
 }
 
-func (s *SSHAdopt) command(cmd, peer string, guest bool) {
+func (s *SSHAdopt) command(cmd, peer string, guest, verified bool) {
 	if m := setAdoptRE.FindStringSubmatch(cmd); m != nil {
 		// Every set-adopt ends the guests' window. A guest's own set-adopt
 		// counts only when the window was still open: A connection held
@@ -222,7 +239,7 @@ func (s *SSHAdopt) command(cmd, peer string, guest bool) {
 			return
 		}
 		log.Printf("ssh-adopt: set-adopt url=%s key=<masked> from %s", m[1], peer)
-		s.Requests <- AdoptRequest{URL: m[1], Key: strings.ToLower(m[2]), Peer: peer}
+		s.Requests <- AdoptRequest{URL: m[1], Key: strings.ToLower(m[2]), Peer: peer, Verified: verified}
 		return
 	}
 	if m := setInfRE.FindStringSubmatch(cmd); m != nil {
@@ -271,12 +288,28 @@ func loadOrCreateHostKey(path string) (ssh.Signer, error) {
 }
 
 // ApplyAdopt stores a set-adopt/set-inform request in the session.
+//
+// Once the controller has answered with this AP's key, another key is taken
+// only from a client that logged in with the site's device login: The source
+// address alone can be borrowed by a host of the same network, and a new key
+// hands the AP to whoever sent it. Until that first answer a repeated
+// adoption may still replace the key, as the controller does when its first
+// try did not complete.
 func (x *Session) ApplyAdopt(r AdoptRequest) Outcome {
+	if r.Key != "" && r.Key != x.S.Key && x.S.Confirmed && !r.Verified {
+		return Outcome{Events: []string{"SSH set-adopt from " + r.Peer + " refused: this AP is adopted and the login was not the site's device login. To adopt it elsewhere, remove it in its controller or delete the daemon's state"}}
+	}
+	if r.URL != "" && !ValidInformURL(r.URL) {
+		return Outcome{Events: []string{fmt.Sprintf("SSH request from %s refused: %q is not an inform URL", r.Peer, r.URL)}}
+	}
 	o := Outcome{Changed: true, Immediate: true}
 	if r.URL != "" {
 		x.setInformURL(r.URL, r.Peer)
 	}
 	if r.Key != "" {
+		if r.Key != x.S.Key {
+			x.newKey()
+		}
 		x.S.Key = r.Key
 		x.S.Adopted = true
 		o.Events = append(o.Events, "ADOPTED via SSH set-adopt: new authkey stored, inform_url="+x.S.InformURL)

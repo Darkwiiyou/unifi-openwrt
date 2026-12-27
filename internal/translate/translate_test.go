@@ -639,3 +639,17 @@ func TestSplitBSSOptions(t *testing.T) {
 		})
 	}
 }
+
+// The log shows that a secret changes, never anything worked out from it.
+func TestSecretsInThePlanText(t *testing.T) {
+	for _, op := range []Op{
+		{Key: "wireless.ap0.key", Value: "correct horse", Old: "battery staple", Secret: true},
+		{Key: "wireless.ap0.key", Value: "correct horse", Secret: true},
+		{Key: "wireless.ap0.key", Del: true, Old: "battery staple", Secret: true},
+	} {
+		s := op.String()
+		if strings.Contains(s, "correct") || strings.Contains(s, "battery") || !strings.Contains(s, "<secret>") || strings.Contains(s, "<secret ") {
+			t.Errorf("%s", s)
+		}
+	}
+}

@@ -331,7 +331,8 @@ func main() {
 				ip, err := inform.InformIP(liveInformURL.Load().(string))
 				return err == nil && sameAddr(ip, host)
 			},
-			HostKey: filepath.Join(*stateDir, "ssh_host_ed25519.pem"), Requests: make(chan device.AdoptRequest, 4)}
+			HostKey: filepath.Join(*stateDir, "ssh_host_ed25519.pem"), Requests: make(chan device.AdoptRequest, 4),
+			Verify: deviceLogin(filepath.Join(*stateDir, "system_cfg.txt"))}
 		if disc != nil {
 			sa.Guests = disc // not a nil pointer in the interface
 		}
@@ -590,7 +591,11 @@ func informOnce(x *device.Session, c *http.Client, statePath string) (device.Out
 		log.Printf("encode: %v", err)
 		return device.Outcome{}, false
 	}
-	req, _ := http.NewRequest(http.MethodPost, x.S.InformURL, bytes.NewReader(pkt))
+	req, err := http.NewRequest(http.MethodPost, x.S.InformURL, bytes.NewReader(pkt))
+	if err != nil {
+		log.Printf("inform URL: %v", err)
+		return device.Outcome{}, false
+	}
 	req.Header.Set("Content-Type", "application/x-binary")
 	resp, err := c.Do(req)
 	if err != nil {
@@ -616,18 +621,40 @@ func informOnce(x *device.Session, c *http.Client, statePath string) (device.Out
 	if len(body) == 0 {
 		return device.Outcome{}, true // nothing for us this time
 	}
-	_, plain, err := inform.Decode(body, x.S.Key)
-	if err != nil && x.S.Key != inform.DefaultKeyHex {
-		_, plain, err = inform.Decode(body, inform.DefaultKeyHex)
+	// Only this AP's own key: The factory key is public, so a reply under
+	// it proves nothing once the AP holds a key of its own. Taking such a
+	// reply let any host that could answer in the controller's place give
+	// the AP a new key, a new controller or a new configuration.
+	hdr, plain, err := inform.Decode(body, x.S.Key)
+	if err == nil && x.S.GCM && hdr.Flags&inform.FlagGCM == 0 {
+		// CBC has no integrity check: Someone who has seen one such reply
+		// can alter it without the key. A controller that switched GCM on
+		// answers in GCM (seen on Network 10.6).
+		log.Printf("reply without AES-GCM after GCM was switched on: ignored")
+		return device.Outcome{}, false
 	}
 	if err != nil {
+		if x.S.Key != inform.DefaultKeyHex {
+			if _, _, e := inform.Decode(body, inform.DefaultKeyHex); e == nil {
+				log.Printf("reply under the factory key while adopted: ignored (the controller does not know this AP's key; to adopt it again, remove the daemon's state)")
+				return device.Outcome{}, false
+			}
+		}
 		log.Printf("reply did not decode: %v", err)
 		return device.Outcome{}, false
 	}
+	key := x.S.Key
 	o, err := x.Handle(plain, time.Now())
 	if err != nil {
 		log.Printf("%v", err)
 		return o, false
+	}
+	// The controller has answered under this AP's key, with something the
+	// daemon knows as an answer: From now on another key over SSH needs the
+	// device login (ApplyAdopt).
+	if !o.Unknown && x.S.Adopted && !x.S.Confirmed && x.S.Key == key && key != inform.DefaultKeyHex {
+		x.S.Confirmed = true
+		o.Changed = true
 	}
 	for _, e := range o.Events {
 		if !strings.HasPrefix(e, "noop ") || o.Immediate {
