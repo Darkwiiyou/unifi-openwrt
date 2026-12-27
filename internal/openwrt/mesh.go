@@ -86,8 +86,8 @@ why() { [ $W = 3 ] && echo "the cable and the wireless uplink lead to one networ
 held=
 hold() {
 	held=$(ports)
-	for p in $held; do ip link set "$p" nomaster 2>/dev/null; done
 	echo "$held" > $H
+	for p in $held; do ip link set "$p" nomaster 2>/dev/null; done
 }
 release() {
 	for p in $held; do ip link set "$p" master br-lan 2>/dev/null; done
@@ -143,6 +143,10 @@ if meshing; then
 		[ -e /sys/class/net/$i/master ] || ip link set "$i" master br-lan 2>/dev/null
 	done
 fi
+# Stopped (service stop, meshing switched off in the config, a new mesh.sh):
+# A held cable goes back into the bridge. The uplink is removed first, as
+# the two may lead to one network and nothing would be watching them.
+trap '[ -n "$held" ] && meshing && drop "stopped with a cable held"; release; exit 0' TERM INT
 meshing && wired && { wire 3 || probe 2; } && drop "$(why)"
 lost=0
 down=0
@@ -153,6 +157,7 @@ told=0
 tick=0   # s since the last look (on a cable) or wire test (meshing next to a cable)
 slow=0   # s since the last test with the uplink out of the bridge
 nolink=1 # no cable had link at the last pass
+fresh=0  # passes left of the close watch on a cable that has just got link
 while :; do
 	# without the uplink there is nothing to hold a cable for
 	[ -n "$held" ] && ! meshing && release
@@ -218,9 +223,22 @@ while :; do
 			tick=$((tick + 1))
 			slow=$((slow + 1))
 			if [ $nolink = 1 ]; then
-				tick=0 slow=0
+				tick=0 slow=0 fresh=40
 				{ wire 3 || probe 2; } && ok=1
 				[ $ok = 0 ] && logger -t unifi-mesh "a cable has link but the gateway does not answer through it: wireless uplink kept"
+			elif [ $fresh -gt 0 ]; then
+				# A switch port may forward only some seconds after it has link
+				# (spanning tree: up to 30 s). Until then the tests above see
+				# nothing, and after that both would be bridged until the next
+				# one. So the cable is asked on each of the next 40 passes (2 s
+				# each while nothing answers); without the helper on every
+				# fifth, as that test takes the uplink out.
+				fresh=$((fresh - 1))
+				if helper; then
+					wire 1 && ok=1
+				elif [ $((fresh % 5)) = 0 ]; then
+					probe 1 && ok=1
+				fi
 			elif [ $tick -ge 10 ]; then
 				tick=0
 				wire 1 && ok=1
@@ -236,7 +254,7 @@ while :; do
 				continue
 			fi
 		else
-			nolink=1 tick=0 slow=0 dead=0
+			nolink=1 tick=0 slow=0 dead=0 fresh=0
 			lost=$((lost + 1))
 			[ $lost -ge 20 ] && ! meshing && join "no wired uplink for 20 s"
 		fi

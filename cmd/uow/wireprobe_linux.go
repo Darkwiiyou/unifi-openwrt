@@ -47,8 +47,7 @@ func wireProbe(args []string) int {
 		fmt.Fprintln(os.Stderr, "wire-probe: bad gateway or tries")
 		return 2
 	}
-	const ethARP = 0x0806
-	proto := uint16(ethARP>>8 | ethARP&0xff<<8) // network byte order
+	proto := htons(0x0806) // ARP
 	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, int(proto))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wire-probe:", err)
@@ -100,6 +99,10 @@ func wireProbe(args []string) int {
 	}
 	return 1
 }
+
+// htons is v in network byte order, as the packet socket wants its protocol:
+// swapped on a little-endian CPU, as it is on a big-endian one (MIPS, ath79).
+func htons(v uint16) uint16 { return binary.NativeEndian.Uint16([]byte{byte(v >> 8), byte(v)}) }
 
 // arpProbe is an Ethernet frame with an ARP request for ip from mac, sender
 // address 0.0.0.0.

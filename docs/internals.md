@@ -877,15 +877,20 @@ passphrase, 5 GHz radio, accepted parents) and `mesh.sh`; procd runs
 - Meshing, and a cable has link: `uow wire-probe` (the daemon's binary,
   `cmd/uow/wireprobe_linux.go`) sends an ARP probe for the gateway out of
   the wired ports only and waits a second for the answer, on any
-  interface. It runs when the cable gets link (3 tries) and every 10 s
-  after that. An answer: Drop the wireless uplink (link down first, then
-  delete `wireless.unifi_mesh`, `wifi reload`). The wireless uplink is not
-  touched by the test.
+  interface. It runs when the cable gets link (3 tries), on each of the
+  next 40 passes of the watcher (about 80 s when nothing answers) and
+  every 10 s after that. An answer: Drop the wireless uplink (link down
+  first, then delete `wireless.unifi_mesh`, `wifi reload`). The wireless
+  uplink is not touched by the test. The 40 passes are for a switch port
+  that forwards only some time after it has link (spanning tree: up to
+  30 s).
 - No answer when the cable gets link, and every 5 minutes: The same
   question asked the older way, for a gateway that does not answer an ARP
   probe and for a daemon that does not run on the AP. The uplink leaves
   the bridge for up to 2 s, the gateway is pinged, and without an answer
-  the uplink goes back into the bridge.
+  the uplink goes back into the bridge. Without the helper this test also
+  runs on every fifth of the first 40 passes after the cable gets link
+  (about every 6 s).
 - The uplink is configured but not associated (`iw dev <ifname> link`) for
   60 s: Drop it, so the AP starts alone and a later step adds the uplink
   back to a running radio. Seen on `mwl8k` after a reboot with the uplink
@@ -896,8 +901,21 @@ passphrase, 5 GHz radio, accepted parents) and `mesh.sh`; procd runs
   the uplink or meshing switched off start it at 60 s again.
 
 **The AP is not uplinked by cable and Wi-Fi at once for long** (that would
-loop the network): at most a few seconds after a cable gets link, and at
-most 10 s after a cable that had link starts to lead to the same network.
+loop the network): at most a few seconds after a cable gets link or after
+its switch port starts to forward during the 40 passes after that, and at
+most 10 s after a cable that had link for longer starts to lead to the same
+network (5 minutes without the helper).
+
+A watcher that is stopped (service stop, `mesh_uplink '0'`) while it holds
+a cable removes the wireless uplink and puts the cable back into the bridge. One that is killed leaves the list in
+`/tmp/unifi-mesh.held`, and the next start puts the cable back.
+
+**Bridge VLANs.** Taking a port out of `br-lan` and putting it back gives it
+VLAN 1 only: On a bridge with `vlan_filtering`, the VLANs that `bridge-vlan`
+sections put on the port are gone until the network is restarted (seen on
+OpenWrt 25.12.6). This applies to a held cable and to the wireless uplink
+in the older test. Do not combine `mesh_uplink` with bridge VLANs on the
+cable port.
 
 `SyncMesh` ends a running watcher when it has written a new `mesh.sh`; procd
 starts it again from the new file 5 s later.

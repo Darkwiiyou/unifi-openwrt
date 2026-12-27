@@ -3,11 +3,13 @@
 package openwrt
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -25,6 +27,7 @@ import (
 type meshAP struct {
 	t   *testing.T
 	dir string
+	cmd *exec.Cmd
 }
 
 func startMeshAP(t *testing.T, state ...string) *meshAP {
@@ -36,7 +39,7 @@ func startMeshAP(t *testing.T, state ...string) *meshAP {
 	if err != nil {
 		t.Skip("no sleep")
 	}
-	a := &meshAP{t, t.TempDir()}
+	a := &meshAP{t: t, dir: t.TempDir()}
 	for _, d := range []string{"bin", "s", "net/lan1", "net/mesh0"} {
 		if err := os.MkdirAll(filepath.Join(a.dir, d), 0o755); err != nil {
 			t.Fatal(err)
@@ -92,6 +95,7 @@ exec ` + sleep + ` 0.003`,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	a.cmd = cmd
 	return a
 }
 
@@ -181,5 +185,58 @@ func TestMeshGatewayARPOnly(t *testing.T) {
 	a.seconds(120)
 	if a.has("joins") {
 		t.Errorf("joined next to a cable that reaches the gateway:\n%s", a.read("log"))
+	}
+}
+
+// A cable gets link while the AP is meshing, and the switch port forwards
+// only some seconds later (spanning tree): The uplink has to go soon after
+// that, with the daemon's helper and without it.
+func TestMeshCableForwardsLate(t *testing.T) {
+	for _, helper := range []bool{true, false} {
+		for _, late := range []int{4, 12, 33} {
+			t.Run(fmt.Sprintf("helper=%v/late=%d", helper, late), func(t *testing.T) {
+				a := startMeshAP(t, "gw", "icmp", "parent")
+				if !helper {
+					a.write("mesh.conf", "MESH_SSID=x\nMESH_PSK=x\nMESH_RADIO=radio1\nMESH_UOW=\n")
+				}
+				a.write("net/lan1/carrier", "0\n")
+				a.until("the uplink", func() bool { return a.has("br.mesh0") })
+				a.seconds(3)
+				a.write("net/lan1/carrier", "1\n")
+				a.seconds(late)
+				a.write("s/cable", "")
+				a.until("the cable alone", func() bool { return a.has("br.lan1") && !a.has("cfg") })
+				limit := 2 // passes of the loop
+				if !helper {
+					limit = 6
+				}
+				if n := a.count("loops"); n > limit {
+					t.Errorf("a loop for %d passes, want at most %d:\n%s", n, limit, a.read("log"))
+				}
+			})
+		}
+	}
+}
+
+// The watcher is stopped while it holds the cable out of the bridge: The
+// cable has to go back in, and the uplink has to go, as nothing watches the
+// two any more.
+func TestMeshStoppedWhileHeld(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		state := []string{"gw", "icmp", "cable"}
+		if parent {
+			state = append(state, "parent")
+		}
+		a := startMeshAP(t, state...)
+		a.remove("gw")
+		a.until("the cable held", func() bool { return a.has("cfg") && !a.has("br.lan1") })
+		a.cmd.Process.Signal(syscall.SIGTERM)
+		a.until("the cable back, its list and the uplink gone", func() bool {
+			_, err := os.Stat(filepath.Join(a.dir, "held"))
+			return a.has("br.lan1") && err != nil && !a.has("cfg") && !a.has("br.mesh0")
+		})
+		if n := a.count("loops"); n > 0 {
+			t.Errorf("parent=%v: a loop for %d passes:\n%s", parent, n, a.read("log"))
+		}
 	}
 }

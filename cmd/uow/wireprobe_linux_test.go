@@ -5,9 +5,20 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 )
+
+// The packet socket's protocol is the EtherType as it stands in a frame,
+// whatever the CPU's byte order.
+func TestHtons(t *testing.T) {
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], htons(0x0806))
+	if b != [2]byte{0x08, 0x06} {
+		t.Errorf("htons(0x0806) is % x in memory, want 08 06", b)
+	}
+}
 
 func TestARPProbe(t *testing.T) {
 	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 1}
