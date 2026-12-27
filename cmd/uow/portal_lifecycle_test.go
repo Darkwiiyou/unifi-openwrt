@@ -33,6 +33,8 @@ redirector.url=http://192.0.2.1/guest/
 type fakeGuestAP struct {
 	rules, grants int
 	grantErr      error
+	stations      map[string]openwrt.GuestStation
+	installed     map[string]openwrt.GuestGrant
 }
 
 func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
@@ -43,7 +45,7 @@ func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; 
 
 func newGuestRuntime(t *testing.T, apply bool) (*guestRuntime, *fakeGuestAP) {
 	t.Helper()
-	ap := new(fakeGuestAP)
+	ap := &fakeGuestAP{stations: map[string]openwrt.GuestStation{guestMAC: guestStation}}
 	x := &device.Session{S: device.NewState("http://192.0.2.1/inform"), Boot: time.Now(), StateDir: t.TempDir(),
 		Dev: inform.Device{MAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, IP: "192.0.2.2", Netmask: "255.255.255.0", Gateway: "192.0.2.1", Hostname: "test"}}
 	x.ApplyAdopt(device.AdoptRequest{Key: testDeviceKey})
@@ -152,6 +154,7 @@ func TestGuestPolicyTransitions(t *testing.T) {
 	g, ap := newGuestRuntime(t, true)
 	cfg := device.Reply{Type: "setparam", SystemCfg: guestConfig, CfgVersion: "one"}
 	guestReply(t, g, cfg)
+	g.session.S.GuestBindings = map[string]string{guestMAC: guestStation.ID()}
 	g.session.S.Guests = map[string]int64{"02:00:00:00:00:03": time.Now().Unix() + 600}
 	g.portal.stop()
 	g.afterReboot()
@@ -272,6 +275,7 @@ func TestPortalBusyDuringApply(t *testing.T) {
 func TestGuestRestoreFailure(t *testing.T) {
 	g, ap := newGuestRuntime(t, true)
 	guestReply(t, g, device.Reply{Type: "setparam", SystemCfg: guestConfig})
+	g.session.S.GuestBindings = map[string]string{guestMAC: guestStation.ID()}
 	g.session.S.Guests = map[string]int64{"02:00:00:00:00:03": time.Now().Unix() + 600}
 	ap.grantErr = errors.New("grant unavailable")
 	g.afterReboot()

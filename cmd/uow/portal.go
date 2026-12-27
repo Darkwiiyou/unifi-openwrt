@@ -44,6 +44,7 @@ type portalService struct {
 type portalRequest struct {
 	ctx    context.Context
 	guest  device.PortalGuest
+	peer   netip.Addr
 	result chan bool
 }
 
@@ -237,7 +238,12 @@ func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		req := portalRequest{ctx, g, make(chan bool, 1)}
+		peer, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !peer.Addr().Unmap().Is4() {
+			http.Error(w, "invalid guest address", http.StatusForbidden)
+			return
+		}
+		req := portalRequest{ctx: ctx, guest: g, peer: peer.Addr().Unmap(), result: make(chan bool, 1)}
 		select {
 		case queue <- req:
 			select {
@@ -278,6 +284,7 @@ func (p *portalService) authorize(req portalRequest, x *device.Session, statePat
 	for k, end := range x.S.Guests {
 		if end <= now.Unix() {
 			delete(x.S.Guests, k)
+			delete(x.S.GuestBindings, k)
 		}
 	}
 	if len(x.S.Guests) >= portalGuests && x.S.Guests[g.MAC] == 0 {
@@ -302,7 +309,8 @@ func (p *portalService) authorize(req portalRequest, x *device.Session, statePat
 type guestAP interface {
 	Collect() (*openwrt.Snapshot, error)
 	SetGuest([]string, translate.Guest) error
-	AuthorizeGuest(string, time.Duration) error
+	GuestStations() (map[string]openwrt.GuestStation, error)
+	SetGuestGrants(map[string]openwrt.GuestGrant) error
 }
 
 type guestRuntime struct {
@@ -310,6 +318,7 @@ type guestRuntime struct {
 	session *device.Session
 	apply   bool
 	portal  *portalService
+	ifaces  []string
 }
 
 // The guest policy sometimes needs restoring without a UCI change.
@@ -329,6 +338,10 @@ func (r *guestRuntime) afterReply(o device.Outcome) {
 	}
 	switch {
 	case o.Reset:
+		if len(r.ifaces) > 0 {
+			r.clearGrants()
+		}
+		r.ifaces = nil
 		r.portal.stop()
 	case o.GuestConfigConfirmed:
 		r.sync()
@@ -353,6 +366,7 @@ func (r *guestRuntime) afterReboot() {
 // apply mode. A failed policy update closes the redirect listener.
 func (r *guestRuntime) sync() {
 	enabled := false
+	r.ifaces = nil
 	defer func() { r.portal.configure(enabled) }()
 	b, err := os.ReadFile(filepath.Join(r.session.StateDir, "system_cfg.txt"))
 	if err != nil {
@@ -384,18 +398,8 @@ func (r *guestRuntime) sync() {
 			r.portal.token = r.session.S.GuestToken
 			enabled = r.portal.token != ""
 		}
-		// The table was rebuilt. Restore unexpired grants for this site.
-		for m, end := range r.session.S.Guests {
-			if ttl := time.Until(time.Unix(end, 0)); ttl > 0 {
-				if err := r.ap.AuthorizeGuest(m, ttl); err == nil {
-					continue
-				} else {
-					log.Printf("PORTAL: restoring guest grant: %v", err)
-				}
-			}
-			// A failed restore must not suppress the next valid login.
-			delete(r.session.S.Guests, m)
-		}
+		r.ifaces = ifs
+		r.refreshGrants(false)
 	}
 	if len(ifs) > 0 {
 		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)

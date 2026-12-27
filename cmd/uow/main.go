@@ -384,6 +384,8 @@ func main() {
 	if ap != nil && *apply {
 		loadACS(filepath.Join(*stateDir, "auto_channel.json"))
 	}
+	guestTick := time.NewTicker(2 * time.Second)
+	defer guestTick.Stop()
 	guests := guestRuntime{ap: ap, session: x, apply: *apply, portal: portal}
 	cfgPath := filepath.Join(*stateDir, "system_cfg.txt")
 	syncAll := func() {
@@ -547,7 +549,10 @@ func main() {
 		for {
 			select {
 			case req := <-portal.requests():
-				portal.authorize(req, x, statePath, ap.AuthorizeGuest)
+				guests.authorize(req, statePath)
+				continue
+			case <-guestTick.C:
+				guests.refreshGrants(false)
 				continue
 			case <-stop:
 				log.Printf("stopped by signal")
@@ -995,18 +1000,19 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 func runAction(ap *openwrt.Client, a string, guests *guestRuntime) {
 	x := guests.session
 	if mac, ok := strings.CutPrefix(a, "guest-auth:"); ok {
-		ttl := time.Until(time.Unix(x.S.Guests[mac], 0))
-		log.Printf("GUEST AUTHORIZED: %s for %s", mac, ttl.Round(time.Minute))
-		if err := ap.AuthorizeGuest(mac, ttl); err != nil {
-			log.Printf("authorize guest: %v", err)
+		if guests.apply {
+			if err := guests.bind(mac, x.S.Guests[mac], netip.Addr{}); err != nil {
+				log.Printf("authorize guest: %v", err)
+				delete(x.S.Guests, mac)
+				delete(x.S.GuestBindings, mac)
+				guests.refreshGrants(true)
+			}
+			guests.saveBindings()
 		}
 		return
 	}
-	if mac, ok := strings.CutPrefix(a, "guest-unauth:"); ok {
-		log.Printf("GUEST UNAUTHORIZED: %s", mac)
-		if err := ap.UnauthorizeGuest(mac); err != nil {
-			log.Printf("unauthorize guest: %v", err)
-		}
+	if _, ok := strings.CutPrefix(a, "guest-unauth:"); ok {
+		guests.refreshGrants(true)
 		return
 	}
 	if mac, ok := strings.CutPrefix(a, "unblock:"); ok {

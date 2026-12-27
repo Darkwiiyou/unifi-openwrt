@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/translate"
 )
@@ -76,7 +75,7 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	}
 `, brMAC)
 	}
-	// captive portal: the portal ports on the console pass; authorized MACs
+	// captive portal: the portal ports on the console pass; authorized stations
 	// pass; everyone else's web traffic was redirected in prerouting, and
 	// the rest is dropped (the controller's GUESTIN policy DROP)
 	portalAllow, portalTail := "", ""
@@ -88,9 +87,9 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 			return "", fmt.Errorf("portal URL %q has characters that are not taken", g.PortalURL)
 		}
 		portalAllow = fmt.Sprintf("\t\tip daddr %s tcp dport { 8880, 8843, 8881, 8882 } accept\n", g.PortalHost)
-		portalTail = "\t\tether saddr @authorized accept\n\t\tdrop\n"
+		portalTail = "\t\tiifname . ether saddr . ip saddr @authorized accept\n\t\tdrop\n"
 		if brMAC != "" {
-			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs ether saddr != @authorized ip daddr != %s tcp dport 80 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", g.PortalHost, brMAC), 1)
+			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs iifname . ether saddr . ip saddr != @authorized ip daddr != %s tcp dport 80 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", g.PortalHost, brMAC), 1)
 			// after a portal login the controller sends the browser to
 			// <some host>:8882/redirect?ec=...: the AP takes it, whatever the host
 			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs ether type ip tcp dport 8882 meta mark set %#x meta pkttype set host ether daddr set %s\n\t}\n", PortalMark, brMAC), 1)
@@ -113,7 +112,7 @@ table bridge unifi_guest {
 	set restricted { type ipv4_addr; flags interval;%[2]s }
 	set pre_allow { type ipv4_addr; flags interval;%[3]s }
 	set dns { type ipv4_addr; flags interval;%[4]s }
-	set authorized { type ether_addr; flags timeout; }
+	set authorized { type ifname . ether_addr . ipv4_addr; flags timeout; }
 %[6]s	chain guest_in {
 		ether type arp jump guest_arp
 		ether type 0x888e accept
@@ -234,7 +233,7 @@ func guestClosed(ifnames []string) (string, error) {
 delete table bridge unifi_guest
 table bridge unifi_guest {
 	set guest_ifs { type ifname; elements = { %s }; }
-	set authorized { type ether_addr; flags timeout; }
+	set authorized { type ifname . ether_addr . ipv4_addr; flags timeout; }
 	chain forward_hook { type filter hook forward priority 0; policy accept;
 		iifname @guest_ifs drop
 		oifname @guest_ifs drop
@@ -313,28 +312,4 @@ if ! { `+portalOurs+`; }; then
   echo $! > /var/run/unifi-portal.pid
 fi
 `, cgi, PortalPort)
-}
-
-// AuthorizeGuest lets a guest MAC past the portal for ttl (nft set element
-// with a timeout); UnauthorizeGuest removes it.
-func (cl *Client) AuthorizeGuest(mac string, ttl time.Duration) error {
-	if !macOK.MatchString(mac) {
-		return fmt.Errorf("bad MAC %q", mac)
-	}
-	seconds, err := guestSeconds(ttl)
-	if err != nil {
-		return err
-	}
-	_, err = cl.Run(fmt.Sprintf(`nft list table bridge unifi_guest >/dev/null 2>&1 || exit 0
-nft delete element bridge unifi_guest authorized { %[1]s } 2>/dev/null
-nft add element bridge unifi_guest authorized { %[1]s timeout %[2]ds }`, mac, seconds))
-	return err
-}
-
-func (cl *Client) UnauthorizeGuest(mac string) error {
-	if !macOK.MatchString(mac) {
-		return fmt.Errorf("bad MAC %q", mac)
-	}
-	_, err := cl.Run(fmt.Sprintf(`nft delete element bridge unifi_guest authorized { %s } 2>/dev/null; true`, mac))
-	return err
 }

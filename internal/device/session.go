@@ -28,21 +28,22 @@ import (
 
 // State is persisted (mode 600) so a restart keeps the adopted key.
 type State struct {
-	Key        string           `json:"key"`                   // current authkey (hex); secret
-	GCM        bool             `json:"gcm"`                   // encrypt informs with AES-GCM
-	Adopted    bool             `json:"adopted"`               // holds a per-device key
-	Confirmed  bool             `json:"confirmed"`             // the controller has answered with that key
-	CfgVersion string           `json:"cfgversion"`            // echoed in every inform
-	InformURL  string           `json:"inform_url"`            // where to inform
-	Version    string           `json:"version"`               // firmware version we report
-	MgmtCfg    string           `json:"mgmt_cfg"`              // last mgmt_cfg (may hold authkey); secret
-	LED        bool             `json:"led"`                   // mgmt_cfg led_enabled
-	Locating   bool             `json:"locating"`              // UniFi "Locate" active
-	Blocked    []string         `json:"blocked_sta,omitempty"` // blocked client MACs (controller's blocked_sta)
-	Guests     map[string]int64 `json:"guests,omitempty"`      // portal-authorized guest MAC -> expiry (unix s)
-	GuestToken string           `json:"guest_token,omitempty"` // portal cookie key (32 hex), sent in informs; secret
-	HashID     string           `json:"hash_id,omitempty"`     // device hash (16 hex), sent in informs; names us in encrypted syslog
-	SystemCfgN int              `json:"system_cfg_bytes"`      // bytes confirmed by the current controller
+	Key           string            `json:"key"`                      // current authkey (hex); secret
+	GCM           bool              `json:"gcm"`                      // encrypt informs with AES-GCM
+	Adopted       bool              `json:"adopted"`                  // holds a per-device key
+	Confirmed     bool              `json:"confirmed"`                // the controller has answered with that key
+	CfgVersion    string            `json:"cfgversion"`               // echoed in every inform
+	InformURL     string            `json:"inform_url"`               // where to inform
+	Version       string            `json:"version"`                  // firmware version we report
+	MgmtCfg       string            `json:"mgmt_cfg"`                 // last mgmt_cfg (may hold authkey); secret
+	LED           bool              `json:"led"`                      // mgmt_cfg led_enabled
+	Locating      bool              `json:"locating"`                 // UniFi "Locate" active
+	Blocked       []string          `json:"blocked_sta,omitempty"`    // blocked client MACs (controller's blocked_sta)
+	Guests        map[string]int64  `json:"guests,omitempty"`         // portal-authorized guest MAC -> expiry (unix s)
+	GuestBindings map[string]string `json:"guest_bindings,omitempty"` // MAC -> AP boot, BSS, association time and IPv4
+	GuestToken    string            `json:"guest_token,omitempty"`    // portal cookie key (32 hex), sent in informs; secret
+	HashID        string            `json:"hash_id,omitempty"`        // device hash (16 hex), sent in informs; names us in encrypted syslog
+	SystemCfgN    int               `json:"system_cfg_bytes"`         // bytes confirmed by the current controller
 	// InformAddr: the controller's IPv4 per inform host name, learned when
 	// the inform URL moved to that name; used while the AP cannot resolve it.
 	InformAddr map[string]string `json:"inform_addr,omitempty"`
@@ -78,6 +79,7 @@ func Load(path string) (State, bool, error) {
 		s.SystemCfgN = 0
 		s.GuestToken = ""
 		s.Guests = nil
+		s.GuestBindings = nil
 	}
 	return s, true, nil
 }
@@ -529,6 +531,7 @@ func (x *Session) setdefault(o *Outcome) {
 	// to confirm the file before reopening its portal. Retire old grants.
 	x.S.SystemCfgN = 0
 	x.S.Guests = nil
+	x.S.GuestBindings = nil
 	x.rotateGuestToken(o)
 	o.Changed = true
 	o.Immediate = true
@@ -596,6 +599,7 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 		o.Changed, o.Immediate = true, true
 		if r.Cmd == "unauthorize-guest" {
 			delete(x.S.Guests, m[0])
+			delete(x.S.GuestBindings, m[0])
 			x.rotateGuestToken(o)
 			o.Actions = append(o.Actions, "guest-unauth:"+m[0])
 			o.Events = append(o.Events, "cmd unauthorize-guest "+m[0])

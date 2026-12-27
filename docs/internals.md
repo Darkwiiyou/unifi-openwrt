@@ -82,8 +82,9 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
    host, `option console`), the AP's own address, and with discovery the
    AP's subnet for its 15 minutes. Two commands, no shell. `snmpd` (UDP
    161) runs only when the controller switches SNMP on, with its
-   community. The portal callback (TCP 8882): Any host of the LAN
-   and guests, takes only a cookie made with the AP's portal token. The
+   community. The portal callback (TCP 8882) accepts only IPv4 traffic
+   marked by the guest redirect rules while the portal is active. Grants
+   require a valid cookie and the current guest association. The
    portal redirector (TCP 8085) and the guest DNS forwarder (5300) listen
    on the AP's address, so any host of the LAN can reach them: The first
    only answers with a redirect to the portal, the second only forwards
@@ -95,7 +96,8 @@ Tests that fail when a rule is broken: Rule 1 `TestInformOnceKey`,
 Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestUCIBatchControlCharacters`. Rule 4 `TestNoSharedTempFiles`,
 `TestRuntimeDirectory`. Rule 5 `TestSecretsInThePlanText`,
-`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`. Rule 7 has none yet. A
+`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`. Rule 7 `TestPortalFilter`,
+`TestPortalFairCallback`. A
 change near one of these places adds to them.
 
 Found a hole? See `SECURITY.md`: Report it in private.
@@ -1184,6 +1186,21 @@ expired, installs the grant and redirects to `url`. An invalid cookie gets
 403. The timeout uses whole seconds rounded down. The daemon declines
 a grant with less than one second left and ignores expired controller
 deadlines even when the same command includes a duration.
+
+A new grant requires an authorized hostapd association on a guest
+interface, an unambiguous IPv4 neighbor and the association start time
+reported by `iw` in AP boot time. The callback source must match the
+neighbor IP. The firewall matches the interface, MAC and IPv4 together.
+The daemon records the boot ID and association start time with the grant.
+Restarting the daemon retains access only for an unchanged association.
+A reconnect, roam or missing neighbor can require a fresh login.
+
+The inform loop rechecks active grants every two seconds while idle.
+Each firewall entry expires within six seconds without renewal. A long
+apply can interrupt access. A change between checks can leave a short
+interval of access until the next check or timeout. These checks cannot
+authenticate an individual device on an open or shared-password WLAN.
+Use individual credentials such as 802.1X where that guarantee matters.
 
 On `unauthorize-guest` the daemon removes the grant and rotates the AP's
 portal token. It discards the old listener queue. Outstanding redirects
