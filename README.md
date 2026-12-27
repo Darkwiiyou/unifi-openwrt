@@ -399,7 +399,9 @@ Contributors:
   Wi-Fi 6E capability that made UniFi prohibit 6 GHz, and fixed a wired
   AP being shown as meshing when a Wi-Fi client interface on it was
   connected. Fixed a renamed WLAN being left off. Tested private
-  pre-shared keys on the MX8500. Tested on Linksys MX8500.
+  pre-shared keys on the MX8500. Reported the adoption and file handling
+  flaws fixed in 0.5.2 (GHSA-crjg-cg6v-j653), and reviewed and tested the
+  fixes. Tested on Linksys MX8500.
 - [@bi119aTe5hXk](https://github.com/bi119aTe5hXk): Built WPA2 private
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Tested on
