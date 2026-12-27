@@ -46,3 +46,23 @@ func Users(cfg Cfg) ([]User, []string) {
 	}
 	return out, notes
 }
+
+// DeviceLogins returns every enabled login of the site's device
+// authentication as the controller sent it. Unlike Users it applies none of
+// the rules for local accounts: A name OpenWrt cannot hold as an account (it
+// starts with a digit, say) is still the login the controller's own SSH
+// adoption uses. Entries without a shell or without a crypt hash are not
+// logins (a controller sends root with password "x" and /bin/false).
+func DeviceLogins(cfg Cfg) []User {
+	if cfg["users.status"] != "enabled" {
+		return nil
+	}
+	var out []User
+	for _, n := range indices(cfg, "users") {
+		p := "users." + n + "."
+		if name, hash := cfg[p+"name"], cfg[p+"password"]; cfg[p+"status"] == "enabled" && name != "" && cryptHash.MatchString(hash) && !strings.HasSuffix(cfg[p+"shell"], "/false") {
+			out = append(out, User{Name: name, Hash: hash})
+		}
+	}
+	return out
+}

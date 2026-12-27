@@ -19,9 +19,10 @@ func deviceLogin(cfgPath string) func(user, password string) bool {
 		if err != nil || user == "" {
 			return false
 		}
-		users, _ := translate.Users(translate.ParseCfg(string(b)))
+		// DeviceLogins, not Users: The rules for local accounts do not
+		// decide which login the controller may use.
 		ok := false
-		for _, u := range users {
+		for _, u := range translate.DeviceLogins(translate.ParseCfg(string(b))) {
 			// every entry is checked, so the time taken does not tell which
 			// name exists
 			if device.CheckSHA512Crypt(password, u.Hash) && u.Name == user {

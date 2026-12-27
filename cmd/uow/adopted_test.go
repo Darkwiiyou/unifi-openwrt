@@ -169,4 +169,34 @@ func TestDeviceLogin(t *testing.T) {
 	if check("site", "hello world!") || check("ubnt", "Hello world!") || check("", "Hello world!") || check("site", "") {
 		t.Error("a wrong login was taken")
 	}
+	// names OpenWrt would not take as a local account are still the site's login
+	for _, name := range []string{"7site", "Site.Admin", "root"} {
+		os.WriteFile(p, []byte("users.status=enabled\nusers.1.status=enabled\nusers.1.name="+name+"\nusers.1.password="+hash+"\n"), 0o600)
+		if !check(name, "Hello world!") {
+			t.Errorf("the device login %q was refused", name)
+		}
+		if check(name, "hello world!") || check("site", "Hello world!") {
+			t.Errorf("a wrong login was taken beside %q", name)
+		}
+	}
+	// as a controller sends it: the site login, and root with no password and no shell
+	os.WriteFile(p, []byte("users.status=enabled\nusers.1.status=enabled\nusers.1.name=7site\nusers.1.password="+hash+"\nusers.2.status=enabled\nusers.2.name=root\nusers.2.password=x\nusers.2.shell=/bin/false\n"), 0o600)
+	if !check("7site", "Hello world!") {
+		t.Error("the device login beside a root entry was refused")
+	}
+	if check("root", "x") || check("root", "") || check("root", "Hello world!") {
+		t.Error("the root entry without a password was taken as a login")
+	}
+	os.WriteFile(p, []byte("users.status=enabled\nusers.1.status=enabled\nusers.1.name=site\nusers.1.shell=/bin/false\nusers.1.password="+hash+"\n"), 0o600)
+	if check("site", "Hello world!") {
+		t.Error("an entry without a shell was taken as a login")
+	}
+	os.WriteFile(p, []byte("users.status=enabled\nusers.1.status=disabled\nusers.1.name=site\nusers.1.password="+hash+"\n"), 0o600)
+	if check("site", "Hello world!") {
+		t.Error("a disabled login was taken")
+	}
+	os.WriteFile(p, []byte("users.status=disabled\nusers.1.status=enabled\nusers.1.name=site\nusers.1.password="+hash+"\n"), 0o600)
+	if check("site", "Hello world!") {
+		t.Error("a login was taken with device authentication off")
+	}
 }
