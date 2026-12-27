@@ -777,7 +777,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		defer syncSNMP(ap, cfgPath)
 	}
 	if apply && !meshUplink {
-		// The owner's own switch, not the controller's policy: No watcher
+		// The AP's own switch, not the controller's policy: No watcher
 		// runs, so a saved uplink goes, whatever happens to the plan.
 		defer func() {
 			if err := ap.RemoveMesh(); err != nil {

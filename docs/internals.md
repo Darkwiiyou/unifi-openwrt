@@ -956,7 +956,7 @@ the running watcher and procd starts the new file, so a watcher from before
 an upgrade does not go on without the marker. The independent cable check
 still takes precedence to prevent bridge loops.
 
-Switching `mesh_uplink` off on the AP is the owner's own choice and not
+Switching `mesh_uplink` off on the AP is a local choice and not
 controller policy: The init script then starts no watcher, so the daemon
 removes `wireless.unifi_mesh`, `mesh.conf` and the marker on every sync.
 

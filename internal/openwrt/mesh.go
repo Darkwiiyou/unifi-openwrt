@@ -139,7 +139,7 @@ else
 fi
 `
 
-// removeMesh is for the AP owner's own switch (mesh_uplink off). With it off
+// removeMesh is for the AP's own switch (mesh_uplink off). With it off
 // the init script starts no watcher, so a saved uplink would stay beside a
 // cable with nothing to drop it. Take the uplink out, with the config (it
 // holds the passphrase) and the marker.
