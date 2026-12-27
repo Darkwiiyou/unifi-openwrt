@@ -315,6 +315,18 @@ type guestRuntime struct {
 // The guest policy sometimes needs restoring without a UCI change.
 // A fresh full configuration can confirm the cached bytes after removal.
 func (r *guestRuntime) afterReply(o device.Outcome) {
+	// A handler captures its token and queue. Retire both before the
+	// inform loop can accept a request validated under the old token.
+	if p := r.portal; !o.Reset && p != nil && p.token != r.session.S.GuestToken {
+		active := p.server != nil
+		if active {
+			p.stop()
+		}
+		p.token = r.session.S.GuestToken
+		if active && p.token != "" {
+			p.configure(true)
+		}
+	}
 	switch {
 	case o.Reset:
 		r.portal.stop()

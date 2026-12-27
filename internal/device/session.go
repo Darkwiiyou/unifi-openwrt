@@ -508,6 +508,16 @@ func (x *Session) upgrade(version, url string, now time.Time, o *Outcome) {
 	o.Immediate = true
 }
 
+func (x *Session) rotateGuestToken(o *Outcome) {
+	if x.S.GuestToken != "" {
+		token, err := NewGuestToken()
+		if err != nil {
+			o.Events = append(o.Events, "portal token unavailable until restart")
+		}
+		x.S.GuestToken = token
+	}
+}
+
 func (x *Session) setdefault(o *Outcome) {
 	x.S.Key = inform.DefaultKeyHex
 	x.S.GCM = false
@@ -519,13 +529,7 @@ func (x *Session) setdefault(o *Outcome) {
 	// to confirm the file before reopening its portal. Retire old grants.
 	x.S.SystemCfgN = 0
 	x.S.Guests = nil
-	if x.S.GuestToken != "" {
-		token, err := NewGuestToken()
-		if err != nil {
-			o.Events = append(o.Events, "portal token unavailable until restart")
-		}
-		x.S.GuestToken = token
-	}
+	x.rotateGuestToken(o)
 	o.Changed = true
 	o.Immediate = true
 	o.Reset = true
@@ -592,6 +596,7 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 		o.Changed, o.Immediate = true, true
 		if r.Cmd == "unauthorize-guest" {
 			delete(x.S.Guests, m[0])
+			x.rotateGuestToken(o)
 			o.Actions = append(o.Actions, "guest-unauth:"+m[0])
 			o.Events = append(o.Events, "cmd unauthorize-guest "+m[0])
 			break

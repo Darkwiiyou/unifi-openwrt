@@ -296,3 +296,63 @@ func TestGuestLegacyPendingState(t *testing.T) {
 		t.Fatal("legacy portal state survived removal", err)
 	}
 }
+
+func TestPortalRevocation(t *testing.T) {
+	g, ap := newGuestRuntime(t, true)
+	guestReply(t, g, device.Reply{Type: "setparam", SystemCfg: guestConfig, CfgVersion: "one"})
+	p, x := g.portal, g.session
+	const client, other = "02:00:00:00:00:04", "02:00:00:00:00:05"
+	path := filepath.Join(x.StateDir, "state.json")
+	end := time.Now().Unix() + 600
+	cookie := func() string {
+		t.Helper()
+		ec, err := device.EncryptEC(p.token, map[string]any{"mac": client, "ap": p.mac, "expire": end})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ec
+	}
+	login := func(ec string) int {
+		t.Helper()
+		w := httptest.NewRecorder()
+		done := make(chan int, 1)
+		go func() {
+			p.server.Handler.ServeHTTP(w, httptest.NewRequest("GET", "/redirect?ec="+ec, nil))
+			done <- w.Code
+		}()
+		select {
+		case status := <-done:
+			return status
+		case req := <-p.requests():
+			p.authorize(req, x, path, ap.AuthorizeGuest)
+			return <-done
+		case <-time.After(2 * time.Second):
+			t.Fatal("login timed out")
+		}
+		return 0
+	}
+	old, q := cookie(), p.queue
+	if login(old) != 200 {
+		t.Fatal("initial grant failed")
+	}
+	x.S.Guests[other] = end
+	p.nextWrite = time.Time{}
+	q <- portalRequest{ctx: context.Background(), guest: device.PortalGuest{MAC: client, Expire: end}, result: make(chan bool, 1)}
+	o := guestReply(t, g, device.Reply{Type: "cmd", Cmd: "unauthorize-guest", MAC: client})
+	if len(o.Actions) != 1 || o.Actions[0] != "guest-unauth:"+client {
+		t.Fatal("missing firewall removal")
+	}
+	s, found, err := device.Load(path)
+	if err != nil || !found || s.GuestToken != p.token || s.GuestToken == "" || s.Guests[client] != 0 || s.Guests[other] != end {
+		t.Fatal("failed to persist revocation", err)
+	}
+	if p.server == nil || p.queue == q || p.token != s.GuestToken || login(old) != 403 || ap.grants != 1 {
+		t.Fatal("previous redirect survived revocation")
+	}
+	x.S = s
+	p.stop()
+	p.configure(true)
+	if login(old) != 403 || login(cookie()) != 200 || ap.grants != 2 {
+		t.Fatal("restart must accept only fresh logins")
+	}
+}

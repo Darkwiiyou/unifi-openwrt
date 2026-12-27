@@ -1185,6 +1185,11 @@ expired, installs the grant and redirects to `url`. An invalid cookie gets
 a grant with less than one second left and ignores expired controller
 deadlines even when the same command includes a duration.
 
+On `unauthorize-guest` the daemon removes the grant and rotates the AP's
+portal token. It discards the old listener queue. Outstanding redirects
+on this AP expire, including logins in progress. Other active grants
+remain valid. New logins can resume once the controller sees the new token.
+
 ## RF scan and 802.11k neighbour list
 
 Code: `internal/openwrt/scan.go`, `internal/openwrt/rrm.go`, `cmd/m2/scan.go`.
