@@ -1014,7 +1014,7 @@ network (5 minutes without the helper).
 
 A watcher that is stopped (service stop, `mesh_uplink '0'`) while it holds
 a cable removes the wireless uplink and puts the cable back into the bridge. One that is killed leaves the list in
-`/tmp/unifi-mesh.held`, and the next start puts the cable back.
+`/var/run/unifi-openwrt/mesh.held` (a directory only root can write), and the next start puts the cable back.
 
 **Bridge VLANs.** Taking a port out of `br-lan` and putting it back gives it
 VLAN 1 only: On a bridge with `vlan_filtering`, the VLANs that `bridge-vlan`

@@ -48,7 +48,11 @@ import (
 const meshScript = `#!/bin/sh
 C=/etc/unifi-openwrt/mesh.conf
 STA=unifi_mesh
-H=/tmp/unifi-mesh.held
+# The held ports are named in the runtime directory, which only root can
+# write: The watcher puts whatever that file names into the bridge.
+R=/var/run/unifi-openwrt
+H=$R/mesh.held
+mkdir -p $R && chmod 700 $R
 # ports: the wired bridge ports with link
 ports() {
 	for p in $(ubus call network.device status | jsonfilter -e '@["br-lan"]["bridge-members"][*]'); do

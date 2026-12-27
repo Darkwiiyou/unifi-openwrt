@@ -86,7 +86,7 @@ exec ` + sleep + ` 0.003`,
 	script := strings.NewReplacer(
 		"#!/bin/sh\n", "PATH="+a.dir+"/bin:$PATH; S="+a.dir+"/s; export S\n",
 		"/etc/unifi-openwrt/mesh.conf", a.dir+"/mesh.conf",
-		"/tmp/unifi-mesh.held", a.dir+"/held",
+		"/var/run/unifi-openwrt", a.dir+"/run",
 		"/sys/class/net", a.dir+"/net",
 	).Replace(meshScript)
 	a.write("mesh.sh", script)
@@ -232,7 +232,7 @@ func TestMeshStoppedWhileHeld(t *testing.T) {
 		a.until("the cable held", func() bool { return a.has("cfg") && !a.has("br.lan1") })
 		a.cmd.Process.Signal(syscall.SIGTERM)
 		a.until("the cable back, its list and the uplink gone", func() bool {
-			_, err := os.Stat(filepath.Join(a.dir, "held"))
+			_, err := os.Stat(filepath.Join(a.dir, "run/mesh.held"))
 			return a.has("br.lan1") && err != nil && !a.has("cfg") && !a.has("br.mesh0")
 		})
 		if n := a.count("loops"); n > 0 {
