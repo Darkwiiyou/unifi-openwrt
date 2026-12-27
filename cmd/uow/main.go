@@ -773,7 +773,6 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	defer syncGuest(ap, cfgPath, apply)
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
-	defer syncMesh(ap, cfgPath, apply)
 	if apply {
 		defer syncSNMP(ap, cfgPath)
 	}
@@ -818,7 +817,11 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if apply && len(r.Ops) == 0 && !aclsSynced {
 		syncACLs(ap, r, blocked)
 	}
-	if !apply || len(r.Ops) == 0 {
+	if !apply {
+		return
+	}
+	if len(r.Ops) == 0 {
+		syncMesh(ap, cfgPath)
 		return
 	}
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
@@ -898,6 +901,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		return
 	}
 	log.Printf("apply %s: confirmed (%s)", id, why)
+	syncMesh(ap, cfgPath)
 	// A live apply changed only the sections it touched: sync the rest too
 	// while an earlier sync is still owed.
 	if how != "live" || !aclsSynced {
@@ -1310,15 +1314,18 @@ var meshUplink bool
 
 // syncMesh gives the AP-side watcher the site's mesh SSID/PSK (system_cfg
 // mesh.essid + the vwire VAP's aaa.N.wpa.psk) and the 5 GHz radio.
-func syncMesh(ap *openwrt.Client, cfgPath string, apply bool) {
-	if !apply {
-		return
-	}
+func syncMesh(ap *openwrt.Client, cfgPath string) {
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return
 	}
 	cfg := translate.ParseCfg(string(b))
+	if !meshUplink || cfg["mesh.status"] == "disabled" {
+		if err := ap.SyncMesh(false, "", "", "", nil); err != nil {
+			log.Printf("MESH FAILED: %v", err)
+		}
+		return
+	}
 	ssid, psk := cfg["mesh.essid"], ""
 	for k, v := range cfg {
 		if strings.HasPrefix(k, "aaa.") && strings.HasSuffix(k, ".ssid") && v == ssid && ssid != "" {
@@ -1336,20 +1343,21 @@ func syncMesh(ap *openwrt.Client, cfgPath string, apply bool) {
 			}
 		}
 	}
-	on := meshUplink && cfg["mesh.status"] == "enabled" && ssid != "" && psk != "" && radio != ""
+	if cfg["mesh.status"] != "enabled" || ssid == "" || psk == "" || radio == "" {
+		log.Print("MESH: incomplete configuration or missing 5 GHz radio, leaving uplink unchanged")
+		return
+	}
 	// Mesh Parent in the UniFi (device mesh_uplink_1/2 -> mesh.serial1/2)
 	accept := openwrt.MeshAccept(cfg["mesh.serial1"], cfg["mesh.serial2"])
-	if err := ap.SyncMesh(on, ssid, psk, radio, accept); err != nil {
+	if err := ap.SyncMesh(true, ssid, psk, radio, accept); err != nil {
 		log.Printf("MESH FAILED: %v", err)
 		return
 	}
-	if on {
-		parent := "any parent"
-		if len(accept) > 0 {
-			parent = "parent " + strings.TrimSpace(cfg["mesh.serial1"]+" "+cfg["mesh.serial2"])
-		}
-		log.Printf("MESH: wireless uplink armed on %s, %s (joins only when no cable has link)", radio, parent)
+	parent := "any parent"
+	if len(accept) > 0 {
+		parent = "parent " + strings.TrimSpace(cfg["mesh.serial1"]+" "+cfg["mesh.serial2"])
 	}
+	log.Printf("MESH: wireless uplink armed on %s, %s (joins only when no cable has link)", radio, parent)
 }
 
 // portalListen: -portal-listen.

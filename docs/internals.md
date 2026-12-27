@@ -944,12 +944,23 @@ The daemon writes `/etc/unifi-openwrt/mesh.conf` (mode 600: SSID,
 passphrase, 5 GHz radio, accepted parents) and `mesh.sh`; procd runs
 `mesh.sh` as its own instance, so it keeps working if the daemon stops.
 
+The daemon updates join policy after a successful plan or confirmation.
+Disabling mesh creates `mesh.disabled` and leaves any active station in
+place. A missing or empty `mesh.conf` also prevents new joins. An
+incomplete controller update leaves the previous policy in place.
+Reconciliation never
+commits wireless settings or reloads Wi-Fi. The root-only configuration
+stays in place because older watchers drop the station if the file goes
+missing. Restart the service once after publishing the updated watcher
+so a legacy process picks up the marker. The independent cable check
+still takes precedence to prevent bridge loops.
+
 - Every second: Wired = any non-Wi-Fi `br-lan` member with carrier.
 - Wired: Drop the wireless uplink (link down first, then delete
   `wireless.unifi_mesh`, `wifi reload`).
-- 20 s without a cable: Add `wireless.unifi_mesh` (mode `sta`, `wds 1`,
+- When armed, after 20 s without a cable, add `wireless.unifi_mesh` (mode `sta`, `wds 1`,
   `psk2+ccmp`, network `lan`) and `wifi reload`.
-- The uplink is configured but not associated (`iw dev <ifname> link`) for
+- When armed, if the uplink is configured but not associated (`iw dev <ifname> link`) for
   60 s: Drop it, so the AP starts alone and the step above adds the uplink
   back to a running radio. Seen on `mwl8k` after a reboot with the uplink
   saved in the config: The radio's first set-up has the AP waiting for the

@@ -283,7 +283,10 @@ part of this repository.
   clients it denies are disconnected.
 - **Never wired and mesh-uplinked at once**: The mesh watcher joins only
   after 20 s without cable link and drops the wireless uplink within a
-  second of a cable coming back.
+  second of a cable coming back. Disabling mesh in the controller stops
+  future joins and preserves the current uplink until the cable returns.
+  On upgrade, restart the service after the daemon updates `mesh.sh` so
+  the watcher reads the new policy.
 - **Never applies Ubiquiti firmware**; Remove never resets OpenWrt.
 - The AP never starts serving DHCP, DNS or router advertisements on its LAN:
   Guest DNS runs on a separate port for guest clients only, VLAN interfaces
