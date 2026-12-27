@@ -37,12 +37,19 @@ type Target struct {
 }
 
 type Client struct {
-	t  Target
-	mu sync.Mutex
-	c  *ssh.Client
+	run func(string, []byte) ([]byte, error)
+	t   Target
+	mu  sync.Mutex
+	c   *ssh.Client
 }
 
 func NewClient(t Target) *Client { return &Client{t: t} }
+
+// NewCommandClient uses run for both Run and RunStdin. This lets tests
+// exercise provisioning without a shell, an SSH server or a real AP.
+func NewCommandClient(run func(string, []byte) ([]byte, error)) *Client {
+	return &Client{run: run}
+}
 
 func (cl *Client) conn() (*ssh.Client, error) {
 	if cl.c != nil {
@@ -76,6 +83,9 @@ func (cl *Client) conn() (*ssh.Client, error) {
 // Run runs one command and returns stdout. The connection is reused and
 // re-dialled after an error.
 func (cl *Client) Run(cmd string) ([]byte, error) {
+	if cl.run != nil {
+		return cl.run(cmd, nil)
+	}
 	if cl.t.Addr == "local" {
 		return localRun(cmd, nil)
 	}

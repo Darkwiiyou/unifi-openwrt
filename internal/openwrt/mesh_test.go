@@ -21,11 +21,27 @@ func TestMeshDisarm(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Capture what SyncMesh actually sends, including any extra commands.
+	var commands []string
+	ap := NewCommandClient(func(cmd string, _ []byte) ([]byte, error) {
+		commands = append(commands, cmd)
+		return nil, nil
+	})
+	if err := ap.SyncMesh(false, "", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) != 1 || commands[0] != disarmMesh {
+		t.Fatal("controller disable must only disarm future joins")
+	}
 	// Reconciliation cannot commit wireless or reload an AP, including
 	// when a legacy watcher is still running from the original inode.
 	c := exec.Command("sh", "-c", `uci() { exit 11; }
 wifi() { exit 12; }
-`+strings.ReplaceAll(syncMeshScript(false), "/etc/unifi-openwrt", dir))
+# Never query or signal the actual watcher on an AP running this test.
+ubus() { return 1; }
+jsonfilter() { return 1; }
+kill() { exit 13; }
+`+strings.ReplaceAll(commands[0], "/etc/unifi-openwrt", dir))
 	if out, err := c.CombinedOutput(); err != nil {
 		t.Fatalf("disarm: %v %s", err, out)
 	}
