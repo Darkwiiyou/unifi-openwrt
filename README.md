@@ -398,6 +398,11 @@ Contributors:
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Tested on
   ELECOM WAB-I1750-PS.
+- [@deWethouder](https://github.com/deWethouder): Found and fixed the mesh
+  parent missing in UniFi when the uplink station is on a separate bridge,
+  and the LAN switched to DHCP on an AP with a separate management
+  interface. Both tested by [@Darkwiiyou](https://github.com/Darkwiiyou) on
+  a Linksys MX8500.
 
 Similar projects:
 
