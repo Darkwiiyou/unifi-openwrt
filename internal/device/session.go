@@ -21,7 +21,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
@@ -90,8 +89,6 @@ func (s State) Save(path string) error {
 
 // Session ties the state to the device description and a boot clock.
 type Session struct {
-	// GuestMu guards S.Guests (the inform loop and the :8882 portal handler).
-	GuestMu  sync.Mutex
 	S        State
 	Dev      inform.Device
 	Boot     time.Time
@@ -148,7 +145,7 @@ func (x *Session) Payload(now time.Time) ([]byte, error) {
 	if x.S.HashID != "" {
 		m["hash_id"] = x.S.HashID
 	}
-	if x.S.GuestToken != "" {
+	if x.S.Adopted && x.S.GuestToken != "" {
 		m["guest_token"] = x.S.GuestToken
 		m["guest_kicks"] = 0
 	}
@@ -568,8 +565,6 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 			o.Events = append(o.Events, fmt.Sprintf("cmd %s: bad mac %q: ignored", r.Cmd, r.MAC))
 			break
 		}
-		x.GuestMu.Lock()
-		defer x.GuestMu.Unlock()
 		if x.S.Guests == nil {
 			x.S.Guests = map[string]int64{}
 		}

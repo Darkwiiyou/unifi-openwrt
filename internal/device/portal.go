@@ -37,6 +37,9 @@ func NewGuestToken() (string, error) {
 
 // DecryptEC opens an encrypted portal cookie.
 func DecryptEC(token, ec string) (map[string]any, error) {
+	if len(ec) == 0 || len(ec) > 4096 {
+		return nil, errors.New("invalid cookie length")
+	}
 	key, err := hex.DecodeString(token)
 	if err != nil || len(key) != 16 {
 		return nil, errors.New("bad guest token")

@@ -1145,11 +1145,18 @@ After a successful portal login the controller does **not** send
 address, not the AP's. So the AP intercepts guests' TCP 8882 whatever the
 destination and answers it on its own `:8882` (`-portal-listen`).
 
+The listener runs only for an adopted AP applying portal policy on an active
+guest interface. It limits concurrent connections to 16, disables keep-alive,
+sets read and write deadlines, and accepts GET requests with a request target
+up to 8 KiB and cookie up to 4096 bytes. The inform loop processes up to four
+queued requests, skips repeated grants, and limits new grants to five per
+second and 512 active portal clients. A busy portal returns HTTP 503.
+
 The cookie: The guest context as JSON plus `\n` (`mac`, `ap`, `url`, `ssid`,
 `t`, `expire` in Unix seconds, `kicks`, ...), AES-128-CBC with PKCS#5
 padding, key = IV = the hex-decoded **`guest_token`**, base64url without
 padding. The AP makes up the token (32 upper-case hex digits, kept in its
-state as a secret) and reports it with `guest_kicks` in every inform; the
+state as a secret) and reports it with `guest_kicks` after adoption. The
 controller copies both to the device record. Without the token the login
 can never reach the AP.
 

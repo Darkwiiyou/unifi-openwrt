@@ -239,7 +239,8 @@ func main() {
 			}
 		}
 		if ap != nil {
-			go portalServer(portalListen, ap, x, mac.String(), statePath)
+			portal = &portalService{addr: portalListen, token: x.S.GuestToken, mac: mac.String()}
+			defer portal.stop()
 		}
 	}
 	x.WifiCaps = *wifiCaps
@@ -412,6 +413,9 @@ func main() {
 		liveInformURL.Store(x.S.InformURL)
 		disc.observe(x.S.Adopted)
 		next, ok := informOnce(x, client, statePath)
+		if next.Reset {
+			portal.stop()
+		}
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
 			if updateFTPeers(scans.siblingFT()) {
@@ -532,23 +536,33 @@ func main() {
 				log.Printf("%d bad answer(s) in a row: next inform in %s", errs, wait)
 			}
 		}
-		select {
-		case <-stop:
-			log.Printf("stopped by signal")
-			x.Unhandled.Flush()
-			return
-		case r := <-adoptReqs:
-			o := x.ApplyAdopt(r)
-			liveInformURL.Store(x.S.InformURL)
-			disc.observe(x.S.Adopted)
-			for _, e := range o.Events {
-				log.Print(e)
+		deadline := time.After(wait)
+	waitLoop:
+		for {
+			select {
+			case req := <-portal.requests():
+				portal.authorize(req, x, statePath, ap.AuthorizeGuest)
+				continue
+			case <-stop:
+				log.Printf("stopped by signal")
+				x.Unhandled.Flush()
+				return
+			case r := <-adoptReqs:
+				o := x.ApplyAdopt(r)
+				liveInformURL.Store(x.S.InformURL)
+				disc.observe(x.S.Adopted)
+				for _, e := range o.Events {
+					log.Print(e)
+				}
+				if o.Changed {
+					if err := x.S.Save(statePath); err != nil {
+						log.Printf("saving state: %v", err)
+					}
+				}
+				time.Sleep(time.Second) // let the console finish its SSH job first
+			case <-deadline:
 			}
-			if err := x.S.Save(statePath); err != nil {
-				log.Printf("saving state: %v", err)
-			}
-			time.Sleep(time.Second) // let the console finish its SSH job first
-		case <-time.After(wait):
+			break waitLoop
 		}
 	}
 }
@@ -1122,6 +1136,8 @@ var guestCfgPath string
 // guest interfaces (nftables bridge table unifi_guest), or removes them.
 func syncGuest(ap *openwrt.Client, cfgPath string, apply bool) {
 	guestCfgPath = cfgPath
+	enabled := false
+	defer func() { portal.configure(enabled) }()
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return
@@ -1147,6 +1163,7 @@ func syncGuest(ap *openwrt.Client, cfgPath string, apply bool) {
 		log.Printf("GUEST FAILED: %v", err)
 		return
 	}
+	enabled = g.Portal && len(ifs) > 0 && guestSession != nil && guestSession.S.Adopted
 	// the table was rebuilt: put the portal-authorized guests back
 	if guestSession != nil {
 		for m, end := range guestSession.S.Guests {
@@ -1366,54 +1383,6 @@ func syncMesh(ap *openwrt.Client, cfgPath string, apply bool) {
 
 // portalListen: -portal-listen.
 var portalListen string
-
-// portalServer takes the controller's post-login redirect
-// (http://<AP>:8882/redirect?ec=...): it opens the cookie with this AP's
-// guest_token, authorizes the guest's MAC until the cookie's expiry, and sends
-// the browser on to where it was going.
-func portalServer(addr string, ap *openwrt.Client, x *device.Session, apMAC, statePath string) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
-		m, err := device.DecryptEC(x.S.GuestToken, r.URL.Query().Get("ec"))
-		var g device.PortalGuest
-		if err == nil {
-			g, err = device.ParsePortalGuest(m, apMAC, time.Now().Unix())
-		}
-		if err != nil {
-			log.Printf("PORTAL: redirect from %s refused: %v", r.RemoteAddr, err)
-			http.Error(w, "invalid or expired authorization", http.StatusForbidden)
-			return
-		}
-		ttl := time.Until(time.Unix(g.Expire, 0))
-		// copy-on-write: the inform loop reads S.Guests without the lock
-		x.GuestMu.Lock()
-		guests := make(map[string]int64, len(x.S.Guests)+1)
-		for k, v := range x.S.Guests {
-			guests[k] = v
-		}
-		guests[g.MAC] = g.Expire
-		x.S.Guests = guests
-		if err := x.S.Save(statePath); err != nil {
-			log.Printf("PORTAL: saving state: %v", err)
-		}
-		x.GuestMu.Unlock()
-		log.Printf("PORTAL: guest %s authorized for %s (portal login)", g.MAC, ttl.Round(time.Minute))
-		if err := ap.AuthorizeGuest(g.MAC, ttl); err != nil {
-			log.Printf("PORTAL: authorize %s: %v", g.MAC, err)
-		}
-		if strings.HasPrefix(g.URL, "http://") || strings.HasPrefix(g.URL, "https://") {
-			http.Redirect(w, r, g.URL, http.StatusFound)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, "<!doctype html><title>Connected</title><p>You are connected.</p>")
-	})
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("PORTAL: redirect endpoint on %s", addr)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Printf("PORTAL: %v", err)
-	}
-}
 
 // syslogForwarder sends this AP's log to the controller the UniFi way when
 // system_cfg asks for encrypted remote syslog (syslog.remote.encrypt): each

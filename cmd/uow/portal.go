@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/antoniocosta/unifi-openwrt/internal/device"
+)
+
+const (
+	portalConnections = 16
+	portalGuests      = 512
+)
+
+// Only the inform loop touches session state or runs nft. Each listener
+// gets its own queue so a request cannot survive a portal shutdown.
+var portal *portalService
+
+type portalService struct {
+	addr, token, mac string
+	server           *http.Server
+	queue            chan portalRequest
+	nextWrite        time.Time
+}
+
+type portalRequest struct {
+	ctx    context.Context
+	guest  device.PortalGuest
+	result chan bool
+}
+
+func (p *portalService) requests() <-chan portalRequest {
+	if p == nil {
+		return nil
+	}
+	return p.queue
+}
+
+func (p *portalService) stop() {
+	if p != nil && p.server != nil {
+		p.server.Close()
+		p.server, p.queue = nil, nil
+	}
+}
+
+func (p *portalService) configure(enabled bool) {
+	if !enabled {
+		p.stop()
+		return
+	}
+	if p == nil || p.server != nil {
+		return
+	}
+	ln, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		log.Printf("PORTAL: %v", err)
+		return
+	}
+	p.queue = make(chan portalRequest, 4)
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           portalHandler(p.token, p.mac, p.queue),
+		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
+		WriteTimeout: 8 * time.Second, IdleTimeout: 5 * time.Second,
+		MaxHeaderBytes: 8 << 10,
+	}
+	srv.SetKeepAlivesEnabled(false)
+	p.server = srv
+	log.Printf("PORTAL: redirect endpoint on %s", srv.Addr)
+	go func() {
+		if err := srv.Serve(&portalListener{ln, make(chan struct{}, portalConnections)}); !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("PORTAL: %v", err)
+		}
+	}()
+}
+
+// Drop excess connections before net/http allocates a reader and goroutine.
+type portalListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+type portalConn struct {
+	net.Conn
+	release func()
+}
+
+func (c *portalConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+func (l *portalListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &portalConn{c, sync.OnceFunc(func() { <-l.slots })}, nil
+		default:
+			c.Close()
+		}
+	}
+}
+
+func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/redirect" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			http.Error(w, "expected GET without a body", http.StatusBadRequest)
+			return
+		}
+		if len(r.RequestURI) > 8<<10 {
+			http.Error(w, "request too long", http.StatusRequestURITooLong)
+			return
+		}
+		m, err := device.DecryptEC(token, r.URL.Query().Get("ec"))
+		var g device.PortalGuest
+		if err == nil {
+			g, err = device.ParsePortalGuest(m, mac, time.Now().Unix())
+		}
+		if err != nil {
+			http.Error(w, "invalid or expired authorization", http.StatusForbidden)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		req := portalRequest{ctx, g, make(chan bool, 1)}
+		select {
+		case queue <- req:
+			select {
+			case ok := <-req.result:
+				if ok {
+					if strings.HasPrefix(g.URL, "http://") || strings.HasPrefix(g.URL, "https://") {
+						http.Redirect(w, r, g.URL, http.StatusFound)
+						return
+					}
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					fmt.Fprint(w, "<!doctype html><title>Connected</title><p>You are connected.</p>")
+					return
+				}
+			case <-ctx.Done():
+			}
+		default:
+		}
+		http.Error(w, "portal busy", http.StatusServiceUnavailable)
+	})
+}
+
+func (p *portalService) authorize(req portalRequest, x *device.Session, statePath string, allow func(string, time.Duration) error) {
+	ok := false
+	defer func() { req.result <- ok }()
+	now, g := time.Now(), req.guest
+	if req.ctx.Err() != nil || !x.S.Adopted || g.Expire <= now.Unix() {
+		return
+	}
+	if x.S.Guests[g.MAC] >= g.Expire {
+		ok = true
+		return
+	}
+	if now.Before(p.nextWrite) {
+		return
+	}
+	p.nextWrite = now.Add(200 * time.Millisecond)
+	for k, end := range x.S.Guests {
+		if end <= now.Unix() {
+			delete(x.S.Guests, k)
+		}
+	}
+	if len(x.S.Guests) >= portalGuests && x.S.Guests[g.MAC] == 0 {
+		return
+	}
+	if err := allow(g.MAC, time.Unix(g.Expire, 0).Sub(now)); err != nil {
+		log.Printf("PORTAL: authorization failed: %v", err)
+		return
+	}
+	if x.S.Guests == nil {
+		x.S.Guests = make(map[string]int64)
+	}
+	x.S.Guests[g.MAC] = g.Expire
+	if err := x.S.Save(statePath); err != nil {
+		log.Printf("PORTAL: saving state: %v", err)
+	}
+	ok = true
+}
