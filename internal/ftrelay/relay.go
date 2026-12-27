@@ -52,9 +52,10 @@ type Relay struct {
 	mu    sync.Mutex
 	links map[string]*link // by bridge
 	bss   []BSS
-	peers map[MAC]MAC          // UniFi BSSID -> the Ethernet address its AP sends from
-	seen  map[MAC]arrival      // clients that joined here
-	once  map[string]time.Time // log lines said once in a while
+	seen  map[MAC]arrival // clients that joined here
+
+	logMu sync.Mutex
+	once  map[string]time.Time // bounded cache of log lines said once in a while
 }
 
 type arrival struct {
@@ -77,8 +78,10 @@ type link struct {
 }
 
 const (
-	packetOutgoing = 4
-	ethPAll        = 0x0003
+	packetOutgoing    = 4
+	ethPAll           = 0x0003
+	logOnceInterval   = 10 * time.Minute
+	logOnceMaxEntries = 64
 )
 
 // vethNames are the names of the n-th pair.
@@ -107,13 +110,32 @@ func (r *Relay) logf(format string, a ...any) {
 
 // logOnce says a line at most once in ten minutes per key.
 func (r *Relay) logOnce(key, format string, a ...any) {
-	if t, ok := r.once[key]; ok && time.Since(t) < 10*time.Minute {
-		return
+	r.logOnceAt(time.Now(), key, format, a...)
+}
+
+func (r *Relay) logOnceAt(now time.Time, key, format string, a ...any) {
+	r.logMu.Lock()
+	if t, ok := r.once[key]; ok {
+		if now.Sub(t) < logOnceInterval {
+			r.logMu.Unlock()
+			return
+		}
+	} else if len(r.once) >= logOnceMaxEntries {
+		for k, t := range r.once {
+			if now.Sub(t) >= logOnceInterval {
+				delete(r.once, k)
+			}
+		}
+		if len(r.once) >= logOnceMaxEntries {
+			r.logMu.Unlock()
+			return
+		}
 	}
 	if r.once == nil {
 		r.once = map[string]time.Time{}
 	}
-	r.once[key] = time.Now()
+	r.once[key] = now
+	r.logMu.Unlock()
 	r.logf(format, a...)
 }
 
@@ -125,7 +147,7 @@ func (r *Relay) Sync(bss []BSS) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.links == nil {
-		r.links, r.peers, r.seen = map[string]*link{}, map[MAC]MAC{}, map[MAC]arrival{}
+		r.links, r.seen = map[string]*link{}, map[MAC]arrival{}
 	}
 	want := map[string]bool{}
 	for _, b := range bss {
@@ -424,32 +446,22 @@ func (r *Relay) handle(bridge string, bridgeMAC MAC, f []byte, outgoing bool, no
 			if !ok {
 				return nil
 			}
-			to := Broadcast
-			if e, ok := r.peers[dst]; ok && dst != Broadcast {
-				to = e
-			}
 			if r.Verbose {
-				r.logf("FT: type %d %s -> %s: to the LAN (%s)", p[5], src, dst, to)
+				r.logf("FT: type %d %s -> %s: to the LAN (%s)", p[5], src, dst, Broadcast)
 			}
-			return []output{{frame: Frame(to, bridgeMAC, EtherRRB, u)}}
+			return []output{{frame: Frame(Broadcast, bridgeMAC, EtherRRB, u)}}
 		}
 		// UniFi AP -> hostapd
 		up, isrc, idst, ok := FromUniFi(p)
 		if !ok {
 			if _, mine := local[dst]; !mine && IsUpstream(p) && src != bridgeMAC {
-				if _, known := r.peers[src]; !known {
-					r.logOnce("upstream "+src.String(), "FT: %s sends key-exchange frames in upstream hostapd's layout (an OpenWrt AP without this relay): hostapd talks to it directly", src)
-				}
+				r.logOnce("upstream "+src.String(), "FT: %s sends key-exchange frames in upstream hostapd's layout (an OpenWrt AP without this relay): hostapd talks to it directly", src)
 			}
 			return nil
 		}
 		if _, mine := local[isrc]; mine {
 			return nil
 		}
-		if _, known := r.peers[isrc]; !known {
-			r.logf("FT: UniFi BSS %s (AP %s) found", isrc, src)
-		}
-		r.peers[isrc] = src
 		var outs []output
 		for bssid := range local {
 			if idst == Broadcast || idst == bssid {

@@ -4,6 +4,7 @@ package ftrelay
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -21,7 +22,7 @@ func mac(t *testing.T, s string) MAC {
 
 func testRelay(t *testing.T) (*Relay, *[]string) {
 	var logs []string
-	r := &Relay{peers: map[MAC]MAC{}, seen: map[MAC]arrival{}, Verbose: true}
+	r := &Relay{seen: map[MAC]arrival{}, Verbose: true}
 	r.Logf = func(f string, a ...any) { logs = append(logs, f) }
 	key := unhex(t, "00112233445566778899aabbccddeeff")
 	r.bss = []BSS{
@@ -54,19 +55,15 @@ func TestHandleRRB(t *testing.T) {
 			t.Errorf("in: inject=%v %s -> %s", o.inject, src, dst)
 		}
 	}
-	if r.peers[unifiBSS] != unifiEth {
-		t.Error("the UniFi AP's Ethernet address was not learned")
-	}
-
 	// out: hostapd answers the UniFi BSS: translated, from the bridge's
-	// address, to the AP's Ethernet address
+	// address, to everyone; the inner address still selects the UniFi BSS
 	up := outs[0].frame[14:]
 	outs = r.handle("br-lan", brMAC, Frame(unifiBSS, r.bss[0].BSSID, EtherRRB, up), true, now)
 	if len(outs) != 1 || outs[0].inject {
 		t.Fatalf("out: %+v", outs)
 	}
 	f := outs[0].frame
-	if !bytes.Equal(f[:6], unifiEth[:]) || !bytes.Equal(f[6:12], brMAC[:]) {
+	if !bytes.Equal(f[:6], Broadcast[:]) || !bytes.Equal(f[6:12], brMAC[:]) {
 		t.Errorf("out addresses: % x", f[:12])
 	}
 	_, isrc, idst, ok := FromUniFi(f[14:])
@@ -102,6 +99,28 @@ func TestHandleRRB(t *testing.T) {
 		if outs := r.handle("br-lan", brMAC, c.f, c.out, now); len(outs) != 0 {
 			t.Errorf("%s: %d frames", name, len(outs))
 		}
+	}
+}
+
+func TestLogOnceBounded(t *testing.T) {
+	r, logs := testRelay(t)
+	now := time.Unix(1700000100, 0)
+	for i := 0; i < logOnceMaxEntries+10; i++ {
+		r.logOnceAt(now, fmt.Sprintf("peer-%d", i), "unknown peer")
+	}
+	if got := len(r.once); got != logOnceMaxEntries {
+		t.Fatalf("log cache has %d entries, want %d", got, logOnceMaxEntries)
+	}
+	if got := len(*logs); got != logOnceMaxEntries {
+		t.Fatalf("wrote %d logs, want %d", got, logOnceMaxEntries)
+	}
+
+	r.logOnceAt(now.Add(logOnceInterval), "new-peer", "unknown peer")
+	if got := len(r.once); got != 1 {
+		t.Fatalf("log cache has %d entries after expiry, want 1", got)
+	}
+	if got := len(*logs); got != logOnceMaxEntries+1 {
+		t.Fatalf("wrote %d logs after expiry, want %d", got, logOnceMaxEntries+1)
 	}
 }
 

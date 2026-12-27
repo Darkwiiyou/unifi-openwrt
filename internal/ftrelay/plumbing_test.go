@@ -114,14 +114,14 @@ func TestPlumbing(t *testing.T) {
 	up := got[14:]
 
 	// 2. hostapd answers the UniFi BSSID: the LAN gets it in UniFi's
-	// layout, from the bridge's address, to the AP's Ethernet address
+	// layout, from the bridge's address, as an Ethernet broadcast
 	send(hostapd, "br0", Frame(unifiBSS, bssid, EtherRRB, up))
 	got = recv(lan, func(f []byte) bool { _, _, _, ok := FromUniFi(f[14:]); return ok })
 	if got == nil {
 		t.Fatal("out: the LAN did not get the translated frame")
 	}
 	br, _ := net.InterfaceByName("br0")
-	if !bytes.Equal(got[:6], unifiEth[:]) || !bytes.Equal(got[6:12], br.HardwareAddr) {
+	if !bytes.Equal(got[:6], Broadcast[:]) || !bytes.Equal(got[6:12], br.HardwareAddr) {
 		t.Errorf("out addresses: % x", got[:12])
 	}
 	if _, isrc, idst, _ := FromUniFi(got[14:]); isrc != bssid || idst != unifiBSS {

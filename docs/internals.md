@@ -1277,8 +1277,9 @@ WLAN's network (`ft_iface`, OpenWrt's default).
 
 - **Out:** A raw socket on the bridge sees hostapd's frames as they leave.
   The relay sends each again in UniFi's layout, from the bridge's own
-  address, to the Ethernet address of the UniFi AP if it knows it (learned
-  from that AP's frames), else to everyone. The originals leave too; UniFi
+  address, to everyone. The destination BSSID inside the UniFi payload
+  selects the intended AP. The relay does not learn Ethernet destinations
+  from unauthenticated key-exchange frames. The originals leave too; UniFi
   APs drop them.
 - **In:** A frame in UniFi's layout is rebuilt in upstream's, with the two
   BSSIDs as its Ethernet addresses, and written into one end of a veth pair
