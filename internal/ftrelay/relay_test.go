@@ -350,3 +350,30 @@ func TestRoamAssociationOrder(t *testing.T) {
 		t.Fatal("duplicate removed new association")
 	}
 }
+
+// Two BSSes on a bridge can share a mobility domain while using different
+// keys. Each should accept moves only for its own clients regardless of
+// the order in which the relay visits the BSSes.
+func TestRoamSharedDomain(t *testing.T) {
+	r, _ := testRelay(t)
+	r.bss = r.bss[:2]
+	r.bss[1].Key = unhex(t, "ffeeddccbbaa99887766554433221100")
+	now := time.Unix(1800000000, 0)
+	peer := mac(t, "02:00:00:00:00:03")
+	for i, b := range r.bss {
+		client := MAC{2, 0, 0, 0, 0, byte(i + 1)}
+		r.joined(b.Iface, client, now.Add(-time.Second))
+		move := Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now}
+		for _, from := range []BSS{r.bss[1-i], b} {
+			p, err := move.Bytes(from.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.roamed(r.local(b.Bridge), p, now)
+			_, here := r.seen[client]
+			if here != (from.Iface != b.Iface) {
+				t.Errorf("client on %s, key from %s: present=%t", b.Iface, from.Iface, here)
+			}
+		}
+	}
+}

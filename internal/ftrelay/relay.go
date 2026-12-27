@@ -499,14 +499,21 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 	if _, mine := local[sender]; mine {
 		return
 	}
+	// A mobility domain can span BSSes with different keys. Map order
+	// must not decide which of them can process a legitimate move.
+	tried := make(map[[16]byte]bool)
 	for _, b := range local {
 		if b.WLAN != wlan || len(b.Key) != 16 {
 			continue
 		}
+		key := [16]byte(b.Key)
+		if tried[key] {
+			continue
+		}
+		tried[key] = true
 		ro, err := ParseRoam(p, b.Key)
 		if err != nil {
-			r.logOnce("roamkey "+sender.String(), "ROAM: an announcement from %s for this WLAN does not decrypt with its 802.11r key", sender)
-			return
+			continue
 		}
 		if d := now.Sub(ro.Time); d > RoamMaxAge || d < 0 {
 			r.logOnce("roamclock", "ROAM: announcement from %s ignored: its time differs from this AP's clock by %s", sender, d.Round(time.Second))
@@ -537,6 +544,9 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 			go r.Kick(a.iface, ro.Client)
 		}
 		return
+	}
+	if len(tried) != 0 {
+		r.logOnce("roamkey "+sender.String(), "ROAM: an announcement from %s for this WLAN does not decrypt with its 802.11r key", sender)
 	}
 }
 

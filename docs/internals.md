@@ -1334,7 +1334,10 @@ The wlan id is the mobility domain, the key (RFC 3394 key wrap) the WLAN's
 It checks the socket and directory ownership and uses a connected Unix
 datagram socket for each subscription. System log messages cannot trigger
 announcements. The relay tracks up to 2,048 associations and clears the
-BSS's entries on teardown. A roam only removes an association on the
+BSS's entries on teardown. When hostapd replaces its control socket or
+the WLAN key changes, the next sync opens a fresh subscription. If
+several keys share a mobility domain, the relay tries each distinct key
+on that bridge at most once. A roam only removes an association on the
 same bridge, mobility domain and key if the wrapped timestamp is strictly
 newer than the local join. Announcements have one-second resolution.
 An ambiguous same-second move, a future timestamp or a message more
