@@ -544,7 +544,8 @@ func wifiHealthWithFallback(out []byte, lookup func(ifname string) string) (ok, 
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// apVLANProbe reports AP/VLAN and cipher support per physical radio.
+// apVLANProbe prints "ap-vlan:<phy>", "ccmp:<phy>" and "cmac:<phy>"
+// for the capabilities each radio's driver lists in iw phy.
 const apVLANProbe = `iw phy 2>/dev/null | awk '
   $1 == "Wiphy" { phy = $2 }
   phy != "" && $1 == "*" && $2 == "CCMP-128" { print "ccmp:" phy }
@@ -564,6 +565,7 @@ const apVLANProbe = `iw phy 2>/dev/null | awk '
 // the shell hostapd.sh, so the test is that mac80211.sh loads it.
 const featureScript = `b=$(readlink -f "$(command -v hostapd)"); [ -n "$b" ] || exit 0
 grep -qa auth_server_shared_secret "$b" && grep -qa acct_server_shared_secret "$b" && echo radius
+# Check the script that builds wpa_key_mgmt. Both scripts can be installed.
 loader=/usr/share/ucode/wifi/iface.uc
 grep -qs 'netifd/hostapd\.sh' /lib/netifd/wireless/mac80211.sh && loader=/lib/netifd/hostapd.sh
 grep -qa WPA-EAP-SHA256 "$b" && grep -qs WPA-EAP-SHA256 "$loader" && grep -qs eap-eap2 "$loader" && echo eap256

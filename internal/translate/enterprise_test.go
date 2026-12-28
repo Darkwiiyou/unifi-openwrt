@@ -167,11 +167,16 @@ func TestEnterpriseVLANPolicy(t *testing.T) {
 		vids      []string
 		supported bool
 	}{
-		{"", nil, false}, {"uow77", []string{"77"}, false}, {"", []string{"77"}, true},
+		{"", nil, false},                 // no tagged networks
+		{"uow77", []string{"77"}, false}, // the WLAN itself is tagged
+		{"", []string{"77"}, true},
 	} {
 		enc, opts, _ := enterprise(c, "1", "5g", tc.network, tc.vids, f)
-		if (enc != "") != tc.supported || tc.supported && (opts["dynamic_vlan"] != "2" || opts["acct_secret"] != "") {
-			t.Error("unexpected policy", tc)
+		if (enc != "") != tc.supported {
+			t.Errorf("network %q, VLANs %v: got encryption %q, want supported=%t", tc.network, tc.vids, enc, tc.supported)
+		}
+		if tc.supported && (opts["dynamic_vlan"] != "2" || opts["acct_secret"] != "") {
+			t.Error("want mandatory VLAN assignment without accounting")
 		}
 	}
 	c["aaa.1.dynamic_vlan"] = "0"

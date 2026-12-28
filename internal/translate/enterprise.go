@@ -8,8 +8,8 @@ import (
 	"unicode"
 )
 
-// The long-form options override OpenWrt's short RADIUS aliases.
-// Refuse a conflict instead of sending credentials to a different server.
+// radiusConflict checks for a local EAP server or options that would
+// override auth_server, acct_server and their ports and secrets.
 func radiusConflict(cur UCI, iface string) bool {
 	k := "wireless." + iface + "."
 	switch cur[k+"eap_server"] {
@@ -27,6 +27,8 @@ func radiusConflict(cur UCI, iface string) bool {
 	return false
 }
 
+// A RADIUS server without a key management line must not fall through
+// to the WPA-PSK default in encryption.
 func enterpriseRequested(c Cfg, a string) bool {
 	for _, i := range indices(c, a+"wpa.key") {
 		if strings.Contains(c[a+"wpa.key."+i+".mgmt"], "EAP") {
@@ -36,8 +38,9 @@ func enterpriseRequested(c Cfg, a string) bool {
 	return len(indices(c, a+"radius.auth")) > 0
 }
 
-// UniFi uses WPA-EAP even on WPA3-only networks. Let netifd generate
-// the AKM list for the controller's mode, including both AKMs in transition.
+// enterprise returns the OpenWrt encryption, RADIUS options and a note.
+// UniFi sends WPA-EAP even for WPA3-only. netifd builds wpa_key_mgmt
+// from the encryption mode and PMF.
 func enterprise(c Cfg, n, band, network string, vids []string, f Features) (string, map[string]string, string) {
 	a, w := "aaa."+n+".", "wireless."+n+"."
 	radio := c[w+"parent"]
@@ -97,10 +100,10 @@ func enterprise(c Cfg, n, band, network string, vids []string, f Features) (stri
 		}
 		p := prefix + ".1."
 		ip, err := netip.ParseAddr(c[p+"ip"])
-		port, e := strconv.ParseUint(c[p+"port"], 10, 16)
+		port, portErr := strconv.ParseUint(c[p+"port"], 10, 16)
 		secret := c[p+"secret"]
 		if len(ids) != 1 || ids[0] != "1" || err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() ||
-			e != nil || port == 0 || secret == "" || strings.TrimSpace(secret) != secret ||
+			portErr != nil || port == 0 || secret == "" || strings.TrimSpace(secret) != secret ||
 			strings.ContainsFunc(secret, unicode.IsControl) || strings.ContainsAny(secret, "'\\") {
 			return fail("invalid or unsupported RADIUS " + kind + " configuration")
 		}
@@ -121,7 +124,8 @@ func enterprise(c Cfg, n, band, network string, vids []string, f Features) (stri
 	return mode, opts, ""
 }
 
-// Keep secrets out of both sides of a change, including deletions.
+// radiusOptions replaces the server lists and removes old settings when
+// the WLAN changes security. Mark deletions secret too: Op prints Old.
 func (r *Result) radiusOptions(cur UCI, k string, opts map[string]string) {
 	for _, o := range []string{"auth_server", "auth_port", "auth_secret", "acct_server", "acct_port", "acct_secret"} {
 		old, ok := cur[k+o]

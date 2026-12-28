@@ -84,8 +84,8 @@ func hasTaggedKey(keys []privateKey) bool {
 	return false
 }
 
-// Let netifd generate the per-BSS PSK file and attach AP/VLAN interfaces.
-// All changes travel in the same UCI batch as the WLAN and its bridges.
+// planStations adds one wifi-station per private key and one wifi-vlan
+// per tagged network. For RADIUS only the VLANs are known at apply time.
 func (r *Result) planStations(cur UCI, iface string, keys []privateKey, vids []string, keep map[string]bool) {
 	base := "wireless." + iface + "."
 	section := func(name, kind string, opts map[string]string) {

@@ -166,13 +166,14 @@ type Features struct {
 	RequiresPSKFile bool
 
 	// APVLAN maps controller radio names to advertised AP/VLAN support.
-	// Nil when the radios could not be read: The check is then skipped.
+	// If the radios could not be read, PPSK skips the check. Dynamic
+	// RADIUS VLANs need confirmed AP/VLAN support.
 	APVLAN map[string]bool
 
-	// Enterprise requires a positive probe for each requested capability.
-	// CCMP and CMAC are indexed by controller radio name, as for APVLAN.
+	// RADIUS and DynamicVLAN come from hostapd. EAPSHA256 also needs
+	// netifd to know the WPA3 Enterprise key management modes.
 	RADIUS, EAPSHA256, DynamicVLAN bool
-	CCMP, CMAC                     map[string]bool
+	CCMP, CMAC                     map[string]bool // per radio, like APVLAN
 }
 
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
@@ -306,8 +307,10 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		ifs := findIface(cur, sec, ssid)
 		enc, note := encryption(cfg, a)
 		var radius map[string]string
+		network := vlanNet[cfg[w+"devname"]]
 		if enterpriseRequested(cfg, a) {
-			enc, radius, note = enterprise(cfg, n, band, vlanNet[cfg[w+"devname"]], vids, f)
+			enc, radius, note = enterprise(cfg, n, band, network, vids, f)
+			// A renamed WLAN may reuse the section for the same wireless.N.
 			target := ifs
 			if target == "" {
 				target = fmt.Sprintf("unifi_%s_%s", sec, n)
@@ -316,7 +319,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 				enc, note = "", "local authentication settings conflict with external RADIUS"
 			}
 		}
-		keys, problem := privateKeys(cfg, n, enc, vlanNet[cfg[w+"devname"]], f)
+		keys, problem := privateKeys(cfg, n, enc, network, f)
 		if problem != "" {
 			enc, note = "", problem
 		}
@@ -352,8 +355,8 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			"isolate":  boolStr(cfg[w+"l2_isolation"] == "enabled"),
 			"uapsd":    boolStr(cfg[w+"uapsd"] == "enabled"), // OpenWrt default 1, UniFi default off
 		}
-		if n := vlanNet[cfg[w+"devname"]]; n != "" {
-			want["network"] = n
+		if network != "" {
+			want["network"] = network
 		}
 		if sched != nil && want["disabled"] == "0" {
 			// the AP's schedule script owns "disabled" for this WLAN
