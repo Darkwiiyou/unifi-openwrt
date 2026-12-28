@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,7 +74,7 @@ func TestGuestMissingGateway(t *testing.T) {
 		if strings.Contains(rs, "update @guest_leases") || strings.Contains(rs, "arp daddr ip 192.0.2.") || strings.Contains(rs, "@nh,192,32 @guest_servers") || strings.Contains(rs, "@guest_leases return") ||
 			!strings.Contains(rs, "chain guest_dhcp {\n\t}") ||
 			!strings.Contains(rs, "meta ibrname \"br-uow77\" goto arp_from_guest\n\t\tdrop") ||
-			strings.Count(rs, "br-uow") != 4 {
+			strings.Count(rs, "br-uow") != 5 {
 			t.Errorf("bad %q left unsafe rules\n%s", broken, rs)
 		}
 	}
@@ -96,8 +97,9 @@ func TestGuestLeaseSync(t *testing.T) {
 	lan.marker = "guest_policy_" + strings.Fields(after)[0]
 	if rs := rules(); strings.Contains(rs, "delete table") || strings.Contains(rs, "delete set bridge unifi_guest guest_leases") ||
 		strings.Contains(rs, "delete set bridge unifi_guest guest_servers") ||
+		strings.Contains(rs, "delete set bridge unifi_guest vlan_hosts") ||
 		!strings.Contains(rs, "flush table bridge unifi_guest") || !strings.Contains(rs, "delete set bridge unifi_guest authorized") {
-		t.Fatal("identical sync must keep only the DHCP leases and servers")
+		t.Fatal("identical sync must keep only the DHCP leases, the servers and the VLAN hosts")
 	}
 	lan.gateway = "192.0.2.3"
 	if !strings.Contains(rules(), "delete table bridge unifi_guest") {
@@ -363,5 +365,70 @@ func TestGuestSubnetChoice(t *testing.T) {
 		if got := lan.subnet.String(); lan.gatewayKnown() != (want != "") || (want != "" && got != want) {
 			t.Errorf("%q gave %s, want %q", nets, got, want)
 		}
+	}
+}
+
+// The AP answers DNS and the portal on br-lan only. On a VLAN bridge guests
+// use the DNS server of their own network and nothing else that is private.
+func TestGuestVLANDNS(t *testing.T) {
+	f := &fakeRunner{lan: nativeGuestLAN}
+	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}}
+	if err := setGuest(f, []string{"phy0-ap2", "phy0-ap3"}, g); err != nil {
+		t.Fatal(err)
+	}
+	if pre := chainOf(t, f.rules, "prerouting_hook"); strings.Count(pre, "\n") != 1 || !strings.Contains(pre, `iifname @guest_ifs meta ibrname "br-lan" meta l4proto { tcp, udp } th dport 53 meta mark set 0x40000000`) {
+		t.Errorf("DNS is not intercepted on br-lan alone:\n%s", pre)
+	}
+	if !strings.Contains(f.rules, "\tset vlan_hosts { type ifname . ether_addr . ipv4_addr; flags dynamic,timeout; timeout 1h; size 4096; }\n") {
+		t.Error("the set of the guest VLAN's hosts is missing or another one")
+	}
+	const learn = `meta obrname "br-uow77" iifname != @guest_ifs arp htype 1 arp ptype 0x0800 arp hlen 6 arp plen 4 arp saddr ip != 0.0.0.0 update @vlan_hosts { meta obrname . ether saddr . arp saddr ip }`
+	out := chainOf(t, f.rules, "guest_arp_out")
+	if i := strings.Index(out, learn); i < 0 || i > strings.Index(out, `meta obrname "br-uow77" goto arp_to_guest`) || strings.Count(f.rules, "update @vlan_hosts") != 2 {
+		t.Errorf("hosts of the guest VLAN are not learned from their ARP:\n%s", out)
+	}
+	const use = `meta ibrname . ether daddr . ip daddr @vlan_hosts meta l4proto { tcp, udp } th dport 53 update @vlan_hosts { meta ibrname . ether daddr . ip daddr } accept`
+	in := chainOf(t, f.rules, "guest_in")
+	if i := strings.Index(in, use); i < 0 || i > strings.Index(in, "ip daddr @restricted drop") || strings.Count(in, "@vlan_hosts") != 2 {
+		t.Errorf("DNS on the guest VLAN:\n%s", in)
+	}
+}
+
+// With the portal on, guests on a VLAN bridge are cut off and SetGuest says
+// so. Guests on br-lan keep the portal, there only.
+func TestGuestPortalVLAN(t *testing.T) {
+	g := translate.Guest{Portal: true, PortalURL: "http://192.0.2.7:8880/guest/s/default/", PortalHost: "192.0.2.7"}
+	noGateway := strings.ReplaceAll(nativeGuestLAN, "gateway", "bad")
+	for _, tc := range []struct {
+		lan             string
+		ifs             []string
+		gateway, portal bool
+	}{
+		{nativeGuestLAN, []string{"phy0-ap2"}, false, false},
+		{nativeGuestLAN, []string{"phy0-ap3"}, false, true},
+		{nativeGuestLAN, []string{"phy0-ap2", "phy0-ap3"}, false, true},
+		{noGateway, []string{"phy0-ap2", "phy0-ap3"}, true, true},
+	} {
+		f := &fakeRunner{lan: tc.lan}
+		err := setGuest(f, tc.ifs, g)
+		if errors.Is(err, ErrGuestGateway) != tc.gateway || errors.Is(err, ErrGuestPortalVLAN) != tc.portal || (err != nil) != (tc.gateway || tc.portal) {
+			t.Errorf("%v: %v", tc.ifs, err)
+		}
+		// Every chain that a VLAN bridge has to pass ends in a drop
+		if strings.Contains(f.rules, "br-uow77") {
+			t.Errorf("%v: rules for the VLAN bridge\n%s", tc.ifs, f.rules)
+		}
+		pre := chainOf(t, f.rules, "prerouting_hook")
+		if strings.Count(pre, "iifname @guest_ifs") != 3 || strings.Count(pre, `iifname @guest_ifs meta ibrname "br-lan" `) != 3 {
+			t.Errorf("the portal is not intercepted on br-lan alone:\n%s", pre)
+		}
+		if in := chainOf(t, f.rules, "input_hook"); !strings.Contains(in, `iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 accept`) {
+			t.Errorf("the callback is not limited to br-lan:\n%s", in)
+		}
+	}
+	// Without the portal the VLAN bridge is open again
+	f := &fakeRunner{lan: nativeGuestLAN}
+	if err := setGuest(f, []string{"phy0-ap3"}, translate.Guest{}); err != nil || !strings.Contains(chainOf(t, f.rules, "guest_source"), `meta ibrname "br-uow77" return`) {
+		t.Errorf("guest VLAN without a portal: %v\n%s", err, f.rules)
 	}
 }

@@ -422,3 +422,33 @@ func TestGuestSyncReadFailure(t *testing.T) {
 		t.Fatal("the portal stayed open")
 	}
 }
+
+// The portal on a guest VLAN is reported once per configuration and stops
+// neither the portal on br-lan nor the look for the gateway.
+func TestGuestPortalVLANLogged(t *testing.T) {
+	const line = "GUEST: Guest WLANs on a VLAN are cut off: The guest portal is not supported on a guest VLAN yet\n"
+	r, ap := newGuestRuntime(t, true)
+	logged := captureLog(t)
+	ap.setErr = openwrt.ErrGuestPortalVLAN
+	guestReply(t, r, device.Reply{Type: "setparam", SystemCfg: guestConfig})
+	if s := logged.String(); strings.Count(s, line) != 1 || strings.Contains(s, "FAILED") || !strings.Contains(s, "restrictions on") {
+		t.Fatalf("log:\n%s", s)
+	}
+	if len(r.ifaces) != 1 || !r.gatewayRetry.IsZero() {
+		t.Fatal("the portal on br-lan stopped")
+	}
+	ap.setErr = errors.Join(openwrt.ErrGuestGateway, openwrt.ErrGuestPortalVLAN)
+	logged.Reset()
+	r.sync()
+	if s := logged.String(); strings.Count(s, line) != 1 || strings.Count(s, "GUEST: Guests on the shared LAN are cut off: The gateway") != 1 || strings.Count(s, "not supported") != 1 || r.gatewayRetry.IsZero() {
+		t.Fatalf("log:\n%s", s)
+	}
+	// The gateway appears: Not said again
+	ap.setErr = openwrt.ErrGuestPortalVLAN
+	logged.Reset()
+	r.gatewayRetry = time.Now().Add(-time.Second)
+	r.tick()
+	if strings.Contains(logged.String(), line) || !r.gatewayRetry.IsZero() {
+		t.Fatalf("log:\n%s", logged)
+	}
+}

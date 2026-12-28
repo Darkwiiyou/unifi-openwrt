@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,6 +36,7 @@ type fakeGuestAP struct {
 	grantErr      error
 	readErr       error
 	guestErr      error
+	setErr        error // of SetGuest alone
 	collectErr    error
 	looks         int      // for the gateway
 	steps         []string // looks and grants in order
@@ -47,7 +49,10 @@ type fakeGuestAP struct {
 func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
 	return &openwrt.Snapshot{Radios: []openwrt.Radio{{VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, a.collectErr
 }
-func (a *fakeGuestAP) SetGuest([]string, translate.Guest) error   { a.rules++; return a.guestErr }
+func (a *fakeGuestAP) SetGuest([]string, translate.Guest) error {
+	a.rules++
+	return cmp.Or(a.setErr, a.guestErr)
+}
 func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; return a.grantErr }
 
 func newGuestRuntime(t *testing.T, apply bool) (*guestRuntime, *fakeGuestAP) {

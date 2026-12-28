@@ -175,7 +175,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | WLAN schedules | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (enforced on the AP) |
 | Rate limits (user groups) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (tc shaping; nftables policing without tc) |
 | Guest WLAN: Isolation, guest DNS | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
-| Guest portal (hotspot) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Requires the daemon on the AP and Linux socket filtering. Only intercepted IPv4 callbacks reach the listener. Reserve packet mark `0x10000001` for this path. |
+| Guest portal (hotspot) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Requires the daemon on the AP and Linux socket filtering. Only intercepted IPv4 callbacks reach the listener. Reserve packet mark `0x10000001` for this path. Not supported on a guest VLAN yet: While the portal is on, guest WLANs on a VLAN are cut off. |
 | VLANs (WLAN on a tagged network) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. The tags go on the first port of `br-lan`, or on `uplink_port` when it is set |
 | Port settings of an in-wall model (a VLAN per Ethernet port, port off) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works on DSA ports in `br-lan`, with bridge VLAN filtering. Not on a `swconfig` switch, whose jacks are reported only. The uplink port is never changed. Set `uplink_port` on an AP without a `wan` port, so the port numbers do not follow the cable |
 | Block, Unblock, Reconnect | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (immediate with `hostapd-utils`) |
@@ -259,7 +259,8 @@ part of this repository.
   installer does this for you).
 - `hostapd-utils` (immediate block/unblock), `kmod-nft-bridge` (guest
   isolation with bridge connection tracking), `kmod-veth` (fast roaming
-  with UniFi APs). Prefer a separate guest VLAN. On the shared LAN
+  with UniFi APs). Prefer a separate guest VLAN, unless you use the
+  guest portal: It works on the shared LAN only. On the shared LAN
   guests must get their address by DHCP. They stay cut off when `br-lan`
   has no address in the gateway's subnet (management on another interface,
   on a `br-lan.<vid>` other than 1, or over IPv6 only), and the log says

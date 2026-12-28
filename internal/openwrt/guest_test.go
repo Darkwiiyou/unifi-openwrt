@@ -38,7 +38,7 @@ func TestGuestPortalRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"iifname @guest_ifs ether type ip tcp dport 8882 meta mark set 0x10000001 meta pkttype set host", "ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "iifname . ether saddr . ip saddr @authorized accept\n\t\tdrop", "iifname . ether saddr . ip saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000"} {
+	for _, want := range []string{`iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 meta mark set 0x10000001 meta pkttype set host`, "ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "iifname . ether saddr . ip saddr @authorized accept\n\t\tdrop", `iifname @guest_ifs meta ibrname "br-lan" iifname . ether saddr . ip saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000`} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}

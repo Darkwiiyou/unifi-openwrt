@@ -446,18 +446,22 @@ func (r *guestRuntime) syncGuests(retry bool) {
 	r.guests = ifs
 	err = r.ap.SetGuest(ifs, g)
 	waiting := errors.Is(err, openwrt.ErrGuestGateway)
+	portalVLAN := errors.Is(err, openwrt.ErrGuestPortalVLAN)
 	switch {
 	case waiting:
 		if !retry {
 			r.gatewayWait = guestGatewayRetry
 		}
 		r.gatewayRetry = time.Now().Add(r.gatewayWait)
-		r.failed(retry, "GUEST: Guests on the shared LAN are cut off: %v. Looking for it again in 30 s, then less often", err)
-	case err != nil:
+		r.failed(retry, "GUEST: Guests on the shared LAN are cut off: %v. Looking for it again in 30 s, then less often", openwrt.ErrGuestGateway)
+	case err != nil && !portalVLAN:
 		r.failed(retry, "GUEST FAILED: %v", err)
 		return
 	default:
 		r.gatewayRetry = time.Time{}
+	}
+	if portalVLAN && !retry {
+		log.Printf("GUEST: Guest WLANs on a VLAN are cut off: %v", openwrt.ErrGuestPortalVLAN)
 	}
 	if r.session.S.Adopted && r.session.S.SystemCfgN > 0 && g.Portal && len(ifs) > 0 {
 		if r.portal != nil {
@@ -468,6 +472,6 @@ func (r *guestRuntime) syncGuests(retry bool) {
 		r.refreshGrants(false)
 	}
 	if len(ifs) > 0 && !waiting {
-		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)
+		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS on br-lan -> forwarder on the AP)", ifs, g.Restricted)
 	}
 }

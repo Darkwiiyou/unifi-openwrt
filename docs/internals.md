@@ -99,7 +99,7 @@ Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestUsersScriptUmask`. Rule 6 `TestGuestClosed`,
 `TestGuestMissingGateway`, `TestGuestDHCPServer`,
 `TestGuestUplinkIsNoGuest`, `TestGuestFrameTypes`,
-`TestSetGuestGateway`. Rule 7 `TestPortalFilter`,
+`TestSetGuestGateway`, `TestGuestPortalVLAN`. Rule 7 `TestPortalFilter`,
 `TestPortalFairCallback`. A
 change near one of these places adds to them.
 
@@ -1120,10 +1120,11 @@ the private ranges, `guest_pre_allow`, `guest_authorized_mac`) and
 
 The `unifi_guest` nftables bridge table filters guest interfaces. It
 requires bridge filtering and connection tracking. EAPOL and DHCP pass.
-The AP forwards DNS through a separate dnsmasq on port 5300. Pre-allowed
-ranges pass. IPv6 and restricted destinations are dropped. The bridge
-allows established or related IPv4 return traffic and drops unsolicited
-IPv4. These rules are runtime only and disappear with the last guest WLAN.
+On `br-lan` the AP forwards DNS through a separate dnsmasq on port 5300.
+Pre-allowed ranges pass. IPv6 and restricted destinations are dropped. The
+bridge allows established or related IPv4 return traffic and drops
+unsolicited IPv4. These rules are runtime only and disappear with the last
+guest WLAN.
 
 Prefer a routed guest VLAN. On the shared `br-lan` bridge the AP needs
 a learned port and neighbor entry for the default gateway of `br-lan`, and
@@ -1184,12 +1185,41 @@ and only passes corresponding replies. Tagged guest networks on separate
 `br-uow` bridges use their own DHCP and gateway infrastructure. Apply
 inter-network access rules at their router.
 
+The AP has no address on a `br-uow` bridge, so it cannot intercept DNS or
+web traffic there: nft `redirect` drops a packet that arrives on an
+interface without an IPv4 address. Guests on a VLAN ask their network's own
+DNS server. Public servers are reachable anyway. A server with a private
+address is in the restricted ranges, so port 53 (UDP and TCP) is opened to
+hosts that the AP sees in the guests' own network: The bridge notes the MAC
+and IPv4 address of each host whose ARP reaches a guest port from outside
+the guest ports, for an hour after the last ARP or DNS packet, and both must
+match. While the host's address is in the restricted ranges all its other
+ports stay closed, the router's own pages included. A private DNS server in
+another network is reachable only if the AP uses it too or the controller's
+pre-authorization list names it. On a network whose router answers ARP for
+other networks (proxy ARP) port 53 opens to those as well.
+
+A guest of another AP arrives on the uplink and does not count as a guest
+here. If it takes the router's MAC address and sends an ARP request with a
+private sender address, it opens port 53 of that address behind the router
+to the guests of this AP, until an hour after the last use. The router must
+block what guests may not reach.
+
+A changed ruleset starts without the learned hosts. DNS to a private server
+on the guest VLAN then fails until the router's next ARP. In a test it came
+back by itself after about 30 seconds.
+
 `br-lan` may have several subnets. The rules use the AP's address in the
 gateway's subnet, as the kernel asks for a guest's MAC address from there.
 The DNS forwarder listens on the first address, where nft `redirect` sends
 the queries.
 
 ### Portal
+
+The portal works on `br-lan` only. The controller sends one portal setting
+for all guest WLANs of the AP. While it is on, guest WLANs on a VLAN are cut
+off, DHCP included, and the log says `GUEST: Guest WLANs on a VLAN are cut
+off: The guest portal is not supported on a guest VLAN yet`.
 
 With the site's guest portal on, unauthorized guests may only reach DHCP,
 DNS and the controller's portal ports (8880, 8843, 8881, 8882); their port 80

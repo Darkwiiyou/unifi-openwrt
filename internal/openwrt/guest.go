@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -72,14 +73,16 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 		return "", err
 	}
 	// guest DNS -> the AP's own forwarder (UniFi GUEST_DNS/REDIRECT_DNS): hand
-	// the frame to the AP's IP stack, marked; ip nat redirects it to :5300
+	// the frame to the AP's IP stack, marked; ip nat redirects it to :5300.
+	// Only on br-lan: On a VLAN bridge the AP has no address, and nft
+	// redirect drops what arrives on an interface without one.
 	redirect := ""
 	if brMAC != "" {
 		if _, err := net.ParseMAC(brMAC); err != nil {
 			return "", fmt.Errorf("bad bridge MAC %q", brMAC)
 		}
 		redirect = fmt.Sprintf(`	chain prerouting_hook { type filter hook prerouting priority -300; policy accept;
-		iifname @guest_ifs meta l4proto { tcp, udp } th dport 53 meta mark set 0x40000000 meta pkttype set host ether daddr set %s
+		iifname @guest_ifs meta ibrname "br-lan" meta l4proto { tcp, udp } th dport 53 meta mark set 0x40000000 meta pkttype set host ether daddr set %s
 	}
 `, brMAC)
 	}
@@ -88,6 +91,8 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	// the rest is dropped (the controller's GUESTIN policy DROP)
 	portalAllow, portalTail := "", ""
 	if g.Portal {
+		// Without rules of its own a VLAN bridge is closed
+		lan.vlans = nil
 		if a, err := netip.ParseAddr(g.PortalHost); err != nil || !a.Is4() {
 			return "", fmt.Errorf("portal host %q is not an IPv4 address", g.PortalHost)
 		}
@@ -97,10 +102,10 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 		portalAllow = fmt.Sprintf("\t\tip daddr %s tcp dport { 8880, 8843, 8881, 8882 } accept\n", g.PortalHost)
 		portalTail = "\t\tiifname . ether saddr . ip saddr @authorized accept\n\t\tdrop\n"
 		if brMAC != "" {
-			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs iifname . ether saddr . ip saddr != @authorized ip daddr != %s tcp dport 80 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", g.PortalHost, brMAC), 1)
+			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs meta ibrname \"br-lan\" iifname . ether saddr . ip saddr != @authorized ip daddr != %s tcp dport 80 meta mark set 0x10000000 meta pkttype set host ether daddr set %s\n\t}\n", g.PortalHost, brMAC), 1)
 			// after a portal login the controller sends the browser to
 			// <some host>:8882/redirect?ec=...: the AP takes it, whatever the host
-			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs ether type ip tcp dport 8882 meta mark set %#x meta pkttype set host ether daddr set %s\n\t}\n", PortalMark, brMAC), 1)
+			redirect = strings.Replace(redirect, "\t}\n", fmt.Sprintf("\t\tiifname @guest_ifs meta ibrname \"br-lan\" ether type ip tcp dport 8882 meta mark set %#x meta pkttype set host ether daddr set %s\n\t}\n", PortalMark, brMAC), 1)
 		}
 	}
 	q := make([]string, len(ifnames))
@@ -127,6 +132,7 @@ table bridge unifi_guest {
 		meta mark & 0x30000000 == 0x10000000 accept
 		udp sport 68 udp dport 67 accept
 		ip daddr @dns meta l4proto { tcp, udp } th dport 53 accept
+		meta ibrname . ether daddr . ip daddr @vlan_hosts meta l4proto { tcp, udp } th dport 53 update @vlan_hosts { meta ibrname . ether daddr . ip daddr } accept
 		ip daddr @pre_allow accept
 %[7]s		ip daddr @restricted drop
 %[8]s	}
@@ -144,7 +150,7 @@ table bridge unifi_guest {
 		oifname @guest_ifs jump guest_out
 	}
 	chain input_hook { type filter hook input priority 0; policy accept;
-		iifname @guest_ifs ether type ip tcp dport 8882 accept
+		iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 accept
 		iifname @guest_ifs jump guest_in
 	}
 }
@@ -163,7 +169,7 @@ nft list table ip unifi_guest_nat >/dev/null 2>&1 && nft delete table ip unifi_g
 // SetGuest installs (or, with no interfaces, removes) the guest rules and
 // the guest DNS forwarder. Runtime only: call again after an AP reboot.
 // ErrGuestGateway means that the rules are in place and still closed for
-// guests on br-lan.
+// guests on br-lan, ErrGuestPortalVLAN the same for guests on VLAN bridges.
 func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
 	return setGuest(cl, ifnames, g)
 }
@@ -226,6 +232,9 @@ NAT
 		err = loadGuestRules(cl, "set -e\n"+fwd, rs)
 	}
 	if err == nil {
+		if g.Portal && lan.tagged {
+			return errors.Join(lan.pending(), ErrGuestPortalVLAN)
+		}
 		return lan.pending()
 	}
 	// The controller's guest settings could not be applied. The guest WLAN

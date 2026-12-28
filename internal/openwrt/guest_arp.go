@@ -17,6 +17,10 @@ import (
 // cut off because its gateway is not known yet. Call SetGuest again later.
 var ErrGuestGateway = errors.New("The gateway of br-lan is not known (no default route through it, no address of the AP in its subnet, or no neighbour entry or bridge port for it)")
 
+// ErrGuestPortalVLAN: The rules are loaded, but guests on VLAN bridges are
+// cut off. The portal needs an address of the AP in their network.
+var ErrGuestPortalVLAN = errors.New("The guest portal is not supported on a guest VLAN yet")
+
 // Only the native LAN shares the management gateway. Under bridge VLAN
 // filtering the L3 device is br-lan.1 but nft still sees the br-lan bridge.
 // The bridge knows the gateway's port only while it has seen a frame from it
@@ -61,6 +65,7 @@ type guestLAN struct {
 	subnet                   netip.Prefix // of br-lan, the one that holds the gateway
 	vlans                    []string
 	shared                   bool // a guest interface is on br-lan, not on a VLAN bridge
+	tagged                   bool // a guest interface is on a VLAN bridge
 }
 
 func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
@@ -133,6 +138,7 @@ func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
 			}
 		}
 	}
+	lan.tagged = slices.ContainsFunc(ifnames, func(i string) bool { return tagged[i] })
 	lan.shared = slices.ContainsFunc(ifnames, func(i string) bool { return !tagged[i] })
 	if lan.gateway != "" && !seen[lan.gateway] {
 		dns = append(dns, lan.gateway)
@@ -190,6 +196,10 @@ func (lan guestLAN) arpRules(servers []string) string {
 	var in, out, pre, fwd, src, dst, dhcp, req strings.Builder
 	for _, br := range lan.vlans {
 		fmt.Fprintf(&in, "\t\tmeta ibrname %q goto arp_from_guest\n", br)
+		// A host whose ARP arrives from outside the guest ports is in the
+		// guests' own network. guest_in lets them use it for DNS. An ARP
+		// probe has no sender address and teaches nothing.
+		fmt.Fprintf(&out, "\t\tmeta obrname %q iifname != @guest_ifs arp htype 1 arp ptype 0x0800 arp hlen 6 arp plen 4 arp saddr ip != 0.0.0.0 update @vlan_hosts { meta obrname . ether saddr . arp saddr ip }\n", br)
 		fmt.Fprintf(&out, "\t\tmeta obrname %q goto arp_to_guest\n", br)
 		fmt.Fprintf(&src, "\t\tmeta ibrname %q return\n", br)
 		fmt.Fprintf(&dst, "\t\tmeta obrname %q return\n", br)
@@ -255,6 +265,7 @@ func (lan guestLAN) arpRules(servers []string) string {
 	return fmt.Sprintf(`	set guest_leases { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout 24h; size 4096; }
 	set dhcp_requests { typeof iifname . @ll,48,48 . @th,96,32; flags dynamic,timeout; timeout 1m; size 4096; }
 	set guest_servers { typeof @nh,96,32; flags dynamic,timeout; size 256;%s }
+	set vlan_hosts { type ifname . ether_addr . ipv4_addr; flags dynamic,timeout; timeout 1h; size 4096; }
 	set arp_requests { type ifname . ether_addr . ipv4_addr . ipv4_addr; flags dynamic,timeout; timeout 10s; size 4096; }
 	chain guest_source {
 		udp sport 67 udp dport 68 drop
