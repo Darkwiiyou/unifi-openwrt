@@ -188,7 +188,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Remote syslog, including UniFi's encrypted syslog | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | SNMP v1/v2c | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works, also tested by [@D-Pyro](https://github.com/D-Pyro) on a Linksys Velop WHW01. OpenWrt's own `snmpd` service is switched off, because it would answer in its place. SNMPv3 not built (OpenWrt's snmpd is built without SSL) |
 | RF scan, neighbour scan, rogue AP list | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (a spare radio is used when there is one) |
-| Mesh: Wireless uplink when the cable is out or leads nowhere | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; never cable and mesh at once, so a device plugged into a meshing AP has no network. On `mwl8k` radios (Marvell 88W8366) the uplink passes traffic only while the 5 GHz radio also carries a WLAN. On `ath12k` (reported on a TP-Link Archer BE800, OpenWrt snapshot) the uplink joins but almost no data gets through |
+| Mesh: Wireless uplink when the cable is out or leads nowhere | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; a device plugged into a meshing AP has no network (on a bridge that filters VLANs it ends the mesh uplink instead). On `mwl8k` radios (Marvell 88W8366) the uplink passes traffic only while the 5 GHz radio also carries a WLAN. On `ath12k` (reported on a TP-Link Archer BE800, OpenWrt snapshot) the uplink joins but almost no data gets through |
 | Mesh Parent (choose the uplink AP) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Built, **untested live** |
 | Serving mesh children, VLANs over mesh | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built |
 | Debug terminal | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: It would be a root shell on the AP, opened through a third party's relay servers. OpenWrt has SSH and LuCI. The UniFi's window stays on "Connecting" until you close it |
@@ -281,10 +281,12 @@ part of this repository.
 - **MAC lists without a Wi-Fi restart**: A plan that changes only MAC filters
   (Lock to AP, MAC filter) is applied in the running hostapd; only the
   clients it denies are disconnected.
-- **Never wired and mesh-uplinked at once**: The mesh watcher joins when no
+- **Cable and mesh uplink are kept apart**: The mesh watcher joins when no
   cable has link for 20 s, or when the gateway stops answering through the
   cable. It takes the wired ports out of the bridge first, and puts them back
-  only after the wireless uplink is gone ([details and limits](docs/internals.md#the-watcher)).
+  only after the wireless uplink is gone. On a bridge that filters VLANs they
+  stay in, and a cable with link removes the uplink. Both can still be bridged
+  in some cases, for example for up to 2 s after a network reload ([all the remaining cases](docs/internals.md#the-watcher)).
 - **Never applies Ubiquiti firmware**; Remove never resets OpenWrt.
 - The AP never starts serving DHCP, DNS or router advertisements on its LAN:
   Guest DNS runs on a separate port for guest clients only, VLAN interfaces

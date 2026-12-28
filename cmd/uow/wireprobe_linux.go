@@ -21,7 +21,8 @@ import (
 // but the request itself came back in: The cable and another bridge port
 // (the wireless uplink) lead to the same network. Exit 1 = neither.
 // Exit 2 = could not ask: Bad arguments, no packet socket, or an interface
-// that is missing or took none of the requests.
+// that is missing or took none of the requests, or no end in time: The watcher
+// waits for this process, so it ends 1 s after its tries at the latest.
 //
 // For the mesh-uplink watcher (internal/openwrt/mesh.go), which must know
 // whether a cable with link leads to the gateway while the wireless uplink is
@@ -50,13 +51,28 @@ func wireProbe(args []string) int {
 		fmt.Fprintln(os.Stderr, "wire-probe: bad gateway or tries")
 		return 2
 	}
+	return probeWithin(time.Duration(tries+1)*time.Second, os.Exit, func() int { return askPorts(gw, tries, args[2:]) })
+}
+
+// probeWithin runs probe, and exits with 2 when it takes longer than d.
+func probeWithin(d time.Duration, exit func(int), probe func() int) int {
+	defer time.AfterFunc(d, func() { exit(2) }).Stop()
+	return probe()
+}
+
+// probeTimeout ends each read of the socket after 0.2 s.
+func probeTimeout(fd int) error {
+	return syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Usec: 200000})
+}
+
+func askPorts(gw net.IP, tries int, names []string) int {
 	type port struct {
 		index int
 		frame []byte
 	}
 	var ports []port
 	var macs [][]byte
-	for _, name := range args[2:] {
+	for _, name := range names {
 		ifi, err := net.InterfaceByName(name)
 		if err != nil || len(ifi.HardwareAddr) != 6 {
 			fmt.Fprintln(os.Stderr, "wire-probe: cannot ask through", name)
@@ -72,7 +88,10 @@ func wireProbe(args []string) int {
 		return 2
 	}
 	defer syscall.Close(fd)
-	syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Usec: 200000})
+	if err := probeTimeout(fd); err != nil {
+		fmt.Fprintln(os.Stderr, "wire-probe:", err)
+		return 2
+	}
 
 	bcast := [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 	buf := make([]byte, 1500)

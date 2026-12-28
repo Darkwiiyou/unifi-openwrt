@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"os"
 	"testing"
+	"time"
 )
 
 // The packet socket's protocol is the EtherType as it stands in a frame,
@@ -73,6 +75,43 @@ func TestARPProbe(t *testing.T) {
 func TestWireProbeMissingInterface(t *testing.T) {
 	if got := wireProbe([]string{"192.0.2.1", "1", "nosuchport0"}); got != 2 {
 		t.Errorf("exit %d for a missing interface, want 2", got)
+	}
+}
+
+// A probe that hangs ends with 2, and one that ends in time keeps its result.
+func TestProbeWithin(t *testing.T) {
+	code := make(chan int, 1)
+	hang := make(chan struct{})
+	probeWithin(20*time.Millisecond, func(c int) { code <- c; close(hang) }, func() int {
+		select {
+		case <-hang:
+		case <-time.After(10 * time.Second):
+		}
+		return 1
+	})
+	select {
+	case c := <-code:
+		if c != 2 {
+			t.Errorf("exit %d, want 2", c)
+		}
+	default:
+		t.Error("the probe was not ended")
+	}
+	if got := probeWithin(time.Hour, func(int) { t.Error("ended early") }, func() int { return 3 }); got != 3 {
+		t.Errorf("result %d, want 3", got)
+	}
+}
+
+// A read timeout that cannot be set is an error (here: Not a socket).
+func TestProbeTimeoutError(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Skip(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if probeTimeout(int(r.Fd())) == nil {
+		t.Error("no error")
 	}
 }
 

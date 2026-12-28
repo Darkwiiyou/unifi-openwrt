@@ -27,13 +27,18 @@ import (
 //	vlans   br-lan filters VLANs
 //	held    At the start: A killed watcher left lan1 in mesh.held
 //	cfg     the wireless uplink is in the config
-//	br.*    the bridge members, br.mesh0 while the station is up
+//	br.*    the bridge members, br.mesh0 while the station is up. "elsewhere"
+//	        in it: The port is in another bridge
 //	wifi    "A B": A Wi-Fi reload takes A s when it adds the uplink and B s
 //	        when it removes it, one after the other. Not there: No time
 //	noroute no default route
 //	nomesh  the mesh does not lead to the gateway
 //	noubus  netifd does not answer
 //	full    uci cannot write
+//	stuck   lan1 does not leave the bridge
+//	readd   "reload": Each Wi-Fi reload puts the wired ports back into the
+//	        bridge, as a network reload does. "up": At the moment the station
+//	        comes up
 //
 // Time is counted, not waited for: A pass of the loop is a second, and so is
 // each ARP request and each ping that nothing answers.
@@ -143,9 +148,13 @@ case "$*" in
 batch) cat > /dev/null; : > $S/cfg; echo x >> $S/joins;;
 esac
 exit 0`,
-		"brif": `cd $S && for i in br.*; do [ -f $i ] && echo ${i#br.}; done; exit 0`,
-		"wifi": `c=0; [ -f $S/cfg ] && c=1
-[ "$1" = done ] || echo x >> $S/reloads
+		"brif": `cd $S && for i in br.*; do [ -f $i ] && read w < $i; [ "$w" != elsewhere ] && echo ${i#br.}; done; exit 0`,
+		"wifi": `back() {
+[ -f $S/readd ] && read w < $S/readd && [ "$w" = $1 ] || return 0
+for p in lan1 lan2; do [ -d $S/../net/$p ] && echo in > $S/br.$p; done
+}
+c=0; [ -f $S/cfg ] && c=1
+[ "$1" = done ] || { echo x >> $S/reloads; back reload; }
 if [ "$1" = done ]; then c=$2
 elif [ -f $S/wifi ]; then
 	read a b < $S/wifi; [ $c = 1 ] || a=$b
@@ -153,11 +162,12 @@ elif [ -f $S/wifi ]; then
 	if [ $n = 0 ]; then echo "$a $c 0 0" > $S/setup; else echo "$n $s $a $c" > $S/setup; fi
 	exit 0
 fi
-if [ $c = 1 ]; then echo in > $S/br.mesh0; else rm -f $S/br.mesh0; fi`,
+if [ $c = 1 ]; then echo in > $S/br.mesh0; back up; else rm -f $S/br.mesh0; fi`,
 		"ip": up + `case "$*" in
 "route show default") [ -f $S/noroute ] || echo "default via 192.0.2.1 dev br-lan";;
+*"lan1 nomaster") [ -f $S/stuck ] && exit 1; rm -f $S/br.lan1;;
 *nomaster|*down) rm -f $S/br.$3;;
-"link set mesh0 up") echo in > $S/br.mesh0;;
+"link set mesh0 up") echo in > $S/br.mesh0; ` + pair + ` && echo x >> $S/pair;;
 *"master br-lan") echo in > $S/br.$3; ` + pair + ` && echo x >> $S/pair;;
 esac
 exit 0`,
@@ -184,8 +194,9 @@ sec
 exit 1`,
 		// A test binary that is killed, or that go test ends after its
 		// timeout, runs no cleanup. The script then ends itself.
+		// The loop does not count in n, as turn sets that.
 		"sleep": `kill -0 $PARENT 2>/dev/null || kill -9 -$G
-` + sec + `sec`,
+` + sec + `k=0; while [ $k -lt $1 ]; do sec; k=$((k + 1)); done`,
 	} {
 		a.write("bin/"+name, "#!/bin/sh\n"+body+"\n")
 	}
@@ -250,6 +261,35 @@ func (a *meshAP) start(args ...string) *exec.Cmd {
 		a.cmd = cmd
 	}
 	return cmd
+}
+
+// run runs a script with the stand-ins and nothing else, next to the watcher or
+// without one, and waits for it.
+func (a *meshAP) run(script string) {
+	a.t.Helper()
+	a.write("run.sh", a.prelude()+script+"\n")
+	cmd := exec.Command("sh", filepath.Join(a.dir, "run.sh"))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("PARENT=%d", a.parent))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Run(); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
+// idle lets n seconds pass while no watcher runs.
+func (a *meshAP) idle(n int) {
+	a.t.Helper()
+	a.run(fmt.Sprintf("n=0; while [ $n -lt %d ]; do sleep 1; n=$((n + 1)); done", n))
+}
+
+// reload is a network reload: The wired ports are in the bridge again.
+func (a *meshAP) reload() {
+	a.t.Helper()
+	for _, p := range []string{"lan1", "lan2"} {
+		if _, err := os.Stat(filepath.Join(a.dir, "net", p)); err == nil {
+			a.write("s/br."+p, "in\n")
+		}
+	}
 }
 
 // groupGone waits up to 5 s for the last process of a group to end.
@@ -354,6 +394,30 @@ func TestMeshHarnessEndsAlone(t *testing.T) {
 	}
 	if !groupGone(cmd.Process.Pid) {
 		t.Error("a stand-in runs on without the test")
+	}
+}
+
+// The sleep stand-in returns, after as many counted seconds as it was given.
+func TestMeshHarnessSleep(t *testing.T) {
+	t.Parallel()
+	a := startMeshAP(t)
+	a.cmd.Process.Kill()
+	a.cmd.Wait()
+	for _, setup := range []string{"0 0 0 0\n", "2 1 2 0\n"} {
+		a.write("s/setup", setup)
+		from := a.count("clock")
+		a.write("mesh.sh", a.prelude()+"sleep 4\n")
+		cmd := a.start()
+		done := make(chan struct{})
+		go func() { cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("sleep 4 runs on after %d s", a.count("clock")-from)
+		}
+		if n := a.count("clock") - from; n != 4 {
+			t.Errorf("sleep 4 counted %d s", n)
+		}
 	}
 }
 

@@ -10,11 +10,12 @@ import (
 
 // meshScript is the AP-side mesh-uplink watcher (procd instance "mesh"). It
 // keeps a 4-address (WDS) client to the site's mesh SSID up only while no
-// cable is the uplink. The one rule above all others: A cable and the
-// wireless uplink are never in the bridge together, as that is a loop when
-// both lead to one network. While the uplink is configured, every wired port
-// is held (out of br-lan), with link or without. The ports go back in only
-// after the uplink is gone.
+// cable is the uplink. The one rule above all others: It never puts a cable
+// with link and the wireless uplink into the bridge together, as that is a
+// loop when both lead to one network. What others do (a network reload) it
+// undoes on its next pass, see docs/internals.md for the times. While the
+// uplink is configured, every wired port is held (out of br-lan), with link or
+// without. The ports go back in only after the uplink is gone.
 //
 // A cable is the uplink when the gateway answers through it, not when it has
 // link: a client plugged into the AP, or a cable to a switch that has lost
@@ -38,9 +39,14 @@ import (
 //     uplink, and none is added next to it. An AP on a cable that leads
 //     nowhere then stays off the network.
 //
-// Every step that can fail leaves one path: A port that does not leave the
+// A step that fails never adds a second path: A port that does not leave the
 // bridge means no wireless uplink, and one that does not go back in stays in
-// mesh.held and is tried again every second.
+// mesh.held and is tried again every second. It can leave none: When the uplink
+// cannot be removed from the config, the station is down after a stop next to a
+// cable, and for up to two minutes after a network reload at the wrong moment.
+// On a bridge that filters VLANs it is also down after a cable was plugged in
+// and pulled again, until the config can be written, a Wi-Fi reload sets it up
+// or a cable has link.
 //
 // The ports go back in only when the Wi-Fi has settled: No radio is being set
 // up, the status names no wireless uplink, and none is associated. Setting up
@@ -128,6 +134,7 @@ wire() {
 	W=2
 	[ -n "$MESH_UOW" ] && ! vlans || return 0
 	r=2 # the helper is not there (an upgrade replaces it)
+	# It ends itself after 2 s. Not every busybox has a timeout command.
 	if helper; then
 		"$MESH_UOW" wire-probe "$g" 1 $l >/dev/null 2>&1
 		r=$?
@@ -180,6 +187,14 @@ release() {
 	stuck=0
 	rm -f $H
 }
+# inside PORT...: One of these ports is in br-lan (another bridge is no loop)
+inside() {
+	b=" $(echo $(ls /sys/class/net/br-lan/brif 2>/dev/null)) "
+	for p in $*; do
+		case "$b" in *" $p "*) return 0 ;; esac
+	done
+	return 1
+}
 stas() { ubus call network.wireless status | jsonfilter -e "@.*.interfaces[@.section='$STA'].ifname"; }
 # strays: Wi-Fi ports of the bridge that the status does not name
 strays() {
@@ -229,9 +244,11 @@ settled() {
 }
 # drop WHY: The wireless uplink goes. Fails when it does not leave the config
 # (a full flash). last is its last interface, for a status that says nothing.
-# With the wired ports held it is the one path, so it goes on.
+# With no cable with link in the bridge it is the one path, so it goes on. Not
+# when the watcher ends: Nothing would hold a port that a reload puts back.
 last=
 nodrop=0
+ending=0
 drop() {
 	d=$(echo $(stas) $last $(joined) | tr " " "\n" | sort -u)
 	for i in $d; do ip link set "$i" down; done
@@ -242,7 +259,7 @@ drop() {
 		return 0
 	fi
 	uci -q revert wireless.$STA
-	[ -n "$held" ] && for i in $d; do ip link set "$i" up; done
+	[ $ending = 0 ] && [ -n "$held" ] && ! inside $(ports) && for i in $d; do ip link set "$i" up; done
 	[ $nodrop = 0 ] && logger -t unifi-mesh "$1, but the wireless uplink could not be removed from the config (is the flash full?), trying again every minute"
 	nodrop=1
 	return 1
@@ -277,6 +294,7 @@ UCI
 # longer than N s they stay out, and in the list. An uplink without such a
 # cable stays, as the AP needs it.
 finish() {
+	ending=1
 	wired && meshing && drop "stopped next to a cable"
 	[ -n "$held" ] || return 0
 	if meshing; then
@@ -322,6 +340,11 @@ echo $$ > $R/mesh.pid
 # Stopped (service stop, meshing switched off in the config, a new mesh.sh).
 # procd waits 15 s before it kills.
 trap 'finish 9; exit 0' TERM INT
+# A watcher that could not remove the uplink has left the station down. With
+# the ports out it may go on at once.
+if [ -n "$held" ] && meshing && hold && ! inside $(ports); then
+	for i in $(stas); do ip link set "$i" up; done
+fi
 lost=0
 down=0
 wait=60
@@ -349,6 +372,9 @@ while :; do
 		radio=$(uci -q get wireless.$STA.device)
 		hold
 		[ $? = 1 ] && leave "a wired port could not be taken out of the bridge"
+		# An uplink that could not be removed comes up again with each Wi-Fi
+		# reload. This does not wait for the next try to remove it.
+		[ $nodrop = 1 ] && inside $(ports) && for i in $last; do ip link set "$i" down; done
 	elif [ -n "$held" ]; then
 		if ! settled; then
 			hold
@@ -361,7 +387,7 @@ while :; do
 	if [ ! -s "$C" ]; then
 		lost=0 down=0 wait=60 dead=0 gwait=6
 		meshing && leave "meshing off"
-		[ -n "$held" ] || sleep 4
+		[ -n "$held" ] || [ $nodrop = 1 ] || sleep 4
 		sleep 1
 		continue
 	fi
@@ -562,7 +588,7 @@ if [ "$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].
 	/etc/init.d/unifi-openwrt reload
 elif [ $new = 1 ]; then
 	# A running watcher is the old file (after an upgrade procd has started it
-	# before this sync). Ended, procd starts it again 5 s later from the new one.
+	# before this sync). Ended, procd starts it again 1 s later from the new one.
 	pid=$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.pid')
 	case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true ;; esac
 fi

@@ -961,8 +961,10 @@ The daemon writes `/etc/unifi-openwrt/mesh.conf` (mode 600: SSID,
 passphrase, 5 GHz radio, accepted parents) and `mesh.sh`. procd runs
 `mesh.sh` as its own instance, so it keeps working if the daemon stops.
 
-**A cable and the wireless uplink are never in the bridge together.** That
-would loop the network when both lead to it. While `wireless.unifi_mesh` is
+**The rule: The watcher never puts a cable with link and the wireless uplink
+into the bridge together.** That would loop the network when both lead to it.
+A network reload or a watcher that is not running can still do so, for the
+times listed below. While `wireless.unifi_mesh` is
 in the config, every wired port of `br-lan` is held, which means taken out of
 the bridge, with link or without. A cable plugged in later is out already.
 The ports go back in only after the uplink is gone.
@@ -1034,33 +1036,64 @@ The ports go back in only after the uplink is gone.
   30 s.
 - The uplink cannot be removed from the config (a full flash): It stays, as
   the one path, with the ports held. The log says so once, and the next try is
-  a minute later.
+  a minute later. When a cable with link is in the bridge all the same (the
+  port does not leave it, or the bridge filters VLANs) the station is set down
+  and stays down, and each pass sets it down again if a Wi-Fi reload has set
+  it up. A network reload between the hold of a pass and a failed try leaves the
+  station down as well, although the port is out again a pass later. It comes
+  back with a later try, after one to two minutes. On a bridge that filters
+  VLANs a cable that is plugged in and pulled again leaves the AP with no
+  uplink, until the config can be written, a Wi-Fi reload sets the station up,
+  or a cable has link.
 - At boot `/etc/init.d/unifi-openwrt-early` (START=19, before the network)
   removes an uplink that is still in the config, for example after a power
   cut. The network would bridge it next to the cable, and the watcher starts
   last. The price: An AP that needs the mesh joins again after each boot, with
   the 20 s (or 42 s) wait and one more Wi-Fi reload.
 
-The times both can still be bridged with a cable that has link:
+The times both can still be bridged with a cable that has link, counted in
+the test harness:
 
-- A network reload puts the held ports back into `br-lan`. The next pass
-  takes them out again, after 2 s at most (while the watcher waits for the
-  Wi-Fi to settle, 1 s).
+- A network reload puts the held ports back into `br-lan`, also in the middle
+  of a join. The next pass takes them out again, after 2 s at most (while the
+  watcher waits for the Wi-Fi to settle, 1 s). If a port then does not leave,
+  the same pass sets the station down.
+- The watcher starts with ports held and the station down, and sets it up once
+  the ports are out. A network reload between the two: Up to 1 s, within the 2 s
+  above.
 - When `br-lan` filters VLANs nothing is held, so a cable that gets link is
-  next to the uplink until the next pass, about 1 s, as in 0.5.2.
+  next to the uplink until the next pass, about 1 s, as in 0.5.2. A cable that
+  gets link while a join is being set up is next to it for as long as the Wi-Fi
+  reload that removes the uplink takes (4 s with a reload of 4 s), as in 0.5.2.
+  While the uplink cannot be removed from the config, each Wi-Fi reload sets
+  the station up next to the cable for 2 s at most.
+- The watcher is killed, and a network reload (or, on a bridge that filters
+  VLANs, a new cable) comes before procd has started it again: 1 s, plus the
+  start of the first pass. In 0.5.2 a cable plugged in at that time was next
+  to the uplink for 5 s. Without a reload the held ports stay out.
 - `SyncMesh` replaces `mesh.sh` (an upgrade) while the AP meshes without a
   cable: The old watcher puts the ports without link back and ends, and procd
-  starts the new one 5 s later. A cable plugged in during these 5 s, plus the
-  first pass, is next to the uplink. With a cable that has link the uplink is
-  removed before the watcher ends.
+  starts the new one 1 s later. A cable plugged in during this second is next
+  to the uplink for up to 1 s, plus the start of the first pass. This is
+  longer than in 0.5.2, which did not end the watcher and needed one pass at
+  most. With a cable that has link the uplink is removed before the watcher
+  ends.
 - After a service stop without a cable (below), a cable plugged in later is
   next to the uplink with no limit, until the service or the AP starts again.
   As in 0.5.2.
 - At boot only if the early script could not write the config: Until the
   watcher starts (START=99) and has made its first pass.
-
-There is no such time when a watcher is killed (the ports stay out), when it
-is stopped with a station that stays up (below), or while the Wi-Fi reloads.
+- After a service stop next to a cable, when the uplink could not be removed
+  from the config: The station is down and the ports are out, so the AP has no
+  uplink. A Wi-Fi reload that sets the station up and a network reload that puts
+  the ports back then bridge both with no limit, until the service or the AP
+  starts again. On a bridge that filters VLANs the ports are never out: The AP
+  stays on the cable, and one Wi-Fi reload is enough, as in 0.5.2. The next
+  start of the service sets the station up again at once if the ports are out.
+- After a service stop, when the station cannot be set down: `mesh.sh release`
+  gives up after 60 s, leaves the ports out and says so in the log. A network
+  reload after that bridges both with no limit, until the service or the AP
+  starts again, as nothing runs that could take the ports out.
 
 A watcher that is stopped (service stop, `mesh_uplink '0'`) next to a cable
 with link removes the wireless uplink and puts the cable back into the
@@ -1115,7 +1148,7 @@ sections put on the port are gone until the network is restarted (seen on
 OpenWrt 25.12.6). This is why nothing is held on such a bridge.
 
 `SyncMesh` ends a running watcher when it has written a new `mesh.sh`, and
-procd starts it again from the new file 5 s later.
+procd starts it again from the new file 1 s later.
 
 Measured on a Linksys E4200 v2 (`mwl8k`) behind a UniFi switch, with the
 switch port switched off and on, and moved to an empty VLAN and back, with an
