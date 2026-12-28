@@ -3,13 +3,20 @@
 package main
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/ftrelay"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
+	"github.com/antoniocosta/unifi-openwrt/internal/unifiapi"
 )
 
 type neighborRecorder struct{ list []openwrt.Neighbor }
@@ -47,6 +54,13 @@ func TestRoamingPolicySources(t *testing.T) {
 	if len(ap.list) != 1 || ap.list[0].Channel != 36 || !psk["example"] || sae["example"] {
 		t.Fatal("configured peer settings lost")
 	}
+	write("roaming_peers.json", `[{"bssid":"02:00:00:00:00:03"},{"ssid":"example","bssid":"02:00:00:00:00:02","akms":["PSK"]}]`)
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	if len(loadRoamingPeers(dir)) != 1 || strings.Count(logged.String(), "roaming_peers.json: Skipping entry 1: No ssid") != 1 {
+		t.Fatalf("one bad entry: %s", &logged)
+	}
 	write("roaming_peers.json", "[")
 	if loadRoamingPeers(dir) != nil {
 		t.Fatal("accepted invalid peer settings")
@@ -63,5 +77,59 @@ func TestLiveFTBSS(t *testing.T) {
 	})
 	if len(got) != 1 || got[0].BSSID != ftrelay.MAC(actual) || got[0].Iface != "phy0-ap1" || got[0].Bridge != "br-lan" {
 		t.Fatal("relay did not follow the live BSS")
+	}
+}
+
+// After every later sync, not before it, the relay looks at hostapd's
+// sockets again.
+func TestResyncFollowsReload(t *testing.T) {
+	oldScans, oldRelay, oldServing := scans, ftRelay, ftServing
+	defer func() { scans, ftRelay, ftServing = oldScans, oldRelay, oldServing }()
+	scans = &scanner{lastRRM: time.Now()}
+	ftRelay, ftServing = &ftrelay.Relay{}, "before the reload"
+	ap := openwrt.NewClient(openwrt.Target{Addr: "local"})
+	var logged strings.Builder
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	resyncAP(ap, filepath.Join(t.TempDir(), "system_cfg.txt"), false, nil, unifiapi.Health{}, "", nil)
+	if ftServing == "before the reload" {
+		t.Error("the relay did not look at hostapd again")
+	}
+	// syncAP finds no system_cfg, syncFT no WLAN: One line each.
+	synced, looked := strings.Index(logged.String(), "plan: "), strings.Index(logged.String(), "FT: no WLAN")
+	if synced < 0 || looked < synced {
+		t.Errorf("the relay looked before the Wi-Fi was synced:\n%s", &logged)
+	}
+	if !scans.lastRRM.IsZero() {
+		t.Error("the neighbour lists are not due")
+	}
+}
+
+// main cannot run in a test. Check that its loop syncs only with resyncAP,
+// for a new configuration and for an automatic channel.
+func TestMainLoopResyncs(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := map[string]int{}
+	for _, d := range f.Decls {
+		if m, ok := d.(*ast.FuncDecl); ok && m.Name.Name == "main" {
+			for _, s := range m.Body.List {
+				if loop, ok := s.(*ast.ForStmt); ok {
+					ast.Inspect(loop, func(n ast.Node) bool {
+						if c, ok := n.(*ast.CallExpr); ok {
+							if id, ok := c.Fun.(*ast.Ident); ok {
+								calls[id.Name]++
+							}
+						}
+						return true
+					})
+				}
+			}
+		}
+	}
+	if calls["resyncAP"] != 2 || calls["syncAP"] != 0 {
+		t.Errorf("the main loop calls resyncAP %d times and syncAP %d times, want 2 and 0", calls["resyncAP"], calls["syncAP"])
 	}
 }

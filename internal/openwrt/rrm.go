@@ -133,11 +133,73 @@ func sameNR(a, b [][]string) bool {
 
 // RoamingPeers is local configuration. A BSSID inferred from a beacon or
 // matched to a LAN address is suitable for telemetry only.
-type RoamingPeers []struct {
+type RoamingPeers []RoamingPeer
+
+type RoamingPeer struct {
 	SSID  string
 	BSSID string
 	Freq  int
 	AKMs  []string
+}
+
+// ParseRoamingPeers reads the JSON array of roaming_peers.json. An entry
+// without an SSID or with unusable akms is skipped. One with a bad BSSID or
+// frequency still limits fast roaming but is no neighbour. notes tells both.
+func ParseRoamingPeers(b []byte) (peers RoamingPeers, notes []string, err error) {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil, nil, err
+	}
+	for i, e := range entries {
+		var raw struct{ SSID, BSSID, Freq, AKMs json.RawMessage }
+		var p RoamingPeer
+		if json.Unmarshal(e, &raw) != nil || json.Unmarshal(raw.SSID, &p.SSID) != nil || p.SSID == "" {
+			notes = append(notes, fmt.Sprintf("Skipping entry %d: No ssid", i+1))
+			continue
+		}
+		if raw.AKMs != nil && json.Unmarshal(raw.AKMs, &p.AKMs) != nil {
+			notes = append(notes, fmt.Sprintf("Skipping entry %d: Bad akms %s", i+1, raw.AKMs))
+			continue
+		}
+		for j, a := range p.AKMs {
+			p.AKMs[j] = akmName(a)
+		}
+		if json.Unmarshal(raw.BSSID, &p.BSSID) != nil || !stationMAC(p.BSSID) {
+			notes = append(notes, fmt.Sprintf("Entry %d is no neighbour: Bad or missing bssid %s", i+1, raw.BSSID))
+			p.BSSID = ""
+		}
+		// Without a freq there is no neighbour entry either, by choice.
+		if raw.Freq != nil && (json.Unmarshal(raw.Freq, &p.Freq) != nil || p.Freq != 0 && !primaryFreq(p.Freq)) {
+			notes = append(notes, fmt.Sprintf("Entry %d is no neighbour: Bad freq %s", i+1, raw.Freq))
+			p.Freq = 0
+		}
+		peers = append(peers, p)
+	}
+	return peers, notes, nil
+}
+
+func stationMAC(s string) bool {
+	mac, err := net.ParseMAC(s)
+	return err == nil && len(mac) == 6 && mac[0]&1 == 0
+}
+
+// akmName accepts hostapd's names (WPA-PSK, FT-PSK, FT-SAE) next to iw's
+// (PSK, FT/PSK, FT/SAE). SAE is the same in both.
+func akmName(a string) string {
+	a = strings.ToUpper(strings.TrimSpace(a))
+	if a == "WPA-PSK" {
+		return "PSK"
+	}
+	if rest, ok := strings.CutPrefix(a, "FT-"); ok {
+		return "FT/" + rest
+	}
+	return a
+}
+
+// primaryFreq: MHz of a channel that a neighbour report can name.
+func primaryFreq(freq int) bool {
+	ch := freqChannel(freq)
+	return ch != 0 && channelFreq(ch, freq) == freq && opClass(freq, ch) != 0
 }
 
 func (peers RoamingPeers) Neighbors(s *Snapshot, ssid, iface string) []Neighbor {

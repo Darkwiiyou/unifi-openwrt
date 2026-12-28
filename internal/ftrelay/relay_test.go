@@ -314,7 +314,10 @@ func TestRoamAssociationOrder(t *testing.T) {
 	}{
 		{"same second", "phy0-ap0", -500 * time.Millisecond, 0},
 		{"earlier", "phy0-ap0", 0, -time.Second},
-		{"future", "phy0-ap0", -time.Second, time.Second},
+		// Further ahead than any clock the daemon accepts. A stamp only a
+		// little ahead is a genuine move from an AP whose clock is fast.
+		{"future", "phy0-ap0", -time.Second, 32 * time.Second},
+		{"ahead, same second as the join", "phy0-ap0", 5 * time.Second, 5 * time.Second},
 		{"different bridge", "phy0-ap1", -time.Second, 0},
 		{"different domain", "phy0-ap2", -time.Second, 0},
 	} {
@@ -343,6 +346,15 @@ func TestRoamAssociationOrder(t *testing.T) {
 	r.roamed(r.local(b.Bridge), p, now)
 	if _, ok := r.seen[client]; ok {
 		t.Fatal("later move ignored")
+	}
+	r.joined(b.Iface, client, now.Add(-time.Second))
+	ahead, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now.Add(30 * time.Second)}).Bytes(b.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.roamed(r.local(b.Bridge), ahead, now)
+	if _, ok := r.seen[client]; ok {
+		t.Fatal("move from an AP whose clock is ahead within the tolerance ignored")
 	}
 	r.joined(b.Iface, client, now)
 	r.roamed(r.local(b.Bridge), p, now.Add(time.Second))
@@ -375,5 +387,49 @@ func TestRoamSharedDomain(t *testing.T) {
 				t.Errorf("client on %s, key from %s: present=%t", b.Iface, from.Iface, here)
 			}
 		}
+	}
+}
+
+// A copy of an announcement stamped ahead does not drop a client that came
+// back, and a later genuine move still does.
+func TestRoamReplay(t *testing.T) {
+	r, _ := testRelay(t)
+	b := r.bss[0]
+	now := time.Unix(1800000000, 0)
+	client, peer := MAC{2, 0, 0, 0, 0, 1}, MAC{2, 0, 0, 0, 0, 2}
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+	move := func(stamp, heard int) {
+		t.Helper()
+		p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: at(stamp)}).Bytes(b.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.roamed(r.local(b.Bridge), p, at(heard))
+	}
+	here := func() bool { _, ok := r.seen[client]; return ok }
+	r.joined(b.Iface, client, at(-10))
+	if move(20, 0); here() {
+		t.Fatal("move ignored")
+	}
+	r.joined(b.Iface, client, at(5))
+	if move(20, 6); !here() {
+		t.Fatal("a copy dropped the client")
+	}
+	if move(30, 10); here() {
+		t.Fatal("the next move was ignored")
+	}
+	// A move to an AP whose clock is behind that of the last one.
+	r.joined(b.Iface, client, at(11))
+	if move(15, 15); here() {
+		t.Fatal("a move with a lower stamp was ignored")
+	}
+	r.joined(b.Iface, client, at(100))
+	if move(101, 101); len(r.dropped) != 1 || r.dropped[client] != at(101).Unix() {
+		t.Errorf("remembered: %v", r.dropped)
+	}
+	r.joined(b.Iface, peer, at(190))
+	client = peer
+	if move(200, 200); len(r.dropped) != 1 {
+		t.Errorf("announcements past their age remembered: %v", r.dropped)
 	}
 }

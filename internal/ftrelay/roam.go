@@ -17,6 +17,11 @@ var RoamGroup = MAC{0x01, 0x80, 0xc2, 0x00, 0x00, 0x1c}
 // clocks must be right.
 const RoamMaxAge = 60 * time.Second
 
+// RoamMaxAhead is how far in the future an announcement may be stamped. The
+// daemon leaves the AP's clock alone up to this far from the controller's
+// (openwrt.ClockTolerance), so a genuine move can look this early.
+const RoamMaxAhead = 30 * time.Second
+
 // A UniFi AP broadcasts a roam announcement whenever a client associates,
 // and the AP the client left drops it at once instead of keeping it until
 // its own timers expire. The payload (64 bytes):

@@ -423,7 +423,7 @@ func main() {
 		if ap != nil && *apply && time.Since(acsChecked) >= time.Minute {
 			acsChecked = time.Now()
 			if checkACS(ap) {
-				syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+				resyncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
 			}
 		}
 		if ok && !ledStarted {
@@ -435,9 +435,8 @@ func main() {
 			}
 		}
 		if ap != nil && x.S.CfgVersion != cfgBefore {
-			syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+			resyncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
-			scans.rrmSoon()       // ... and its neighbour lists
 		}
 		if ap != nil {
 			ledUpdate(ap, x)
@@ -770,6 +769,16 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 		return
 	}
 	aclsSynced = true
+}
+
+// resyncAP is syncAP on a running daemon. A Wi-Fi reload replaces hostapd's
+// control sockets and drops its neighbour lists. The relay subscribes again
+// when syncAP is done (it waits 20 s or more for the Wi-Fi to come up), not
+// only at its next look.
+func resyncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
+	syncAP(ap, cfgPath, apply, api, base, informURL, blocked)
+	syncFT(ap)
+	scans.rrmSoon()
 }
 
 // syncAP plans the UCI changes the controller's system_cfg implies for the

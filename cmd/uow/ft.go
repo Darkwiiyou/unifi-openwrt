@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -124,12 +123,16 @@ func loadRoamingPeers(dir string) openwrt.RoamingPeers {
 		return nil
 	}
 	var peers openwrt.RoamingPeers
+	var notes []string
 	if err == nil {
-		err = json.Unmarshal(b, &peers)
+		peers, notes, err = openwrt.ParseRoamingPeers(b)
 	}
 	if err != nil {
 		log.Printf("ignoring roaming_peers.json: %v", err)
 		return nil
+	}
+	for _, n := range notes {
+		log.Printf("roaming_peers.json: %s", n)
 	}
 	return peers
 }

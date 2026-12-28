@@ -1216,6 +1216,11 @@ state directory and restart the daemon. For example,
 
 Use independently verified settings. Omit `freq` (primary MHz) for a peer
 without a fixed channel, or omit `akms` to leave fast roaming unchanged.
+Key types can have the names of `iw` (`PSK`, `FT/PSK`) or of hostapd
+(`WPA-PSK`, `FT-PSK`). An entry without an SSID or with unusable `akms` is
+skipped. An entry with a bad or missing BSSID or a bad frequency (6 GHz is
+not supported) still limits fast roaming but is not listed as a neighbour.
+The log says so for each, and the other entries count.
 Without this file only local radios are listed and no peer limits apply.
 
 ## 802.11r: Fast roaming with UniFi APs
@@ -1336,7 +1341,13 @@ datagram socket for each subscription. OpenWrt can renumber a BSS without
 renaming its control socket or changing the address on the air. The relay
 matches the live interface address against the BSSID from `GET_CONFIG`
 on the socket before subscribing and keeps the current interface name for
-station events. System log messages cannot trigger
+station events. After subscribing it lists the clients that are already on
+the BSS (`STA-FIRST`, `STA-NEXT`) with their join time (`connected_time`)
+and records them. After a reload of its own the daemon subscribes when the
+Wi-Fi is up again, 20 seconds later or more. Clients that came back before
+that are known here but were not announced, so the AP they left may keep a
+stale entry until its own timers remove it.
+System log messages cannot trigger
 announcements. The relay tracks up to 2,048 associations and clears the
 BSS's entries on teardown. When hostapd replaces its control socket or
 the WLAN key changes, the next sync opens a fresh subscription. If
@@ -1344,8 +1355,12 @@ several keys share a mobility domain, the relay tries each distinct key
 on that bridge at most once. A roam only removes an association on the
 same bridge, mobility domain and key if the wrapped timestamp is strictly
 newer than the local join. Announcements have one-second resolution.
-An ambiguous same-second move, a future timestamp or a message more
-than 60 seconds old leaves cleanup to hostapd. Keep AP clocks synchronized.
+An ambiguous same-second move, a timestamp more than 30 seconds ahead or a
+message more than 60 seconds old leaves cleanup to hostapd. The 30 seconds
+are what the daemon tolerates between the AP's clock and the controller's
+(see the time row in [Mapping](#mapping)). Keep AP clocks synchronized.
+The announcement that last dropped a client cannot drop it again, so a copy
+of one stamped ahead does no harm to a client that came back.
 The sender field alone cannot establish the order of two associations.
 
 ### Tested

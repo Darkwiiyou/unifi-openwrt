@@ -52,11 +52,15 @@ type Relay struct {
 	// HostapdDir contains the per-BSS control sockets for station events.
 	HostapdDir string
 
+	syncing  sync.Mutex // one Sync or Close at a time, taken before mu
 	mu       sync.Mutex
 	links    map[string]*link // by bridge
 	bss      []BSS
 	seen     map[MAC]arrival // clients that joined here
 	monitors map[string]*stationMonitor
+	dropped  map[MAC]int64 // the announcement (its time) that last dropped a client
+
+	walkTime time.Duration // for tests, 0: walkTimeout
 
 	logMu sync.Mutex
 	once  map[string]time.Time // bounded cache of log lines said once in a while
@@ -149,6 +153,14 @@ func (r *Relay) logOnceAt(now time.Time, key, format string, a ...any) {
 // reload removes foreign bridge ports), and closes what is no longer used.
 // Call it at start, after every Wi-Fi change, and every now and then.
 func (r *Relay) Sync(bss []BSS) error {
+	r.syncing.Lock()
+	defer r.syncing.Unlock()
+	err := r.syncLinks(bss)
+	r.syncMonitors()
+	return err
+}
+
+func (r *Relay) syncLinks(bss []BSS) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.links == nil {
@@ -190,7 +202,6 @@ func (r *Relay) Sync(bss []BSS) error {
 			r.bss = append(r.bss, b)
 		}
 	}
-	r.syncMonitors()
 	return firstErr
 }
 
@@ -203,6 +214,8 @@ func (r *Relay) Serving() []BSS {
 
 // Close takes everything down.
 func (r *Relay) Close() {
+	r.syncing.Lock()
+	defer r.syncing.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for name, l := range r.links {
@@ -210,7 +223,9 @@ func (r *Relay) Close() {
 		delete(r.links, name)
 	}
 	r.bss = nil
-	r.syncMonitors()
+	for _, m := range r.monitors {
+		r.stopMonitor(m)
+	}
 	clear(r.seen)
 }
 
@@ -515,8 +530,14 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 		if err != nil {
 			continue
 		}
-		if d := now.Sub(ro.Time); d > RoamMaxAge || d < 0 {
+		if d := now.Sub(ro.Time); d > RoamMaxAge || d < -RoamMaxAhead {
 			r.logOnce("roamclock", "ROAM: announcement from %s ignored: its time differs from this AP's clock by %s", sender, d.Round(time.Second))
+			return
+		}
+		// The announcement that last dropped a client cannot drop it again:
+		// A copy of one stamped ahead could otherwise drop a client that has
+		// come back since. A lower stamp counts, as clocks differ.
+		if t, ok := r.dropped[ro.Client]; ok && t == ro.Time.Unix() {
 			return
 		}
 		a, here := r.seen[ro.Client]
@@ -539,6 +560,15 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 			return
 		}
 		delete(r.seen, ro.Client)
+		if r.dropped == nil {
+			r.dropped = map[MAC]int64{}
+		}
+		for mac, t := range r.dropped {
+			if now.Sub(time.Unix(t, 0)) > RoamMaxAge {
+				delete(r.dropped, mac) // the age check refuses it by now
+			}
+		}
+		r.dropped[ro.Client] = ro.Time.Unix()
 		r.logf("ROAM: %s moved to %s: dropped from %s", ro.Client, sender, a.iface)
 		if r.Kick != nil {
 			go r.Kick(a.iface, ro.Client)
@@ -550,6 +580,21 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 	}
 }
 
+// record bounds memory even when disconnect events go missing. Caller
+// holds r.mu.
+func (r *Relay) record(client MAC, a arrival) {
+	if _, known := r.seen[client]; !known && len(r.seen) >= maxAssociations {
+		var oldest MAC
+		for mac, a := range r.seen {
+			if oldest == (MAC{}) || a.at.Before(r.seen[oldest].at) {
+				oldest = mac
+			}
+		}
+		delete(r.seen, oldest)
+	}
+	r.seen[client] = a
+}
+
 // joined records a hostapd authorization and tells the UniFi APs so the one
 // the client left drops it. Caller holds r.mu.
 func (r *Relay) joined(iface string, client MAC, now time.Time) {
@@ -557,17 +602,7 @@ func (r *Relay) joined(iface string, client MAC, now time.Time) {
 		if b.Iface != iface {
 			continue
 		}
-		// Bound memory even when disconnect events go missing.
-		if _, known := r.seen[client]; !known && len(r.seen) >= maxAssociations {
-			var oldest MAC
-			for mac, a := range r.seen {
-				if oldest == (MAC{}) || a.at.Before(r.seen[oldest].at) {
-					oldest = mac
-				}
-			}
-			delete(r.seen, oldest)
-		}
-		r.seen[client] = arrival{iface: iface, at: now}
+		r.record(client, arrival{iface: iface, at: now})
 		l := r.links[b.Bridge]
 		if l == nil || len(b.Key) != 16 {
 			return

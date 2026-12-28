@@ -4,7 +4,9 @@ package ftrelay
 
 import (
 	"encoding/hex"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ParseHostapd reads hostapd's running configuration files (their text, one
@@ -72,4 +74,27 @@ func parseEvent(line string) (client MAC, joined, ok bool) {
 		return MAC{}, false, false
 	}
 	return m, event == "AP-STA-CONNECTED", true
+}
+
+// parseStation reads a reply to STA-FIRST or STA-NEXT: The address on the
+// first line, then name=value lines. Without a usable connected_time the
+// client counts as joined now.
+func parseStation(reply string, now time.Time) (client MAC, since time.Time, authorized, ok bool) {
+	addr, rest, _ := strings.Cut(reply, "\n")
+	client, err := ParseMAC(addr)
+	if err != nil || client == (MAC{}) || client[0]&1 != 0 {
+		return MAC{}, time.Time{}, false, false
+	}
+	since = now
+	for _, line := range strings.Split(rest, "\n") {
+		switch k, v, _ := strings.Cut(line, "="); k {
+		case "flags":
+			authorized = strings.Contains(v, "[AUTHORIZED]")
+		case "connected_time":
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				since = now.Add(-time.Duration(n) * time.Second)
+			}
+		}
+	}
+	return client, since, authorized, true
 }

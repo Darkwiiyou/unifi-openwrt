@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -150,5 +151,46 @@ func TestConfiguredFTLimits(t *testing.T) {
 	psk, sae := peers.FTLimits()
 	if len(psk) != 1 || !psk["one"] || len(sae) != 1 || !sae["two"] {
 		t.Fatalf("PSK %v, SAE %v", psk, sae)
+	}
+}
+
+func TestParseRoamingPeers(t *testing.T) {
+	s := &Snapshot{Radios: []Radio{{VAPs: []Radio{{BSSID: "02:00:00:00:00:01"}}}}}
+	for _, c := range []struct {
+		name, entry         string
+		peers, notes        int
+		neighbour, psk, sae bool // listed, FT-PSK and FT-SAE withheld
+	}{
+		{"as in the docs", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK","SAE","FT/SAE"]}`, 1, 0, true, true, false},
+		{"hostapd names", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["WPA-PSK","FT-PSK","SAE","FT-SAE"]}`, 1, 0, true, false, false},
+		{"hostapd names, no FT", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["WPA-PSK","sae"]}`, 1, 0, true, true, true},
+		{"no freq", `{"ssid":"x","bssid":"02:00:00:00:00:02","akms":["PSK"]}`, 1, 0, false, true, false},
+		{"no akms", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180}`, 1, 0, true, false, false},
+		{"bad freq", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5181,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"6 GHz", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5975,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"freq as text", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":"5180","akms":["PSK"]}`, 1, 1, false, true, false},
+		{"no bssid", `{"ssid":"x","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"bad bssid", `{"ssid":"x","bssid":"junk","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"multicast bssid", `{"ssid":"x","bssid":"03:00:00:00:00:02","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"no ssid", `{"bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK"]}`, 0, 1, false, false, false},
+		{"akms as text", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":"PSK"}`, 0, 1, false, false, false},
+		{"null", `null`, 0, 1, false, false, false},
+	} {
+		// a good entry after it always counts
+		peers, notes, err := ParseRoamingPeers([]byte("[" + c.entry + `,{"ssid":"good","bssid":"02:00:00:00:00:09","akms":["PSK"]}]`))
+		if err != nil || len(peers) != c.peers+1 || len(notes) != c.notes {
+			t.Errorf("%s: %+v, notes %q, %v", c.name, peers, notes, err)
+			continue
+		}
+		psk, sae := peers.FTLimits()
+		if nb := peers.Neighbors(s, "x", "phy0-ap0"); (len(nb) == 1) != c.neighbour || psk["x"] != c.psk || sae["x"] != c.sae || !psk["good"] {
+			t.Errorf("%s: neighbours %+v, PSK %v, SAE %v", c.name, nb, psk, sae)
+		}
+		if strings.HasPrefix(c.name, "multicast") && peers[0].BSSID != "" {
+			t.Errorf("%s: kept %s", c.name, peers[0].BSSID)
+		}
+	}
+	if _, _, err := ParseRoamingPeers([]byte("[")); err == nil {
+		t.Error("broken JSON accepted")
 	}
 }

@@ -88,11 +88,34 @@ func stationBSSID(c *net.UnixConn, deadline time.Time) (MAC, bool) {
 }
 
 // syncMonitors follows BSS changes and replacement sockets after a reload.
-// A failed subscription is retried at the next Sync. Caller holds r.mu.
+// A failed subscription is retried at the next Sync. Caller holds
+// r.syncing, which keeps r.bss as it is, and not r.mu: A silent socket must
+// not hold up the key exchange.
 func (r *Relay) syncMonitors() {
 	if r.HostapdDir == "" {
 		return
 	}
+	want := r.staleMonitors()
+	if len(want) == 0 {
+		return
+	}
+	found := r.probeStations(want)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.monitors == nil {
+		r.monitors = make(map[string]*stationMonitor)
+	}
+	for _, m := range found {
+		r.monitors[m.bss.Iface] = m
+		go r.readStations(m)
+	}
+}
+
+// staleMonitors ends the subscriptions that no longer match and returns
+// the BSSes without one.
+func (r *Relay) staleMonitors() map[string]BSS {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	want := make(map[string]BSS)
 	for _, b := range r.bss {
 		want[b.Iface] = b
@@ -108,12 +131,13 @@ func (r *Relay) syncMonitors() {
 		}
 		r.stopMonitor(m)
 	}
-	if len(want) == 0 {
-		return
-	}
+	return want
+}
 
+// probeStations connects to the control socket of each wanted BSS.
+func (r *Relay) probeStations(want map[string]BSS) (found []*stationMonitor) {
 	// Probe the expected names first. Check each socket at most once and
-	// bound the total wait while the relay lock is held.
+	// bound the total wait: The daemon's main loop waits for it.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	tried := make(map[string]bool)
 	probe := func(name string) {
@@ -139,13 +163,8 @@ func (r *Relay) syncMonitors() {
 				if b.BSSID != id {
 					continue
 				}
-				m := &stationMonitor{bss: b, socket: socket, conn: conn}
-				if r.monitors == nil {
-					r.monitors = make(map[string]*stationMonitor)
-				}
-				r.monitors[iface] = m
+				found = append(found, &stationMonitor{bss: b, socket: socket, conn: conn})
 				delete(want, iface)
-				go r.readStations(m)
 				return
 			}
 		}
@@ -168,6 +187,7 @@ func (r *Relay) syncMonitors() {
 	for iface := range want {
 		r.logOnce("station "+iface, "ROAM: cannot monitor %s: no matching hostapd control socket", iface)
 	}
+	return found
 }
 
 func dialStationSocket(path string) (*net.UnixConn, error) {
@@ -194,9 +214,93 @@ func attachStations(c *net.UnixConn) error {
 	return c.SetDeadline(time.Time{})
 }
 
+// walkTimeout bounds the reading of the station list. Events wait for its end.
+const walkTimeout = 5 * time.Second
+
+// stationEvent is an event that arrived while the station list was read.
+type stationEvent struct {
+	client MAC
+	joined bool
+	at     time.Time
+}
+
+// listStations asks an attached socket which clients are on the BSS and
+// since when. Events share the socket with the replies: They are returned
+// in order, to be handled after the list.
+func listStations(c *net.UnixConn, limit time.Duration) (list map[MAC]time.Time, events []stationEvent, err error) {
+	if err := c.SetDeadline(time.Now().Add(limit)); err != nil {
+		return nil, nil, err
+	}
+	defer c.SetDeadline(time.Time{})
+	buf := make([]byte, 4097)
+	ask := func(cmd string) (string, error) {
+		if _, err := c.Write([]byte(cmd)); err != nil {
+			return "", err
+		}
+		for {
+			n, err := c.Read(buf)
+			if err != nil {
+				return "", err
+			}
+			if n == 0 || buf[0] != '<' {
+				return string(buf[:n]), nil
+			}
+			if client, joined, ok := parseEvent(string(buf[:n])); ok {
+				events = append(events, stationEvent{client, joined, time.Now()})
+			}
+		}
+	}
+	// A client that leaves between two requests breaks the walk (FAIL).
+	for try := 0; try < 3; try++ {
+		list = make(map[MAC]time.Time)
+		walked := make(map[MAC]bool)
+		cmd := "STA-FIRST"
+		for {
+			reply, err := ask(cmd)
+			if err != nil {
+				return list, events, err
+			}
+			if reply == "" {
+				return list, events, nil // the end of the list
+			}
+			if reply == "FAIL\n" {
+				break
+			}
+			client, since, authorized, ok := parseStation(reply, time.Now())
+			if !ok {
+				return list, events, errors.New("hostapd does not list its stations")
+			}
+			if walked[client] || len(walked) >= maxAssociations {
+				return list, events, nil
+			}
+			walked[client] = true
+			if authorized {
+				list[client] = since
+			}
+			cmd = "STA-NEXT " + client.String()
+		}
+	}
+	return list, events, errors.New("the station list keeps changing")
+}
+
+// seedStations records clients that joined before the subscription. They are
+// not announced: One may have moved on to another AP since, and a late
+// announcement could make that AP drop it. Caller holds r.mu.
+func (r *Relay) seedStations(iface string, list map[MAC]time.Time) {
+	for client, since := range list {
+		if a, known := r.seen[client]; !known || a.at.Before(since) {
+			r.record(client, arrival{iface: iface, at: since})
+		}
+	}
+}
+
+// detachStations makes one attempt that neither waits nor depends on a
+// timer. If hostapd's queue is full the DETACH is lost, and hostapd drops
+// the subscriber itself when it cannot reach the closed socket.
 func detachStations(c *net.UnixConn) {
-	c.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-	c.Write([]byte("DETACH"))
+	if raw, err := c.SyscallConn(); err == nil {
+		raw.Control(func(fd uintptr) { syscall.Write(int(fd), []byte("DETACH")) })
+	}
 	c.Close()
 }
 
@@ -211,9 +315,40 @@ func (r *Relay) stopMonitor(m *stationMonitor) {
 	}
 }
 
+// Caller holds r.mu.
+func (r *Relay) stationEvent(iface string, e stationEvent) {
+	if e.joined {
+		r.joined(iface, e.client, e.at)
+	} else if r.seen[e.client].iface == iface {
+		delete(r.seen, e.client)
+	}
+}
+
 func (r *Relay) readStations(m *stationMonitor) {
 	iface := m.bss.Iface
 	err := attachStations(m.conn)
+	if err == nil {
+		// Subscribe first, then list: A client that joins in between is
+		// in the list, in the events or in both, never in neither.
+		limit := r.walkTime
+		if limit == 0 {
+			limit = walkTimeout
+		}
+		list, events, listErr := listStations(m.conn, limit)
+		r.mu.Lock()
+		if r.monitors[iface] != m {
+			r.mu.Unlock()
+			return
+		}
+		r.seedStations(iface, list)
+		for _, e := range events {
+			r.stationEvent(iface, e)
+		}
+		r.mu.Unlock()
+		if listErr != nil {
+			r.logOnce("stations "+iface, "ROAM: Clients already on %s may be missed (%v)", iface, listErr)
+		}
+	}
 	var buf [2049]byte
 	for err == nil {
 		var n int
@@ -230,11 +365,7 @@ func (r *Relay) readStations(m *stationMonitor) {
 			r.mu.Unlock()
 			return
 		}
-		if joined {
-			r.joined(iface, client, time.Now())
-		} else if r.seen[client].iface == iface {
-			delete(r.seen, client)
-		}
+		r.stationEvent(iface, stationEvent{client, joined, time.Now()})
 		r.mu.Unlock()
 	}
 	r.mu.Lock()
