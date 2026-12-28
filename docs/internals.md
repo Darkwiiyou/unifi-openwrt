@@ -409,6 +409,11 @@ The translator disables AP interfaces the controller no longer lists and
 keeps their UCI sections. When a WLAN is renamed and keeps the same radio
 and `wireless.N` index, the translator reuses its `unifi_<radio>_<N>`
 section. Cleanup skips that section even though it still has the old SSID.
+When another wanted WLAN already has that section (the controller renumbers
+its WLANs after one is deleted), the new WLAN gets `unifi_<radio>_<N>x2`
+(then `x3` and so on). Of two WLANs with one SSID on one radio only one is
+set up: An enabled one, then one with supported security, then one with a
+password, then the lower index.
 
 **Automatic channel that hostapd cannot choose.** `channel 'auto'` leaves
 the choice to hostapd (ACS). On `mwl8k` (Linksys E4200 v2) hostapd chose
@@ -446,7 +451,7 @@ A requested feature the AP lacks is left off and noted ("clamped").
 |---|---|
 | `radio.N.channel`, `ieee_mode` (`11nght20`, `11naht40`, `11acvht80`, ...), `txpower_mode` (`auto`/`high`/`medium`/`low`/`custom`), `txpower` (`auto` or dBm, used only with `custom` or when no mode is sent), `countrycode` | `wifi-device` `channel`, `htmode`, `txpower` (deleted for `auto`/`high` = the country's maximum; `medium` = maximum - 6 dB, `low` = maximum - 12 dB, never below the radio's minimum or 1; Ubiquiti does not publish its exact values, so these are an approximation within the range genuine APs use; with an unknown maximum the radio stays at maximum and a note is logged), `country`. With `channel` `auto` on 2.4 GHz the `wifi-device` also gets `channels` `1 6 11`, as a UniFi AP chooses (hostapd left alone also takes 12 and 13 where the country allows them); a channel from the controller removes the list. Each reported radio maps to its own `wifi-device` (from `ubus call network.wireless status`), so two radios of one band (5 GHz low and high) stay apart; without that status a band maps to its first `wifi-device`. Never by phy number (phys can renumber after a reboot) |
 | `radio.outdoor=enabled` | `country3 0x4f` + `ieee80211d 1` (the Country IE environment byte; channel rules stay the country's) |
-| `wireless.N` + `aaa.N` (one per radio x WLAN) | a `wifi-iface` per radio: `ssid`, `hidden`, `isolate` (`l2_isolation`), `uapsd`, `dtim_period`, `disabled`, `network`. Matched to an existing interface by SSID and radio, else created as `unifi_<radio>_<N>` |
+| `wireless.N` + `aaa.N` (one per radio x WLAN) | a `wifi-iface` per radio: `ssid`, `hidden`, `isolate` (`l2_isolation`), `uapsd`, `dtim_period`, `disabled`, `network`. Matched to an existing interface by SSID and radio, else created as `unifi_<radio>_<N>` (`x2`, `x3`, ... added when another WLAN has that section) |
 | `aaa.N.wpa`, `wpa.key.N.mgmt`, `wpa3.support`, `wpa3.transition`, `pmf.*` | `encryption` (`psk2+ccmp`, `sae`, `sae-mixed`, ...), `ieee80211w`, `key`. A WPA2/WPA3 WLAN arrives as `mgmt=SAE` plus `wpa3.transition=enabled` |
 | key management | `hostapd_bss_options wpa_key_mgmt=SAE WPA-PSK` (+ `FT-SAE FT-PSK` with 802.11r). OpenWrt adds `WPA-PSK-SHA256` whenever PMF is optional; a UAP does not, and some older Apple clients skip a BSS that offers it. The shell Wi-Fi scripts (OpenWrt up to 24.10) cut such an entry at every space, and hostapd then refuses the radio's config: There an entry of more than one word is not written, and OpenWrt's own list stays |
 | `aaa.N.ft.status`, `11k.status`, `bss_transition` | `ieee80211r`, `ieee80211k`, `bss_transition` (if the probe allows). `11k.status` follows the WLAN's `rrm_enabled`, which the controller's UI does not offer: `-force-11k` (UCI `force_11k`) sets `ieee80211k 1` on every WLAN anyway |

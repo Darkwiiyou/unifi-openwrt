@@ -559,24 +559,12 @@ func pct(a, b int64) int {
 // InfoFromCfg reads WLAN ids and VAP device names from a system_cfg text.
 func InfoFromCfg(systemCfg string) CfgInfo {
 	info := CfgInfo{IDs: WLANIDs(systemCfg), DevName: map[string]string{}, GuestVAP: map[string]bool{}}
-	f := map[string]map[string]string{}
-	for _, line := range strings.Split(systemCfg, "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		parts := strings.Split(k, ".")
-		if !ok || len(parts) != 3 || parts[0] != "wireless" {
-			continue
-		}
-		if f[parts[1]] == nil {
-			f[parts[1]] = map[string]string{}
-		}
-		f[parts[1]][parts[2]] = v
-	}
-	for _, w := range f {
-		if w["ssid"] != "" && w["parent"] != "" && w["devname"] != "" {
-			info.DevName[w["ssid"]+"|"+w["parent"]] = w["devname"]
-		}
-	}
 	cfg := translate.ParseCfg(systemCfg)
+	for k, n := range translate.WLANIndex(cfg) {
+		if d := cfg["wireless."+n+".devname"]; d != "" {
+			info.DevName[k] = d
+		}
+	}
 	for _, d := range translate.GuestPolicy(cfg).Devnames {
 		info.GuestVAP[d] = true
 	}

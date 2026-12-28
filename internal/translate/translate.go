@@ -268,14 +268,17 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 
 	// --- WLANs: aaa.N (security) + wireless.N (vap) per radio ---
 	type iface struct{ ssid, device string }
-	wanted := map[iface]bool{}
+	type wlan struct{ n, band, ssid, sec string }
+	var wlans []wlan
+	wanted := map[iface]int{} // -> index in wlans
+	held := map[string]bool{} // sections taken by a wanted WLAN
 	reused := map[string]bool{}
 	keepPrivate := map[string]bool{}
 	vlanNet, _ := vlanNetworks(cfg, f) // VAP devname -> network of its VLAN (vlan.go)
 	radioRates := map[string][]wlanRate{}
 	for _, n := range indices(cfg, "wireless") {
 		w, a := "wireless."+n+".", "aaa."+n+"."
-		if cfg[w+"usage"] == "uplink" || cfg[w+"vwire"] == "enabled" || cfg[w+"vport"] == "enabled" {
+		if meshVAP(cfg, w) {
 			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: mesh/uplink vap, not translated (serving mesh children is not supported; the wireless uplink is the mesh_uplink watcher)", n))
 			continue
 		}
@@ -297,7 +300,27 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		if ssid == "" {
 			ssid = cfg[a+"ssid"]
 		}
-		wanted[iface{ssid, sec}] = true
+		// One WLAN per SSID and radio: The rest of the daemon tells WLANs
+		// apart by these two.
+		wl := wlan{n, band, ssid, sec}
+		if i, dup := wanted[iface{ssid, sec}]; dup {
+			if preferWLAN(cfg, vlanNet, wlans[i].n, n) == n {
+				wl, wlans[i] = wlans[i], wl
+			}
+			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): same SSID and radio as wireless.%s, ignored", wl.n, ssid, sec, wlans[i].n))
+			continue
+		}
+		wanted[iface{ssid, sec}] = len(wlans)
+		wlans = append(wlans, wl)
+		if s := findIface(cur, sec, ssid); s != "" {
+			held[s] = true
+		}
+	}
+	// Every WLAN that already has a section is known now, so a new one can
+	// not take the section of another.
+	for _, wl := range wlans {
+		n, band, ssid, sec := wl.n, wl.band, wl.ssid, wl.sec
+		w, a := "wireless."+n+".", "aaa."+n+"."
 		ifs := findIface(cur, sec, ssid)
 		enc, note := encryption(cfg, a)
 		keys, problem := privateKeys(cfg, n, enc, vlanNet[cfg[w+"devname"]], f)
@@ -314,7 +337,16 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			continue
 		}
 		if ifs == "" {
-			ifs = fmt.Sprintf("unifi_%s_%s", sec, n)
+			// A WLAN's number can change between configs, so another WLAN
+			// may live in the section of this number. The names after it
+			// (unifi_radio0_2x2, x3, ...) are never the first choice of any
+			// WLAN.
+			base := fmt.Sprintf("unifi_%s_%s", sec, n)
+			ifs = base
+			for i := 2; held[ifs]; i++ {
+				ifs = fmt.Sprintf("%sx%d", base, i)
+			}
+			held[ifs] = true
 			if cur["wireless."+ifs] == "wifi-iface" {
 				// A rename can keep the same wireless.N. Cleanup below
 				// still sees the old SSID on the section we just chose.
@@ -478,9 +510,18 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		if cur[key+".mode"] != "ap" || reused[s] {
 			continue
 		}
-		if !wanted[iface{cur[key+".ssid"], cur[key+".device"]}] && cur[key+".disabled"] != "1" {
+		_, ok := wanted[iface{cur[key+".ssid"], cur[key+".device"]}]
+		why := "is not in the controller's config"
+		if ok && !held[s] {
+			if strings.HasPrefix(s, "unifi_") {
+				ok, why = false, "has the SSID and radio of another section"
+			} else if cur[key+".disabled"] != "1" {
+				r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) has the SSID of a managed WLAN on the same radio but is not managed: left as it is", s, cur[key+".ssid"]))
+			}
+		}
+		if !ok && cur[key+".disabled"] != "1" {
 			r.Ops = append(r.Ops, Op{Key: key + ".disabled", Value: "1", Old: cur[key+".disabled"]})
-			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) is not in the controller's config: would be disabled", s, cur[key+".ssid"]))
+			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) %s: would be disabled", s, cur[key+".ssid"], why))
 		}
 	}
 
