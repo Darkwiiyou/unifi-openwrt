@@ -86,7 +86,7 @@ func hasTaggedKey(keys []privateKey) bool {
 
 // Let netifd generate the per-BSS PSK file and attach AP/VLAN interfaces.
 // All changes travel in the same UCI batch as the WLAN and its bridges.
-func (r *Result) planPrivateKeys(cur UCI, iface string, keys []privateKey, keep map[string]bool) {
+func (r *Result) planStations(cur UCI, iface string, keys []privateKey, vids []string, keep map[string]bool) {
 	base := "wireless." + iface + "."
 	section := func(name, kind string, opts map[string]string) {
 		s := "wireless.uowppsk_" + iface + "_" + name
@@ -116,9 +116,12 @@ func (r *Result) planPrivateKeys(cur UCI, iface string, keys []privateKey, keep 
 		opts := map[string]string{"key": p.key}
 		if p.vid != "" {
 			opts["vid"] = p.vid
-			section("v"+p.vid, "wifi-vlan", map[string]string{"vid": p.vid, "name": "v" + p.vid, "network": "uow" + p.vid})
+			vids = append(vids, p.vid)
 		}
 		section("s"+p.index, "wifi-station", opts)
+	}
+	for _, vid := range vids {
+		section("v"+vid, "wifi-vlan", map[string]string{"vid": vid, "name": "v" + vid, "network": "uow" + vid})
 	}
 }
 
@@ -130,7 +133,7 @@ func removePrivateKeys(cur UCI, keep map[string]bool) []Op {
 		}
 		ops = append(ops, Op{Key: s, Del: true})
 		iface := cur[s+".iface"]
-		if iface != "" && !keep["wireless."+iface] && cur["wireless."+iface+".dynamic_vlan"] == "1" {
+		if iface != "" && !keep["wireless."+iface] && cur["wireless."+iface+".dynamic_vlan"] != "" {
 			ops = append(ops, Op{Key: "wireless." + iface + ".dynamic_vlan", Del: true})
 			keep["wireless."+iface] = true
 		}

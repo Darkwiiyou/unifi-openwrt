@@ -544,10 +544,11 @@ func wifiHealthWithFallback(out []byte, lookup func(ifname string) string) (ok, 
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// apVLANProbe prints "ap-vlan:<phy>" for every radio whose driver lists
-// AP/VLAN in iw phy.
+// apVLANProbe reports AP/VLAN and cipher support per physical radio.
 const apVLANProbe = `iw phy 2>/dev/null | awk '
   $1 == "Wiphy" { phy = $2 }
+  phy != "" && $1 == "*" && $2 == "CCMP-128" { print "ccmp:" phy }
+  phy != "" && $1 == "*" && $2 == "CMAC" { print "cmac:" phy }
   phy != "" && $1 == "*" && $2 == "AP/VLAN" && NF == 2 { print "ap-vlan:" phy }'`
 
 // featureScript prints the optional hostapd features this AP has. hostapd
@@ -562,6 +563,11 @@ const apVLANProbe = `iw phy 2>/dev/null | awk '
 // space. The ucode scripts (25.12) keep an entry whole. 25.12 still ships
 // the shell hostapd.sh, so the test is that mac80211.sh loads it.
 const featureScript = `b=$(readlink -f "$(command -v hostapd)"); [ -n "$b" ] || exit 0
+grep -qa auth_server_shared_secret "$b" && grep -qa acct_server_shared_secret "$b" && echo radius
+loader=/usr/share/ucode/wifi/iface.uc
+grep -qs 'netifd/hostapd\.sh' /lib/netifd/wireless/mac80211.sh && loader=/lib/netifd/hostapd.sh
+grep -qa WPA-EAP-SHA256 "$b" && grep -qs WPA-EAP-SHA256 "$loader" && grep -qs eap-eap2 "$loader" && echo eap256
+grep -qa dynamic_vlan "$b" && echo dynamic-vlan
 hostapd -v11r >/dev/null 2>&1 && echo 11r
 grep -q -a rrm_neighbor_report "$b" && echo 11k
 tr '\0' '\n' < "$b" | grep -qx bss_transition && echo 11v
@@ -581,11 +587,15 @@ func (cl *Client) Features() translate.Features {
 		has[l] = true
 	}
 	f := translate.Features{K: has["11k"], V: has["11v"], R: has["11r"], SplitBSSOptions: has["split-bss"],
-		RequiresPSKFile: has["requires-psk-file"]}
+		RADIUS: has["radius"], EAPSHA256: has["eap256"], DynamicVLAN: has["dynamic-vlan"],
+		CCMP: map[string]bool{}, CMAC: map[string]bool{}, RequiresPSKFile: has["requires-psk-file"]}
 	if snap, err := cl.Collect(); err == nil {
 		f.APVLAN = make(map[string]bool)
 		for i, radio := range snap.Radios {
-			f.APVLAN[fmt.Sprintf("wifi%d", i)] = radio.Phy != "" && has["ap-vlan:"+radio.Phy]
+			name := fmt.Sprintf("wifi%d", i)
+			f.CCMP[name] = radio.Phy != "" && has["ccmp:"+radio.Phy]
+			f.CMAC[name] = radio.Phy != "" && has["cmac:"+radio.Phy]
+			f.APVLAN[name] = radio.Phy != "" && has["ap-vlan:"+radio.Phy]
 		}
 		f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
 	}

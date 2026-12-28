@@ -611,9 +611,9 @@ func TestHostapdCtrlStateUnixgramAndFallback(t *testing.T) {
 }
 
 func TestAPVLANProbe(t *testing.T) {
-	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' 'Wiphy wl1' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
+	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' ' * CCMP-128 (00-0f-ac:4)' 'Wiphy wl1' ' * CMAC (00-0f-ac:6)' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
 `+apVLANProbe)
-	if out, err := c.CombinedOutput(); err != nil || string(out) != "ap-vlan:wl1\n" {
+	if out, err := c.CombinedOutput(); err != nil || string(out) != "ccmp:phy0\ncmac:wl1\nap-vlan:wl1\n" {
 		t.Fatalf("%s %v", out, err)
 	}
 }

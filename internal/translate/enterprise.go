@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package translate
+
+import (
+	"net/netip"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+// The long-form options override OpenWrt's short RADIUS aliases.
+// Refuse a conflict instead of sending credentials to a different server.
+func radiusConflict(cur UCI, iface string) bool {
+	k := "wireless." + iface + "."
+	switch cur[k+"eap_server"] {
+	case "", "0", "false", "off", "no":
+	default:
+		return true
+	}
+	for _, kind := range []string{"auth", "acct"} {
+		for _, suffix := range []string{"_server_addr", "_server_port", "_server_shared_secret"} {
+			if cur[k+kind+suffix] != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func enterpriseRequested(c Cfg, a string) bool {
+	for _, i := range indices(c, a+"wpa.key") {
+		if strings.Contains(c[a+"wpa.key."+i+".mgmt"], "EAP") {
+			return true
+		}
+	}
+	return len(indices(c, a+"radius.auth")) > 0
+}
+
+// UniFi uses WPA-EAP even on WPA3-only networks. Let netifd generate
+// the AKM list for the controller's mode, including both AKMs in transition.
+func enterprise(c Cfg, n, band, network string, vids []string, f Features) (string, map[string]string, string) {
+	a, w := "aaa."+n+".", "wireless."+n+"."
+	radio := c[w+"parent"]
+	fail := func(reason string) (string, map[string]string, string) { return "", nil, reason }
+	if !f.RADIUS {
+		return fail("[WPA-EAP] is not supported by this hostapd (needs RADIUS)")
+	}
+	if c[a+"wpa"] != "2" || c[a+"wpa.key.1.mgmt"] != "WPA-EAP" || len(indices(c, a+"wpa.key")) != 1 ||
+		c[a+"wpa.1.pairwise"] != "CCMP" || c[a+"wpa.psk_file.status"] == "enabled" ||
+		c[a+"radius.macacl.status"] == "enabled" {
+		return fail("unsupported Enterprise security settings")
+	}
+	for _, prefix := range []string{a, w} {
+		switch c[prefix+"is_guest"] {
+		case "true", "enabled", "1":
+			return fail("guest Enterprise policy is unsupported")
+		}
+	}
+	mode := "wpa2"
+	pm := pmf(c[a+"pmf.status"], c[a+"pmf.mode"])
+	switch c[a+"wpa3.support"] {
+	case "enabled":
+		mode = "wpa3"
+		switch c[a+"wpa3.transition"] {
+		case "enabled":
+			mode = "wpa3-mixed"
+		case "", "disabled":
+			if pm != "2" {
+				return fail("WPA3 Enterprise requires mandatory PMF")
+			}
+		default:
+			return fail("unknown WPA3 transition setting")
+		}
+		if pm == "0" || !f.EAPSHA256 {
+			return fail("WPA3 Enterprise requires PMF and EAP-SHA256 support")
+		}
+	case "", "disabled":
+		if v := c[a+"wpa3.transition"]; v != "" && v != "disabled" {
+			return fail("inconsistent WPA3 transition setting")
+		}
+	default:
+		return fail("unknown WPA3 mode")
+	}
+	if band == "6g" && mode != "wpa3" {
+		return fail("6 GHz requires WPA3 Enterprise")
+	}
+	cipher := c[a+"pmf.cipher"]
+	if !f.CCMP[radio] || pm != "0" && (!f.CMAC[radio] || cipher != "" && cipher != "AES-128-CMAC") {
+		return fail("Enterprise cipher support not confirmed for this radio")
+	}
+	opts := map[string]string{}
+	for _, kind := range []string{"auth", "acct"} {
+		prefix := a + "radius." + kind
+		ids := indices(c, prefix)
+		if kind == "acct" && len(ids) == 0 {
+			continue
+		}
+		p := prefix + ".1."
+		ip, err := netip.ParseAddr(c[p+"ip"])
+		port, e := strconv.ParseUint(c[p+"port"], 10, 16)
+		secret := c[p+"secret"]
+		if len(ids) != 1 || ids[0] != "1" || err != nil || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() ||
+			e != nil || port == 0 || secret == "" || strings.TrimSpace(secret) != secret ||
+			strings.ContainsFunc(secret, unicode.IsControl) || strings.ContainsAny(secret, "'\\") {
+			return fail("invalid or unsupported RADIUS " + kind + " configuration")
+		}
+		opts[kind+"_server"] = ip.String()
+		opts[kind+"_port"] = strconv.Itoa(int(port))
+		opts[kind+"_secret"] = secret
+	}
+	switch v := c[a+"dynamic_vlan"]; v {
+	case "", "0":
+	case "1", "2":
+		if network != "" || len(vids) == 0 || !f.APVLAN[radio] || !f.DynamicVLAN || f.RequiresPSKFile {
+			return fail("dynamic RADIUS VLAN needs a native WLAN, AP/VLAN and known tagged networks")
+		}
+		opts["dynamic_vlan"] = v
+	default:
+		return fail("unknown RADIUS VLAN policy")
+	}
+	return mode, opts, ""
+}
+
+// Keep secrets out of both sides of a change, including deletions.
+func (r *Result) radiusOptions(cur UCI, k string, opts map[string]string) {
+	for _, o := range []string{"auth_server", "auth_port", "auth_secret", "acct_server", "acct_port", "acct_secret"} {
+		old, ok := cur[k+o]
+		val := opts[o]
+		if !ok && val == "" {
+			continue
+		}
+		op := Op{Key: k + o, Old: old, Secret: strings.HasSuffix(o, "_secret")}
+		if val == "" {
+			op.Del = true
+		} else if strings.HasSuffix(o, "_server") {
+			op.List = []string{val}
+			if listEq(old, op.List) {
+				continue
+			}
+		} else {
+			if old == val {
+				continue
+			}
+			op.Value = val
+		}
+		r.Ops = append(r.Ops, op)
+	}
+}

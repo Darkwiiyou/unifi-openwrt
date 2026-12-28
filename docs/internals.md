@@ -1382,3 +1382,35 @@ affected BSS disabled. Only use this with netifd and hostapd builds that
 support per-station keys and AP/VLAN interfaces. Check client DHCP leases
 on each network after applying. The AP health check cannot verify VLAN
 isolation.
+
+### Enterprise WLANs
+
+With apply enabled, upgrading can activate a previously skipped Enterprise
+SSID and reload Wi-Fi. Check the controller assignments before upgrading.
+The AP needs a RADIUS-capable hostapd. The probe checks the binary and
+netifd scripts, then checks CCMP and (for PMF) CMAC per radio with iw.
+These checks cannot confirm that a particular driver will start the BSS.
+
+For WPA-EAP with CCMP, wpa3.support and wpa3.transition select OpenWrt
+wpa2, wpa3 or wpa3-mixed. WPA3-only requires PMF. An unsupported mode
+leaves the WLAN off. One authentication server and optionally one accounting
+server are supported. Keep controller state and UCI backups private.
+Use literal server IP addresses and explicit ports. Secrets with control
+characters, leading or trailing whitespace, single quotes or backslashes
+are rejected to avoid ambiguous UCI values. An integrated EAP server or
+explicit long-form RADIUS server options on the target interface conflict
+with controller management and keep the BSS off.
+
+On OpenWrt 25.12.7 the ucode Wi-Fi scripts can emit accounting options
+twice for an Enterprise BSS even with a single UCI accounting server.
+Check accounting delivery at the server. Authentication alone cannot
+verify it.
+
+FT-EAP, guest policies and Suite B 192 are outside this implementation.
+
+For dynamic VLANs use a native WLAN and a radio with AP/VLAN support.
+Only tagged networks already planned for a WLAN or PPSK are mapped to
+wifi-vlan sections. An empty set leaves the WLAN off. Mode 1 permits an
+untagged login without a VLAN assignment and mode 2 requires an assignment.
+Verify the uplink trunk, assigned and unassigned logins and rejection of
+unmapped IDs on the target AP before using this experimental feature.

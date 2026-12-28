@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package translate
+
+import (
+	"strings"
+	"testing"
+)
+
+const enterpriseCfg = `radio.1.phyname=wifi0
+radio.1.ieee_mode=11nght20
+wireless.1.ssid=home
+wireless.1.parent=wifi0
+wireless.1.devname=wifi0ap0
+aaa.1.wpa=2
+aaa.1.wpa.key.1.mgmt=WPA-EAP
+aaa.1.wpa.1.pairwise=CCMP
+aaa.1.wpa3.support=enabled
+aaa.1.wpa3.transition=disabled
+aaa.1.pmf.status=enabled
+aaa.1.pmf.mode=2
+aaa.1.ft.status=enabled
+aaa.1.radius.auth.1.ip=192.0.2.1
+aaa.1.radius.auth.1.port=1812
+aaa.1.radius.auth.1.secret=example-auth
+aaa.1.radius.acct.1.ip=192.0.2.2
+aaa.1.radius.acct.1.port=1813
+aaa.1.radius.acct.1.secret=example-acct
+`
+
+func TestEnterprise(t *testing.T) {
+	radios := map[string]bool{"wifi0": true}
+	f := Features{RADIUS: true, EAPSHA256: true, CCMP: radios, CMAC: radios, APVLAN: radios, DynamicVLAN: true, R: true, FTRelay: true, UplinkPort: "eth0"}
+	c, u := ParseCfg(enterpriseCfg), ParseUCI(cur)
+	apply := func() {
+		for _, op := range Plan(c, u, f).Ops {
+			if strings.Contains(op.String(), "example-") {
+				t.Fatal("secret in plan")
+			}
+			if op.Del {
+				for k := range u {
+					if k == op.Key || strings.HasPrefix(k, op.Key+".") {
+						delete(u, k)
+					}
+				}
+			} else if op.List != nil {
+				u[op.Key] = strings.Join(op.List, " ")
+			} else {
+				u[op.Key] = op.Value
+			}
+		}
+	}
+	check := func(k, v string) {
+		t.Helper()
+		if u["wireless.ap0."+k] != v {
+			t.Error(k)
+		}
+	}
+	apply()
+	check("encryption", "wpa3")
+	check("ieee80211w", "2")
+	check("auth_server", "192.0.2.1")
+	check("acct_port", "1813")
+	check("auth_secret", "example-auth")
+	check("key", "")
+	if u["wireless.ap0.ieee80211r"] == "1" {
+		t.Fatal("FT-EAP enabled")
+	}
+	c["aaa.1.wpa3.transition"] = "enabled"
+	c["aaa.1.pmf.mode"] = "1"
+	apply()
+	check("encryption", "wpa3-mixed")
+	c["aaa.1.wpa3.transition"] = "disabled"
+	c["aaa.1.wpa3.support"] = "disabled"
+	apply()
+	check("encryption", "wpa2")
+	c["aaa.1.dynamic_vlan"] = "1"
+	c["wireless.2.devname"] = "wifi0ap1"
+	c["bridge.2.devname"] = "br0.77"
+	c["bridge.2.port.1.devname"] = "wifi0ap1"
+	apply()
+	check("dynamic_vlan", "1")
+	if u["wireless.uowppsk_ap0_v77.network"] != "uow77" || u["network.uowvlan77.ports"] != "eth0.77" {
+		t.Fatal("missing tagged network")
+	}
+	for _, op := range Plan(c, u, f).Ops {
+		if strings.HasPrefix(op.Key, "wireless.ap0.") || strings.Contains(op.Key, "uowppsk") {
+			t.Error("unstable", op.Key)
+		}
+	}
+	c["aaa.1.dynamic_vlan"] = "0"
+	c["aaa.1.radius.auth.1.secret"] = "example-rotated"
+	apply()
+	check("auth_secret", "example-rotated")
+	check("dynamic_vlan", "")
+	if _, ok := u["wireless.uowppsk_ap0_v77"]; ok {
+		t.Fatal("stale VLAN mapping")
+	}
+	c = ParseCfg(privateCfg)
+	apply()
+	check("auth_secret", "")
+	check("acct_secret", "")
+	check("auth_server", "")
+	check("dynamic_vlan", "1")
+}
+
+func TestEnterpriseReject(t *testing.T) {
+	radios := map[string]bool{"wifi0": true}
+	f := Features{RADIUS: true, EAPSHA256: true, CCMP: radios, CMAC: radios}
+	for k, v := range map[string]string{
+		"pmf.mode": "1", "radius.auth.1.secret": "", "radius.acct.1.port": "0",
+		"radius.auth.1.ip": "bad", "dynamic_vlan": "1", "wpa.key.2.mgmt": "SAE",
+		"wpa.1.pairwise": "GCMP-256", "radius.auth.2.ip": "192.0.2.5",
+		"radius.acct.1.secret": "example-invalid\nline", "radius.auth.1.port": "65536",
+		"is_guest": "enabled",
+	} {
+		c := ParseCfg(enterpriseCfg)
+		c["aaa.1."+k] = v
+		enc, _, _ := enterprise(c, "1", "2g", "", []string{"77"}, f)
+		if enc != "" {
+			t.Error(k)
+		}
+	}
+	for _, radio := range []string{"wifi1", "wifi0"} {
+		if radio == "wifi0" {
+			f.EAPSHA256 = false
+		}
+		c := ParseCfg(enterpriseCfg)
+		c["wireless.1.parent"] = radio
+		enc, _, _ := enterprise(c, "1", "5g", "", nil, f)
+		if enc != "" {
+			t.Error("unexpected fallback", enc)
+		}
+	}
+}
+
+func TestEnterpriseConflictsStayOff(t *testing.T) {
+	radios := map[string]bool{"wifi0": true}
+	f := Features{RADIUS: true, EAPSHA256: true, CCMP: radios, CMAC: radios}
+	for _, option := range []string{"eap_server", "auth_server_addr", "acct_server_shared_secret"} {
+		u := ParseUCI(cur)
+		u["wireless.ap0."+option] = "1"
+		disabled := false
+		for _, op := range Plan(ParseCfg(enterpriseCfg), u, f).Ops {
+			if op.Key == "wireless.ap0.disabled" && op.Value == "1" {
+				disabled = true
+			}
+			if op.Key == "wireless.ap0.auth_secret" && !op.Del {
+				t.Fatal("unexpected RADIUS configuration")
+			}
+		}
+		if !disabled {
+			t.Errorf("BSS still active with %s", option)
+		}
+	}
+}
+
+func TestEnterpriseVLANPolicy(t *testing.T) {
+	radios := map[string]bool{"wifi0": true}
+	f := Features{RADIUS: true, EAPSHA256: true, CCMP: radios, CMAC: radios, APVLAN: radios, DynamicVLAN: true}
+	c := ParseCfg(enterpriseCfg)
+	for _, k := range []string{"ip", "port", "secret"} {
+		delete(c, "aaa.1.radius.acct.1."+k)
+	}
+	c["aaa.1.dynamic_vlan"] = "2"
+	for _, tc := range []struct {
+		network   string
+		vids      []string
+		supported bool
+	}{
+		{"", nil, false}, {"uow77", []string{"77"}, false}, {"", []string{"77"}, true},
+	} {
+		enc, opts, _ := enterprise(c, "1", "5g", tc.network, tc.vids, f)
+		if (enc != "") != tc.supported || tc.supported && (opts["dynamic_vlan"] != "2" || opts["acct_secret"] != "") {
+			t.Error("unexpected policy", tc)
+		}
+	}
+	c["aaa.1.dynamic_vlan"] = "0"
+	if enc, _, _ := enterprise(c, "1", "5g", "uow77", nil, f); enc != "wpa3" {
+		t.Error("fixed tagged network rejected")
+	}
+	c["aaa.1.wpa3.transition"] = "enabled"
+	if enc, _, _ := enterprise(c, "1", "6g", "", nil, f); enc != "" {
+		t.Error("transition mode on 6 GHz")
+	}
+}
