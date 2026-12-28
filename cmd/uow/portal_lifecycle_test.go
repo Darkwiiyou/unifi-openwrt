@@ -44,13 +44,24 @@ type fakeGuestAP struct {
 	up            []string // interfaces of hostapd, nil = all
 	stations      map[string]openwrt.GuestStation
 	installed     map[string]openwrt.GuestGrant
+	wifi          []string // "<section> <ssid> <interface>", nil = the one guest WLAN
+	wifiErr       error
+	noBridge      bool     // no kmod-nft-bridge
+	noDevice      bool     // the radio's wifi-device is not known
+	calls         []string // changes of the rules, see guest_test.go
+	reads         int      // of the names
 }
 
 func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
-	return &openwrt.Snapshot{Radios: []openwrt.Radio{{VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, a.collectErr
+	section := "radio0"
+	if a.noDevice {
+		section = ""
+	}
+	return &openwrt.Snapshot{Radios: []openwrt.Radio{{Section: section, Phy: "phy0", VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, a.collectErr
 }
-func (a *fakeGuestAP) SetGuest([]string, translate.Guest) error {
+func (a *fakeGuestAP) SetGuest(ifs []string, _ translate.Guest) error {
 	a.rules++
+	a.calls = append(a.calls, "load "+strings.Join(ifs, " "))
 	return cmp.Or(a.setErr, a.guestErr)
 }
 func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; return a.grantErr }

@@ -390,7 +390,7 @@ func main() {
 	guests := guestRuntime{ap: ap, session: x, apply: *apply, portal: portal}
 	cfgPath := filepath.Join(*stateDir, "system_cfg.txt")
 	syncAll := func() {
-		syncAP(ap, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
+		syncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 		guests.sync()
 	}
 	if ap != nil {
@@ -442,6 +442,9 @@ func main() {
 			if checkACS(ap) {
 				syncAll()
 			}
+		}
+		if ap != nil && guests.due() {
+			syncAll()
 		}
 		if ok && !ledStarted {
 			ledStarted = true
@@ -806,7 +809,7 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // AP and, when apply is set, applies them with an automatic rollback that is
 // cancelled only if the radios come back, the controller can still be
 // reached (a daemon on the AP) and the console stays healthy.
-func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
+func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
@@ -845,7 +848,11 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if _, live := openwrt.LiveACL(r.Ops, r.ACLs); live && !apply {
 		log.Printf("  note: MAC lists only: would be applied without a Wi-Fi reload")
 	}
+	kept := false // guest WLANs stay off for now
 	if apply {
+		if len(r.Ops)+len(r.Schedules) > 0 {
+			kept = guests.before(&r)
+		}
 		if err := ap.SyncSchedules(r.Schedules); err != nil {
 			log.Printf("SCHEDULES FAILED: %v", err)
 		} else if len(r.Schedules) > 0 {
@@ -856,8 +863,10 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		syncACLs(ap, r, blocked)
 	}
 	if !apply || len(r.Ops) == 0 {
+		guests.waiting = kept
 		return
 	}
+	guestIfs := guests.guests // also what a rollback brings back
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
 	if up, _ := ap.WifiHealthy(); !up {
 		// a radio that is down already would fail the 2 s health check of a
@@ -865,11 +874,13 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		ll = openwrt.LiveLists{}
 	}
 	id, how, err := ap.Apply(r.Ops, ll, 5*time.Minute)
+	guests.reloading()
 	if err != nil {
 		log.Printf("APPLY FAILED (rollback armed if it got that far): %v", err)
 		if id != "" {
+			// the rules still have all names from before the apply
 			ap.RollbackNow(id)
-			time.Sleep(10 * time.Second) // the rollback's wifi restarts BSSes
+			guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 			syncACLs(ap, r, blocked)
 		}
 		return
@@ -879,19 +890,19 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if how == "live" {
 		wait = 2 * time.Second // no reload to wait for
 	}
-	time.Sleep(wait)
+	guests.follow(wait)
 	// A network reload drops the SSH session: three more looks. A WLAN that
 	// is still starting (ACS, HT_SCAN, COUNTRY_UPDATE, or siblings waiting on
 	// DFS CAC) gets up to 2.5 minutes more, leaving headroom before the
 	// 5-minute rollback.
-	ok, why := waitWifiHealth(ap.WifiHealth, time.Sleep)
+	ok, why := waitWifiHealth(ap.WifiHealth, guests.follow)
 	if ok && ap.IsLocal() {
 		// The radios say nothing about the wired side: a change to the
 		// address (static to DHCP on a network without a DHCP server) can
 		// leave the AP with healthy radios and no way to the controller.
 		err := reachable(informURL)
 		for try := 0; err != nil && try < 3; try++ { // DHCP may still be asking
-			time.Sleep(10 * time.Second)
+			guests.follow(10 * time.Second)
 			err = reachable(informURL)
 		}
 		if err != nil {
@@ -918,15 +929,16 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		// the same config is tried once more with that channel.
 		again := !acsRetry && pickACS(ap, 0)
 		log.Printf("apply %s: NOT healthy (%s): rolling back now", id, why)
+		guests.restore(guestIfs)
 		if err := ap.RollbackNow(id); err != nil {
 			log.Printf("rollback %s: %v (the timed rollback will still fire)", id, err)
 		}
-		time.Sleep(10 * time.Second) // the rollback's wifi restarts BSSes
+		guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 		syncACLs(ap, r, blocked)
 		if again {
 			acsRetry = true
 			defer func() { acsRetry = false }()
-			defer syncAP(ap, cfgPath, apply, api, base, informURL, blocked)
+			defer syncAP(ap, guests, cfgPath, apply, api, base, informURL, blocked)
 		}
 		return
 	}
@@ -934,6 +946,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		log.Printf("apply %s: confirm failed: %v (it will roll back in 5 min)", id, err)
 		return
 	}
+	guests.waiting = kept
 	log.Printf("apply %s: confirmed (%s)", id, why)
 	// A live apply changed only the sections it touched: sync the rest too
 	// while an earlier sync is still owed.

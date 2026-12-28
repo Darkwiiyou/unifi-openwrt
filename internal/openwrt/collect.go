@@ -40,6 +40,13 @@ type Client struct {
 	t  Target
 	mu sync.Mutex
 	c  *ssh.Client
+	// run stands in for the AP in tests (NewFuncClient)
+	run func(cmd string, stdin []byte) ([]byte, error)
+}
+
+// NewFuncClient is a client whose commands go to run.
+func NewFuncClient(run func(cmd string, stdin []byte) ([]byte, error)) *Client {
+	return &Client{run: run}
 }
 
 func NewClient(t Target) *Client { return &Client{t: t} }
@@ -76,6 +83,9 @@ func (cl *Client) conn() (*ssh.Client, error) {
 // Run runs one command and returns stdout. The connection is reused and
 // re-dialled after an error.
 func (cl *Client) Run(cmd string) ([]byte, error) {
+	if cl.run != nil {
+		return cl.run(cmd, nil)
+	}
 	if cl.t.Addr == "local" {
 		return localRun(cmd, nil)
 	}

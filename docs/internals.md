@@ -74,9 +74,41 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
 6. When a security setting cannot be applied as the controller asked, the
    WLAN or the feature stays off. It is never opened with weaker settings.
    A guest WLAN whose rules cannot be built or loaded is cut off: Its
-   clients would otherwise be ordinary clients of the LAN. Not yet closed:
-   The rules are loaded some seconds after a new guest WLAN is on the air,
-   and they are not loaded when the AP cannot be read at that moment.
+   clients would otherwise be ordinary clients of the LAN. The rules are
+   loaded before the apply that starts a guest WLAN, and a failure is tried
+   again every 30 seconds. A guest WLAN that would come on the air, or get
+   another interface name, while neither its rules nor the cut-off can be
+   loaded is kept off. The rest of the apply goes on.
+   Not closed:
+   - After a restart of the AP the Wi-Fi is up before the daemon has loaded
+     the rules. When the daemon's first reading fails then, it knows no
+     interface to cut off until a try works, every 30 seconds.
+   - A guest WLAN whose name changes without an apply has no rules until the
+     next look, up to 10 seconds: Its schedule gives it the name of an
+     ordinary WLAN, or an ordinary WLAN's schedule moves it to a new one.
+   - An interface name that could not be worked out has no rules for a second
+     or two after it appears.
+   - When the names cannot be read just before an apply, the apply goes on. A
+     new guest WLAN then has no rules until a reading works again. That is
+     tried every second during the apply once the radios are known, and
+     otherwise every 30 seconds.
+   - A guest WLAN that the controller takes away is remembered until it is off
+     and 6 minutes have passed, because a rollback can bring it back. The
+     daemon does not remember it over a restart of its own. A rollback can
+     bring back a guest WLAN that its schedule has off. When the schedule
+     switches it on after more than 6 minutes it has no rules until the next
+     configuration from the controller.
+   - One apply makes an ordinary WLAN a guest WLAN and takes it off a radio.
+     When it is rolled back, the WLAN has no rules on that radio until the
+     next configuration from the controller.
+   - The rollback that the AP does by itself, after the daemon has died, does
+     not add the old names.
+   - A guest WLAN that is on the air already stays there when nft fails and
+     its name does not change. Without rules from before it is open.
+   - An interface name of the user's own (`ifname`) with characters other than
+     letters, digits, `.`, `_` and `-` is refused, and no guest rules load.
+   - Without `kmod-nft-bridge` nothing can be cut off. The guest WLAN is on
+     the air and the log says `GUEST FAILED`.
 7. Every listener is named here with who may reach it. The adoption
    responder (TCP 2222 by default): The controller's addresses (the inform
    host, `option console`), the AP's own address, and with discovery the
@@ -99,7 +131,11 @@ Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestUsersScriptUmask`. Rule 6 `TestGuestClosed`,
 `TestGuestMissingGateway`, `TestGuestDHCPServer`,
 `TestGuestUplinkIsNoGuest`, `TestGuestFrameTypes`,
-`TestSetGuestGateway`, `TestGuestPortalVLAN`. Rule 7 `TestPortalFilter`,
+`TestSetGuestGateway`, `TestGuestPortalVLAN`, `TestSetGuestReadFails`,
+`TestGuestRulesBeforeApply`, `TestGuestRulesInSyncAP`, `TestGuestKeptOff`,
+`TestGuestKeptOffRetry`, `TestGuestNeverOpen`, `TestGuestSequences`, `TestUncovered`,
+`TestGuestIfnamesAfter`, `TestGuestFollowsReload`,
+`TestGuestClosedWhenUnreadable`, `TestGuestLoadRetry`. Rule 7 `TestPortalFilter`,
 `TestPortalFairCallback`. A
 change near one of these places adds to them.
 
@@ -1105,7 +1141,8 @@ port list.
 ## Guest WLANs and the guest portal
 
 Code: `internal/translate/guest.go`, `internal/openwrt/guest.go`,
-`internal/device/portal.go`, `cmd/uow/portal.go`.
+`internal/openwrt/guestifs.go`, `internal/device/portal.go`,
+`cmd/uow/guest.go`, `cmd/uow/portal.go`.
 
 ### Isolation
 
@@ -1204,7 +1241,10 @@ rules clears both sets.
 A DHCP server that has answered a guest stays known for 7 days after its last
 ACK, as long as the binding can last. The guest needs its MAC address to renew.
 
-An identical sync retains bindings. A policy change, an AP reboot or roaming
+An identical sync retains bindings, also when only the names of the guest
+interfaces differ. When a guest interface was there without rules, the
+bindings, their caps, the learned servers and the VLAN hosts are emptied: Its
+guests could have put something in them. A policy change, an AP reboot or roaming
 to this AP requires a new DHCP exchange. Bindings are local to each AP, and
 many clients do not repeat DHCP when they roam within one SSID. Such a
 guest has no access on the new AP until it does. Static IPv4 guests on this
@@ -1248,6 +1288,58 @@ back by itself after about 30 seconds.
 gateway's subnet, as the kernel asks for a guest's MAC address from there.
 The DNS forwarder listens on the first address, where nft `redirect` sends
 the queries.
+
+### When the rules are loaded
+
+The rules name interfaces, and a rule can be loaded before its interface
+exists. OpenWrt (23.05 and later) numbers a radio's AP interfaces in the
+order of their UCI sections and skips the disabled ones (`phy0-ap0`,
+`phy0-ap1`), so the names after an apply can be worked out from the plan.
+
+- Before an apply: For the guest interfaces there are and for the names the
+  guest WLANs get. When the present names of a radio are not as worked out,
+  all its names count that no ordinary WLAN holds. The rules of a VLAN
+  bridge that the apply creates come with the sync after it. Until then its
+  guests are cut off.
+- While the Wi-Fi restarts: The daemon reads the names from netifd every
+  second. The SSID and the radio decide which are guests', also for an
+  interface whose section is gone from UCI. It adds a new name of a guest
+  WLAN at once. It takes a name out only when netifd has every WLAN that is
+  on in UCI under the expected name and SSID and no other, as netifd reports
+  old names for a while. After 30 seconds it no longer waits for that, but
+  the name that a guest WLAN is going to get stays under the rules. The
+  change is one transaction on the set `guest_ifs`. Before a rollback the
+  names from before it are added again.
+- An ordinary WLAN whose name a guest WLAN takes over has guest rules from
+  before the apply on. When it stays on under another name, that lasts until
+  netifd has the new names, at most about 40 seconds after the reload. When
+  the apply switches it off, it lasts until the interface is gone. With
+  a netifd that took up to 55 seconds for this, a simulation saw 53 seconds.
+- Every 10 seconds in the main loop, and every 2 seconds for up to 5 minutes
+  while netifd lags behind UCI (for good with a section on a radio that does
+  not exist, then every 10 seconds again): The names are read again, for a WLAN schedule
+  or a Wi-Fi restart by hand. A guest WLAN that is off by its schedule keeps
+  the name it will get under the rules, unless an ordinary WLAN holds it.
+- When neither the rules nor the cut-off can be loaded before an apply: The
+  sections of the guest WLANs that would get a name without rules are
+  switched off (`disabled=1`), and their schedules are left out. A guest WLAN
+  on the air whose name the apply changes is switched off too, for 30 seconds
+  or more, as it would come back without rules. The log says once
+  `GUEST: [...] stay off`. The daemon tries the rules every 30 seconds
+  without touching the Wi-Fi, and switches the WLANs on when they load. When
+  that apply fails it is tried again every 6 minutes. To get out of this,
+  repair what the `GUEST FAILED` line names (see what `nft` says on the AP),
+  or switch the guest WLAN off in the controller.
+- An ordinary WLAN can have guest rules for longer: While nft fails and it
+  has a guest WLAN's old name (a simulation saw 351 seconds). When the rules
+  of the last guest WLAN could not be deleted, until the next change. When the
+  controller takes a guest WLAN away and someone switches its section on by
+  hand within 6 minutes, as long as it is on. When the controller has the same
+  SSID on one radio for a guest and an ordinary WLAN and both are on, always.
+- After a failure: Tried again with the next reading while an apply waits for
+  the Wi-Fi, and otherwise every 30 seconds. When the AP cannot be read,
+  loaded rules of the same settings stay in force. Otherwise the daemon
+  tries to cut off the guest interfaces it knows.
 
 ### Portal
 

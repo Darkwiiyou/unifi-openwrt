@@ -116,6 +116,7 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	if g.Portal && !slices.Contains(dns, g.PortalHost) {
 		servers = append(servers, g.PortalHost)
 	}
+	ifs := nftElements(strings.Join(q, ", "))
 	rs := fmt.Sprintf(`table bridge unifi_guest
 delete table bridge unifi_guest
 table bridge unifi_guest {
@@ -154,8 +155,8 @@ table bridge unifi_guest {
 		iifname @guest_ifs jump guest_in
 	}
 }
-`, nftElements(strings.Join(q, ", ")), nftElements(restricted), nftElements(pre), nftElements(dnsl), redirect, lan.arpRules(servers), portalAllow, portalTail)
-	return lan.retainLeases(rs), nil
+`, ifs, nftElements(restricted), nftElements(pre), nftElements(dnsl), redirect, lan.arpRules(servers), portalAllow, portalTail)
+	return lan.retainLeases(rs, ifs), nil
 }
 
 // GuestDNSPort is where the AP's guest DNS forwarder listens. It is not
@@ -207,7 +208,7 @@ func setGuest(cl guestRunner, ifnames []string, g translate.Guest) error {
 	// MAC and address (for the DNS redirect)
 	lan, dns, err := readGuestLAN(cl, ifnames)
 	if err != nil {
-		return err
+		return closeAfter(cl, ifnames, err)
 	}
 	// forwarder: DNS only (no dhcp-range = no DHCP), on the AP's address,
 	// side port, upstream = the LAN's DNS
@@ -237,17 +238,38 @@ NAT
 		}
 		return lan.pending()
 	}
-	// The controller's guest settings could not be applied. The guest WLAN
-	// is on the air all the same, so its clients are cut off: Without rules
-	// they would be ordinary clients of the LAN.
-	closed, cerr := guestClosed(ifnames)
-	if cerr == nil {
-		cerr = loadGuestRules(cl, "set -e\n", closed)
-	}
-	if cerr != nil {
-		return fmt.Errorf("%v; cutting the guests off failed too: %v", err, cerr)
+	return closeAfter(cl, ifnames, err)
+}
+
+// ErrGuestOpen: Neither the guest rules nor the closed ones could be loaded.
+var ErrGuestOpen = errors.New("cutting the guests off failed too")
+
+// GuestBridge reports whether the AP has kmod-nft-bridge, or could not be
+// asked. Without the package the guest rules can never be loaded.
+func (cl *Client) GuestBridge() bool {
+	out, err := cl.Run(`if [ -d /sys/module/nft_meta_bridge ] || ls /lib/modules/*/nft_meta_bridge.ko >/dev/null 2>&1; then echo yes; fi`)
+	return err != nil || strings.TrimSpace(string(out)) == "yes"
+}
+
+// closeAfter cuts the guests off because err kept their settings from being
+// applied. The guest WLAN is on the air all the same: Without rules its
+// clients would be ordinary clients of the LAN.
+func closeAfter(cl guestRunner, ifnames []string, err error) error {
+	if cerr := closeGuest(cl, ifnames); cerr != nil {
+		return fmt.Errorf("%v; %w: %v", err, ErrGuestOpen, cerr)
 	}
 	return fmt.Errorf("%v: guests are cut off until the guest settings can be applied", err)
+}
+
+// CloseGuest cuts the guest interfaces off (guestClosed).
+func (cl *Client) CloseGuest(ifnames []string) error { return closeGuest(cl, ifnames) }
+
+func closeGuest(cl guestRunner, ifnames []string) error {
+	rs, err := guestClosed(ifnames)
+	if err != nil {
+		return err
+	}
+	return loadGuestRules(cl, "set -e\n", rs)
 }
 
 // loadGuestRules runs pre and loads ruleset rs.

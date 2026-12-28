@@ -83,9 +83,10 @@ func TestGuestMissingGateway(t *testing.T) {
 
 func TestGuestLeaseSync(t *testing.T) {
 	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	name := "phy0-ap2"
 	rules := func() string {
 		t.Helper()
-		rs, err := guestRuleset([]string{"phy0-ap2"}, translate.Guest{}, dns, lan)
+		rs, err := guestRuleset([]string{name}, translate.Guest{}, dns, lan)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,6 +102,21 @@ func TestGuestLeaseSync(t *testing.T) {
 		strings.Contains(rs, "delete set bridge unifi_guest vlan_hosts") ||
 		!strings.Contains(rs, "flush table bridge unifi_guest") || !strings.Contains(rs, "delete set bridge unifi_guest authorized") {
 		t.Fatal("identical sync must keep only the DHCP leases, the servers and the VLAN hosts")
+	}
+	name = "phy0-ap1"
+	if rs := rules(); strings.Contains(rs, "delete table") || !strings.Contains(rs, `guest_ifs { type ifname; elements = { "phy0-ap1" }; }`) {
+		t.Fatal("a renamed interface lost the DHCP bindings, or its new name is missing")
+	}
+	// a guest interface was there without rules: Its guests may have seeded the sets
+	const seen = nativeGuestLAN + "covered phy0-ap2\nlive phy0-ap2\nlive phy0-ap1\n"
+	for ifname, want := range map[string]bool{"phy0-ap2": false, "phy0-ap1": true, "phy0-ap9": false} {
+		l, _ := parseGuestLAN(seen, []string{ifname})
+		l.marker = lan.marker
+		name = ifname
+		rs, _ := guestRuleset([]string{ifname}, translate.Guest{}, dns, l)
+		if strings.Contains(rs, "delete table") != want {
+			t.Errorf("%s: learned sets emptied = %v, want %v", ifname, !want, want)
+		}
 	}
 	lan.gateway = "192.0.2.3"
 	if !strings.Contains(rules(), "delete table bridge unifi_guest") {
@@ -367,7 +383,7 @@ func TestGuestLANScriptResolves(t *testing.T) {
 	pre := `ip() { case "$*" in *route*) echo "default via 192.0.2.1 dev br-lan proto static";; "neigh flush to 192.0.2.1 dev br-lan") : > ` + dir + `/arp; : > ` + dir + `/flushed;; *"show br-lan") echo " inet 198.51.100.2/24"; echo " inet 192.0.2.2/24";; esac; }
 ping() { for a; do :; done; [ -s ` + dir + `/arp ] && return 1; echo "$a 0x1 0x2 02:00:00:00:00:01 * br-lan" > ` + dir + `/arp; echo "020000000001 3 0 12 0" > ` + dir + `/fdb; return 1; }
 hexdump() { cat ` + dir + `/fdb; }
-nft() { return 1; }
+nft() { case "$*" in "list set"*) printf 'elements = { "phy0-ap3",\n "phy0-ap4" }\n';; *) return 1;; esac; }
 `
 	var out []byte
 	// Nothing known. Then a neighbour entry that is still valid while the
@@ -393,6 +409,9 @@ nft() { return 1; }
 		if _, err := os.Stat(filepath.Join(dir, "flushed")); (err == nil) != tc.flushed {
 			t.Fatalf("neighbour entry flushed = %v, want %v", err == nil, tc.flushed)
 		}
+	}
+	if s := string(out); !strings.Contains(s, "covered phy0-ap3\ncovered phy0-ap4\n") || !strings.Contains(s, "live br-uow77\n") {
+		t.Fatalf("interfaces not listed:\n%s", s)
 	}
 	if lan, _ := parseGuestLAN(string(out), []string{"phy0-ap3"}); lan.shared {
 		t.Fatalf("a guest interface on a VLAN bridge taken as shared:\n%s", out)

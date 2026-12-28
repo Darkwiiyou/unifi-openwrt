@@ -4,6 +4,7 @@ package translate
 
 import (
 	"net/url"
+	"slices"
 	"sort"
 )
 
@@ -19,6 +20,55 @@ type Guest struct {
 	Portal     bool
 	PortalURL  string
 	PortalHost string
+}
+
+// VAP is a WLAN of the controller on one radio of the AP.
+type VAP struct {
+	SSID, Device string // Device: the wifi-device
+	Guest        bool
+	Scheduled    bool // the AP's schedule switches it on and off
+}
+
+// VAPs lists the WLANs, also those that are switched off, without those on a
+// radio that the AP does not report. sections maps the reported radio names
+// (wifi0) to their wifi-device, as in Features. Of several with one SSID on a
+// radio only one counts: One that is on before one that is off, then a guest
+// WLAN before an ordinary one.
+func VAPs(cfg Cfg, sections map[string]string) []VAP {
+	guest := map[string]bool{}
+	for _, n := range indices(cfg, "aaa") {
+		if cfg["aaa."+n+".is_guest"] == "true" {
+			guest[cfg["aaa."+n+".devname"]] = true
+		}
+	}
+	var out []VAP
+	var ranks []int
+	for _, n := range indices(cfg, "wireless") {
+		w, a := "wireless."+n+".", "aaa."+n+"."
+		on := cfg[w+"status"] != "disabled" && cfg[a+"status"] != "disabled"
+		v := VAP{SSID: cfg[w+"ssid"], Device: sections[cfg[w+"parent"]], Guest: cfg[w+"devname"] != "" && guest[cfg[w+"devname"]],
+			Scheduled: cfg[w+"schedule_enabled"] == "enabled" && on}
+		if v.SSID == "" {
+			v.SSID = cfg[a+"ssid"]
+		}
+		if v.SSID == "" || v.Device == "" {
+			continue
+		}
+		rank := 0
+		if on {
+			rank = 2
+		}
+		if v.Guest {
+			rank++
+		}
+		i := slices.IndexFunc(out, func(o VAP) bool { return o.SSID == v.SSID && o.Device == v.Device })
+		if i < 0 {
+			out, ranks = append(out, v), append(ranks, rank)
+		} else if rank > ranks[i] {
+			out[i], ranks[i] = v, rank
+		}
+	}
+	return out
 }
 
 // GuestPolicy reads the guest VAPs and ipsets from system_cfg.

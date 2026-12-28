@@ -57,6 +57,8 @@ for port in /sys/class/net/br-lan/brif/*; do
 done
 fdb
 nft list table bridge unifi_guest 2>/dev/null | awk '$1 == "chain" && $2 ~ /^guest_policy_/ { print "marker", $2 }'
+nft list set bridge unifi_guest guest_ifs 2>/dev/null | grep -o '"[^"]*"' | tr -d '"' | sed 's/^/covered /'
+for i in /sys/class/net/*; do echo "live ${i##*/}"; done
 for br in /sys/class/net/br-uow[0-9]*; do
   [ -d "$br/bridge" ] || continue
   echo vlan "${br##*/}" $(ls "$br/brif" 2>/dev/null)
@@ -74,6 +76,7 @@ type guestLAN struct {
 	vlans                    []string
 	shared                   bool // a guest interface is on br-lan, not on a VLAN bridge
 	tagged                   bool // a guest interface is on a VLAN bridge
+	uncovered                bool // a guest interface exists that the present rules do not name
 }
 
 func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
@@ -82,6 +85,7 @@ func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
 	seen := map[string]bool{}
 	ports := map[int]string{}
 	tagged := map[string]bool{}
+	live, covered := map[string]bool{}, map[string]bool{}
 	var nets []netip.Prefix
 	validMAC := func(s string) bool {
 		m, err := net.ParseMAC(s)
@@ -99,6 +103,10 @@ func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
 			if n, err := strconv.ParseInt(f[2], 0, 32); err == nil && n > 0 {
 				ports[int(n)] = f[1]
 			}
+		case f[0] == "live":
+			live[f[1]] = true
+		case f[0] == "covered":
+			covered[f[1]] = true
 		case f[0] == "marker":
 			lan.marker = f[1]
 		case f[0] == "mac" && validMAC(f[1]):
@@ -147,6 +155,7 @@ func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
 		}
 	}
 	lan.tagged = slices.ContainsFunc(ifnames, func(i string) bool { return tagged[i] })
+	lan.uncovered = slices.ContainsFunc(ifnames, func(i string) bool { return live[i] && !covered[i] })
 	lan.shared = slices.ContainsFunc(ifnames, func(i string) bool { return !tagged[i] })
 	if lan.gateway != "" && !seen[lan.gateway] {
 		dns = append(dns, lan.gateway)
@@ -173,11 +182,14 @@ func (lan guestLAN) pending() error {
 	return nil
 }
 
-// Keep DHCP bindings across an identical sync. A changed gateway, bridge,
-// policy or interface list replaces the entire table, as on first install.
-func (lan guestLAN) retainLeases(rules string) string {
-	marker := fmt.Sprintf("guest_policy_%x", sha256.Sum256([]byte(rules)))
-	if marker == lan.marker {
+// Keep DHCP bindings across an identical sync. A changed gateway, bridge or
+// policy replaces the entire table, as on first install. The interfaces (ifs
+// as they stand in rules) do not count: A binding names none, and a Wi-Fi
+// reload can rename them. But when one was there without rules, its guests
+// could have put something in the learned sets.
+func (lan guestLAN) retainLeases(rules, ifs string) string {
+	marker := fmt.Sprintf("guest_policy_%x", sha256.Sum256([]byte(strings.Replace(rules, ifs, "", 1))))
+	if marker == lan.marker && !lan.uncovered {
 		var reset strings.Builder
 		reset.WriteString("flush table bridge unifi_guest\n")
 		for _, set := range []string{"guest_ifs", "restricted", "pre_allow", "dns", "authorized", "arp_requests", "dhcp_requests"} {

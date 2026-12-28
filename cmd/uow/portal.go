@@ -6,12 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -308,6 +307,10 @@ func (p *portalService) authorize(req portalRequest, x *device.Session, statePat
 
 type guestAP interface {
 	Collect() (*openwrt.Snapshot, error)
+	WifiState() (*openwrt.WifiState, error)
+	SetGuestIfs(ifs []string, forget bool) error
+	GuestBridge() bool
+	CloseGuest([]string) error
 	SetGuest([]string, translate.Guest) error
 	GuestGateway([]string) error
 	GuestStations() (map[string]openwrt.GuestStation, []string, error)
@@ -321,7 +324,20 @@ type guestRuntime struct {
 	portal  *portalService
 	ifaces  []string
 
-	guests        []string        // guest interfaces of the last sync
+	guests         []string          // the interfaces in the rules
+	policy         translate.Guest   // the settings of the rules
+	loaded         bool              // the AP has the rules of policy
+	sections, phys map[string]string // of the radios (translate.GuestVAPs, openwrt.WifiState)
+	failing        bool              // the last sync failed
+	nextLook       time.Time         // for changed names, or to sync again
+	known          []translate.VAP   // guest WLANs, see wifi
+	settleBy       time.Time         // see reloading
+	undoBy         time.Time         // see reloading
+	unsettled      time.Time         // since when netifd lags behind UCI, zero = it does not
+	waiting        bool              // guest WLANs are kept off until the rules load
+	nextDue        time.Time         // see due
+	keptOff        []string          // their sections, for the log
+
 	gatewayRetry  time.Time       // zero = the guests' gateway is known
 	gatewayWait   time.Duration   // until the next look for it
 	granted       map[string]bool // guests with a grant after the last refresh
@@ -339,7 +355,7 @@ const (
 // tick runs every two seconds between informs.
 func (r *guestRuntime) tick() {
 	r.refreshGrants(false)
-	if !r.gatewayRetry.IsZero() && !time.Now().Before(r.gatewayRetry) {
+	if !r.gatewayRetry.IsZero() && !now().Before(r.gatewayRetry) {
 		// Only look at first. Loading the rules again would interrupt the
 		// guests of other bridges for nothing.
 		if r.ap.GuestGateway(r.guests) == nil {
@@ -347,11 +363,12 @@ func (r *guestRuntime) tick() {
 		}
 		if !r.gatewayRetry.IsZero() {
 			r.gatewayWait = min(2*r.gatewayWait, guestGatewayMax)
-			r.gatewayRetry = time.Now().Add(r.gatewayWait)
+			r.gatewayRetry = now().Add(r.gatewayWait)
 		}
 		// The look can take three seconds, and a grant lasts six
 		r.refreshGrants(false)
 	}
+	r.look()
 }
 
 // failed logs a failure of sync. A retry logs the same one only once.
@@ -401,6 +418,7 @@ func (r *guestRuntime) afterReboot() {
 	// The remote AP lost its runtime rules. In log-only mode there
 	// were no rules from this daemon to restore.
 	if r.apply {
+		r.loaded = false
 		r.sync()
 	}
 }
@@ -420,39 +438,37 @@ func (r *guestRuntime) syncGuests(retry bool) {
 		}
 		r.portal.configure(enabled)
 	}()
-	b, err := os.ReadFile(filepath.Join(r.session.StateDir, "system_cfg.txt"))
-	if err != nil {
-		return
+	var ifs []string
+	cfg, g, err := r.config()
+	if errors.Is(err, fs.ErrNotExist) {
+		return // no settings yet
 	}
-	g := translate.GuestPolicy(translate.ParseCfg(string(b)))
-	snap, err := r.ap.Collect()
+	if err == nil && len(g.Devnames) > 0 {
+		err = r.readRadios()
+	}
+	if err == nil {
+		ifs, _, err = r.names(cfg)
+	}
 	if err != nil {
 		// The rules in place still serve the guests of other bridges
-		unchanged = retry
-		r.failed(retry, "guest: %v", err)
+		unchanged = retry && r.current(g)
+		r.unreadable(retry, g, err)
 		return
-	}
-	byDev := snap.IfnamesByDevname(openwrt.InfoFromCfg(string(b)))
-	var ifs []string
-	for _, d := range g.Devnames {
-		if i := byDev[d]; i != "" {
-			ifs = append(ifs, i)
-		}
 	}
 	if !r.apply {
 		log.Printf("GUEST (log-only): guest interfaces %v", ifs)
 		return
 	}
-	r.guests = ifs
-	err = r.ap.SetGuest(ifs, g)
+	r.failing, r.nextLook = true, now().Add(guestRetry)
+	err = r.load(ifs, g)
 	waiting := errors.Is(err, openwrt.ErrGuestGateway)
 	portalVLAN := errors.Is(err, openwrt.ErrGuestPortalVLAN)
 	switch {
 	case waiting:
-		if !retry {
+		if !retry || r.gatewayWait == 0 {
 			r.gatewayWait = guestGatewayRetry
 		}
-		r.gatewayRetry = time.Now().Add(r.gatewayWait)
+		r.gatewayRetry = now().Add(r.gatewayWait)
 		r.failed(retry, "GUEST: Guests on the shared LAN are cut off: %v. Looking for it again in 30 s, then less often", openwrt.ErrGuestGateway)
 	case err != nil && !portalVLAN:
 		r.failed(retry, "GUEST FAILED: %v", err)
@@ -460,6 +476,7 @@ func (r *guestRuntime) syncGuests(retry bool) {
 	default:
 		r.gatewayRetry = time.Time{}
 	}
+	r.failing, r.nextLook = false, now().Add(r.every())
 	if portalVLAN && !retry {
 		log.Printf("GUEST: Guest WLANs on a VLAN are cut off: %v", openwrt.ErrGuestPortalVLAN)
 	}

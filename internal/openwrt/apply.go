@@ -21,6 +21,9 @@ import (
 // RunStdin runs a command with the given stdin (used so secrets travel in
 // the session's input, never in a command line).
 func (cl *Client) RunStdin(cmd string, stdin []byte) ([]byte, error) {
+	if cl.run != nil {
+		return cl.run(cmd, stdin)
+	}
 	if cl.t.Addr == "local" {
 		if stdin == nil {
 			stdin = []byte{}
