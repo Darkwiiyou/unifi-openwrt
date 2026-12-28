@@ -49,6 +49,7 @@ type testWLAN struct {
 	ssid, sec, key, vlan, mac string // sec: open, wpa2, wpa3, mixed, ppsk, eap
 	radio                     int
 	isolate, hidden, disabled bool
+	scheduled                 bool
 }
 
 func (w testWLAN) encryption() string {
@@ -72,6 +73,9 @@ func testCfg(ws []testWLAN) Cfg {
 		c[p+"status"] = onOff[!w.disabled]
 		c[p+"l2_isolation"] = onOff[w.isolate]
 		c[p+"hide_ssid"] = strconv.FormatBool(w.hidden)
+		if w.scheduled {
+			c[p+"schedule_enabled"], c[p+"schedule_mon.0"] = "enabled", "0800-1200"
+		}
 		if w.sec != "open" {
 			c[a+"wpa"], c[a+"wpa.psk"] = "2", w.key
 			c[a+"wpa.key.1.mgmt"] = map[string]string{"wpa2": "WPA-PSK", "ppsk": "WPA-PSK", "wpa3": "SAE", "mixed": "SAE", "eap": "WPA-EAP"}[w.sec]
@@ -119,28 +123,65 @@ func better(w, old testWLAN) bool {
 	return old.sec == "open" && w.sec != "open" && w.sec != "eap"
 }
 
-// checkAir compares every AP interface of u with the WLANs the controller
-// wants, both ways. Of WLANs with one SSID and radio the best one counts.
-func checkAir(u UCI, ws []testWLAN) error {
-	type id struct{ ssid, dev string }
-	want := map[id]testWLAN{}
+type wlanID struct{ ssid, dev string }
+
+// wantedWLANs: the WLANs Plan sets up, on air or not.
+func wantedWLANs(ws []testWLAN) map[wlanID]testWLAN {
+	want := map[wlanID]testWLAN{}
 	for _, w := range ws {
-		k := id{w.ssid, fmt.Sprintf("radio%d", w.radio)}
+		k := wlanID{w.ssid, fmt.Sprintf("radio%d", w.radio)}
 		if old, dup := want[k]; !dup || better(w, old) {
 			want[k] = w
 		}
 	}
 	for k, w := range want {
-		if w.disabled || w.sec == "eap" {
+		if w.sec == "eap" {
 			delete(want, k)
 		}
 	}
-	seen := map[id]bool{}
+	return want
+}
+
+// staleStarts: The daemon installs the schedules before it applies the plan,
+// and the schedule script then switches on each section that is in its window.
+// These are the WLANs that would come up with other security than wanted, all
+// windows being open.
+func staleStarts(u UCI, ss []Schedule, ws []testWLAN) map[wlanID]string {
+	out := map[wlanID]string{}
+	want := wantedWLANs(ws)
+	for _, x := range ss {
+		s := "wireless." + x.Section
+		if u[s+".disabled"] != "1" {
+			continue
+		}
+		k := wlanID{u[s+".ssid"], u[s+".device"]}
+		w, ok := want[k]
+		key := u[s+".key"]
+		if w.sec == "ppsk" {
+			key = u["wireless.uowppsk_"+x.Section+"_s1.key"]
+		}
+		if !ok || u[s+".encryption"] != w.encryption() || w.sec != "open" && key != w.key {
+			out[k] = x.Section
+		}
+	}
+	return out
+}
+
+// checkAir compares every AP interface of u with the WLANs the controller
+// wants, both ways. Of WLANs with one SSID and radio the best one counts.
+func checkAir(u UCI, ws []testWLAN) error {
+	want := wantedWLANs(ws)
+	for k, w := range want {
+		if w.disabled {
+			delete(want, k)
+		}
+	}
+	seen := map[wlanID]bool{}
 	for s, v := range u {
 		if v != "wifi-iface" || u[s+".disabled"] == "1" {
 			continue
 		}
-		k := id{u[s+".ssid"], u[s+".device"]}
+		k := wlanID{u[s+".ssid"], u[s+".device"]}
 		w, ok := want[k]
 		if !ok {
 			return fmt.Errorf("%s: %v is on air and not wanted", s, k)
@@ -177,6 +218,11 @@ func checkAir(u UCI, ws []testWLAN) error {
 			if v := u[s+"."+o]; (v != "" && v != "0") != x {
 				return fmt.Errorf("%s: %v has %s %q, want %v", s, k, o, v, x)
 			}
+		}
+	}
+	for k, w := range want {
+		if w.scheduled && !seen[k] { // the schedule may have it off
+			delete(want, k)
 		}
 	}
 	if len(seen) != len(want) {
@@ -363,6 +409,15 @@ func TestSameSSIDTwice(t *testing.T) {
 	}
 }
 
+func winner(c Cfg, ssid, radio string) string {
+	for n, k := range Winners(c) {
+		if k == (WLANKey{ssid, radio}) {
+			return n
+		}
+	}
+	return ""
+}
+
 // Every step of the order, with the better WLAN at the higher index. The last
 // two have equal rank, so the lower index stays.
 func TestPreferWLAN(t *testing.T) {
@@ -377,7 +432,7 @@ func TestPreferWLAN(t *testing.T) {
 		"both disabled":   {"aaa.1.status=disabled", "wireless.2.status=disabled", "1"},
 	} {
 		c := ParseCfg("wireless.1.ssid=a\nwireless.1.parent=wifi0\nwireless.2.ssid=a\nwireless.2.parent=wifi0\n" + tc.first + "\n" + tc.second)
-		if got := WLANIndex(c)["a|wifi0"]; got != tc.want {
+		if got := winner(c, "a", "wifi0"); got != tc.want {
 			t.Errorf("%s: wireless.%s, want wireless.%s", name, got, tc.want)
 		}
 		if a, b := preferWLAN(c, nil, "1", "2"), preferWLAN(c, nil, "2", "1"); a != tc.want || b != tc.want {
@@ -394,8 +449,8 @@ func TestPreferWLANUntaggedPPSKOnVLAN(t *testing.T) {
 		{ssid: "a", sec: "wpa2", key: "password-two"},
 	})
 	delete(c, "aaa.1.wpa.psk_file.1.vlanid")
-	if got := WLANIndex(c)["a|wifi0"]; got != "2" {
-		t.Errorf("WLANIndex: wireless.%s, want wireless.2", got)
+	if got := winner(c, "a", "wifi0"); got != "2" {
+		t.Errorf("Winners: wireless.%s, want wireless.2", got)
 	}
 	u := testUCI()
 	applyOps(t, u, Plan(c, u, testFeatures).Ops)
@@ -405,29 +460,332 @@ func TestPreferWLANUntaggedPPSKOnVLAN(t *testing.T) {
 	}
 }
 
-// The user's own section with the SSID of a managed WLAN stays as it is, and
-// the plan says so.
-func TestOwnSectionWithManagedSSID(t *testing.T) {
+// An SSID may stand in aaa.N only. Everything that reads one must see it.
+func TestSSIDFromAAA(t *testing.T) {
+	c := testCfg([]testWLAN{{ssid: "a", sec: "open"}, {ssid: "a", sec: "wpa2", key: "password-two"}})
+	delete(c, "wireless.2.ssid")
+	c["wireless.2.btm_disassoc.status"], c["wireless.2.btm_disassoc.threshold"] = "enabled", "-70"
+	c["stamgr.1.radio"], c["stamgr.1.loadbalance.status"], c["stamgr.1.loadbalance.maxsta"] = "ng", "true", "20"
+	if got := winner(c, "a", "wifi0"); got != "2" {
+		t.Errorf("Winners: wireless.%s, want wireless.2", got)
+	}
+	if got := RoamAssist(c)["a|wifi0"]; got != -70 {
+		t.Errorf("roaming threshold %d, want -70", got)
+	}
+	delete(c, "wireless.1.ssid")
+	u := testUCI()
+	u["wireless.ap0"], u["wireless.ap0.mode"], u["wireless.ap0.device"], u["wireless.ap0.ssid"] = "wifi-iface", "ap", "radio0", "a"
+	applyOps(t, u, Plan(c, u, testFeatures).Ops)
+	if u["wireless.ap0.key"] != "password-two" || u["wireless.ap0.maxassoc"] != "20" {
+		t.Errorf("Plan: %v", u)
+	}
+}
+
+// Two sections with the SSID and radio of one WLAN, for every mix of on and
+// off, with a name before and one after "unifi_" for the one made by hand.
+func TestSectionChoice(t *testing.T) {
+	const unifi = "wireless.unifi_radio0_1"
+	wpa := testWLAN{ssid: "a", sec: "wpa2", key: "password-one"}
+	off, eap := wpa, wpa
+	off.disabled, eap.sec = true, "eap"
+	for _, name := range []string{"wireless.ap0", "wireless.zlocal"} {
+		// state: "1" on, "0" off, "" no section (own, then unifi_). want: the
+		// same after the plan. managed: The section with the current settings.
+		for i, tc := range []struct {
+			wlan            testWLAN
+			own, unifi      string
+			wantOwn, wantUn string
+			managed         string // "own", "unifi", "any": One of the two
+		}{
+			{wpa, "1", "", "1", "", "own"},     // a
+			{wpa, "1", "0", "1", "0", "own"},   // b
+			{wpa, "0", "1", "0", "1", "unifi"}, // c
+			{wpa, "1", "1", "0", "1", "unifi"}, // d
+			{wpa, "0", "0", "", "", "any"},     // e
+			{off, "1", "", "0", "", ""},        // a, WLAN off
+			{off, "1", "0", "0", "0", ""},      // b, WLAN off
+			{off, "0", "1", "0", "0", ""},      // c, WLAN off
+			{off, "1", "1", "0", "0", ""},      // d, WLAN off
+			{off, "0", "0", "0", "0", ""},      // e, WLAN off
+			{eap, "1", "1", "0", "0", ""},      // d, WLAN left off
+		} {
+			u := testUCI()
+			set := func(s, on, key string) {
+				if on == "" {
+					return
+				}
+				u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"] = "wifi-iface", "ap", "radio0", "a"
+				u[s+".encryption"], u[s+".key"], u[s+".network"], u[s+".uapsd"] = "psk2+ccmp", key, "lan", "0"
+				u[s+".hostapd_bss_options"] = "wpa_key_mgmt=WPA-PSK"
+				u[s+".disabled"] = map[string]string{"1": "0", "0": "1"}[on]
+			}
+			// The one in use has the settings of the controller, the other not.
+			ownKey, unifiKey := "password-old", "password-old"
+			if tc.managed == "own" {
+				ownKey = wpa.key
+			}
+			if tc.managed == "unifi" {
+				unifiKey = wpa.key
+			}
+			set(name, tc.own, ownKey)
+			set(unifi, tc.unifi, unifiKey)
+			c := testCfg([]testWLAN{tc.wlan})
+			r := Plan(c, u, testFeatures)
+			for _, op := range r.Ops {
+				if (tc.managed == "own" || tc.managed == "unifi") && !strings.HasPrefix(op.Key, "wireless.radio") && op.Key != name+"."+duplicateOpt && op.Key != unifi+"."+duplicateOpt && !(i == 3 && op.Key == name+".disabled") {
+					t.Errorf("%s, case %d: settled AP gets %s", name, i, op)
+				}
+			}
+			if noted := strings.Contains(strings.Join(r.Notes, "\n"), strings.TrimPrefix(name, "wireless.")+` ("a") has the SSID and radio of the managed section unifi_radio0_1`); i < 5 && noted != (i == 3) {
+				t.Errorf("%s, case %d: notes %q", name, i, r.Notes)
+			}
+			// a and b with ap0 are settled states of earlier versions
+			if len(r.Ops) > 0 && name == "wireless.ap0" && i < 2 && slices.ContainsFunc(r.Ops, func(o Op) bool { return strings.HasSuffix(o.Key, duplicateOpt) }) {
+				t.Errorf("%s, case %d: marks a section on a settled AP", name, i)
+			}
+			applyOps(t, u, r.Ops)
+			on := func(s string) string {
+				if u[s] == "" {
+					return ""
+				}
+				return map[bool]string{true: "0", false: "1"}[u[s+".disabled"] == "1"]
+			}
+			if tc.managed == "any" {
+				if err := checkAir(u, []testWLAN{tc.wlan}); err != nil {
+					t.Errorf("%s, case %d: %v", name, i, err)
+				}
+			} else if on(name) != tc.wantOwn || on(unifi) != tc.wantUn {
+				t.Errorf("%s, case %d: on air: own %q, unifi_ %q", name, i, on(name), on(unifi))
+			}
+			if r := Plan(c, u, testFeatures); len(r.Ops) > 0 {
+				t.Errorf("%s, case %d: second plan %v", name, i, r.Ops)
+			}
+		}
+	}
+}
+
+// "disabled" of a scheduled WLAN is the work of the schedule: It must not move
+// the WLAN to another section.
+func TestSectionChoiceScheduled(t *testing.T) {
+	for managed, other := range map[string]string{"wireless.ap0": "wireless.unifi_radio0_1", "wireless.unifi_radio0_1": "wireless.zlocal"} {
+		for _, off := range []string{"0", "1"} {
+			u := testUCI()
+			for _, s := range []string{managed, other} {
+				u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"] = "wifi-iface", "ap", "radio0", "a"
+			}
+			u[managed+".disabled"] = off
+			c := testCfg([]testWLAN{{ssid: "a", sec: "wpa2", key: "password-one"}})
+			c["wireless.1.schedule_enabled"], c["wireless.1.schedule_mon.0"] = "enabled", "0800-1200"
+			if s := Plan(c, u, testFeatures).Schedules; len(s) != 1 || "wireless."+s[0].Section != managed {
+				t.Errorf("%s, disabled %s: schedule on %v", managed, off, s)
+			}
+		}
+	}
+}
+
+// Of two sections made by hand with the SSID of a WLAN one is used. The other
+// is disabled, not deleted, and the plan names it.
+func TestOwnSectionsWithManagedSSID(t *testing.T) {
 	u := testUCI()
 	for _, s := range []string{"wireless.ap0", "wireless.ap1"} {
 		u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".encryption"] = "wifi-iface", "ap", "radio0", "a", "none"
 	}
-	c := testCfg([]testWLAN{{ssid: "a", sec: "wpa2", key: "password-one"}})
-	noted := func(r Result) bool {
-		return strings.Contains(strings.Join(r.Notes, "\n"), `ap1 ("a") has the SSID of a managed WLAN`)
-	}
-	r := Plan(c, u, testFeatures)
+	ws := []testWLAN{{ssid: "a", sec: "wpa2", key: "password-one"}}
+	r := Plan(testCfg(ws), u, testFeatures)
 	for _, op := range r.Ops {
-		if strings.HasPrefix(op.Key, "wireless.ap1") {
-			t.Errorf("changes the user's section: %s", op)
+		if strings.HasPrefix(op.Key, "wireless.ap1") && op.Key != "wireless.ap1."+duplicateOpt && (op.Key != "wireless.ap1.disabled" || op.Value != "1") {
+			t.Errorf("changes more than disabled and the mark: %s", op)
 		}
 	}
-	if !noted(r) || strings.Contains(strings.Join(r.Notes, "\n"), `ap0 ("a") has the SSID`) {
+	if !strings.Contains(strings.Join(r.Notes, "\n"), `ap1 ("a") has the SSID and radio of the managed section ap0`) {
 		t.Errorf("notes: %q", r.Notes)
 	}
-	u["wireless.ap1.disabled"] = "1"
-	if r := Plan(c, u, testFeatures); noted(r) {
-		t.Errorf("note about a section that is off: %q", r.Notes)
+	if err := step(t, u, ws); err != nil {
+		t.Error(err)
+	}
+}
+
+// A section that lost to another one has old settings. While the other one is
+// there it must not come back, whatever the controller or the user switches.
+func TestDuplicateStaysOff(t *testing.T) {
+	const ap0, unifi, zlocal = "wireless.ap0", "wireless.unifi_radio0_1", "wireless.zlocal"
+	wpa := testWLAN{ssid: "a", sec: "wpa2", key: "password-one"}
+	off, eap, sched := wpa, wpa, wpa
+	off.disabled, eap.sec, sched.scheduled = true, "eap", true
+	for name, tc := range map[string]struct{ winner, loser, loserOff string }{
+		"unifi_ wins over ap0":         {unifi, ap0, "0"},
+		"unifi_ wins over ap0, off":    {unifi, ap0, "1"},
+		"unifi_ wins over zlocal":      {unifi, zlocal, "0"},
+		"zlocal wins over unifi_, off": {zlocal, unifi, "1"},
+	} {
+		settle := func() UCI {
+			u := testUCI()
+			for _, s := range []string{tc.winner, tc.loser} {
+				u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".encryption"] = "wifi-iface", "ap", "radio0", "a", "none"
+			}
+			u[tc.loser+".disabled"] = tc.loserOff
+			if err := step(t, u, []testWLAN{wpa}); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if u[tc.winner+".disabled"] == "1" || u[tc.loser+".disabled"] != "1" {
+				t.Fatalf("%s: wrong winner: %v", name, u)
+			}
+			return u
+		}
+		for what, tc2 := range map[string]struct {
+			steps []testWLAN
+			hand  func(UCI)
+		}{
+			"schedule on":              {[]testWLAN{sched, wpa}, nil},
+			"off, then schedule":       {[]testWLAN{off, sched, off, wpa}, nil},
+			"left off, then schedule":  {[]testWLAN{eap, sched}, nil},
+			"loser switched on":        {[]testWLAN{wpa, sched}, func(u UCI) { u[tc.loser+".disabled"] = "0" }},
+			"both switched by hand":    {[]testWLAN{wpa, sched}, func(u UCI) { u[tc.loser+".disabled"], u[tc.winner+".disabled"] = "0", "1" }},
+			"both switched, scheduled": {[]testWLAN{sched, wpa}, func(u UCI) { u[tc.loser+".disabled"], u[tc.winner+".disabled"] = "0", "1" }},
+		} {
+			u := settle()
+			if tc2.hand != nil {
+				tc2.hand(u)
+			}
+			for i, w := range tc2.steps {
+				ws := []testWLAN{w}
+				r := Plan(testCfg(ws), u, testFeatures)
+				if x := staleStarts(u, r.Schedules, ws); len(x) > 0 {
+					t.Errorf("%s, %s, step %d: the schedule switches on %v", name, what, i, x)
+				}
+				if err := step(t, u, ws); err != nil {
+					t.Errorf("%s, %s, step %d: %v", name, what, i, err)
+				}
+				if u[tc.loser+".disabled"] != "1" {
+					t.Errorf("%s, %s, step %d: the duplicate is back", name, what, i)
+				}
+				if w == sched {
+					u[tc.winner+".disabled"] = "1" // outside the window
+					if ops := Plan(testCfg(ws), u, testFeatures).Ops; len(ops) > 0 {
+						t.Errorf("%s, %s, step %d: outside the window: %v", name, what, i, ops)
+					}
+				}
+			}
+		}
+		// Without the winner the duplicate is the only one: It is used again,
+		// with the settings of the controller and without the mark.
+		u := settle()
+		applyOps(t, u, []Op{{Del: true, Key: tc.winner}})
+		if err := step(t, u, []testWLAN{wpa}); err != nil {
+			t.Errorf("%s, winner deleted: %v", name, err)
+		}
+		if _, has := u[tc.loser+"."+duplicateOpt]; has || u[tc.loser+".disabled"] == "1" {
+			t.Errorf("%s, winner deleted: the other one is not used: %v", name, u)
+		}
+	}
+}
+
+// A new WLAN does not take the section of a duplicate either: With a schedule
+// that section would come up with the SSID and the old settings it has.
+func TestNewWLANBesideDuplicate(t *testing.T) {
+	u := testUCI()
+	for _, s := range []string{"wireless.ap0", "wireless.unifi_radio0_2"} {
+		u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".encryption"] = "wifi-iface", "ap", "radio0", "a", "none"
+	}
+	u["wireless.unifi_radio0_2.disabled"] = "1"
+	ws := []testWLAN{{ssid: "a", sec: "wpa2", key: "password-one"}, {ssid: "b", sec: "wpa2", key: "password-two", scheduled: true}}
+	if x := staleStarts(u, Plan(testCfg(ws), u, testFeatures).Schedules, ws); len(x) > 0 {
+		t.Errorf("the schedule switches on %v", x)
+	}
+	if err := step(t, u, ws); err != nil {
+		t.Error(err)
+	}
+	if u["wireless.unifi_radio0_2x2.ssid"] != "b" {
+		t.Errorf("sections: %v", u)
+	}
+	// Nor an extra section that is left over from another WLAN.
+	u["wireless.unifi_radio0_2x2.disabled"], ws[1].ssid = "1", "c"
+	if x := staleStarts(u, Plan(testCfg(ws), u, testFeatures).Schedules, ws); len(x) > 0 {
+		t.Errorf("the schedule switches on %v", x)
+	}
+	if err := step(t, u, ws); err != nil {
+		t.Error(err)
+	}
+}
+
+// A renamed or new WLAN takes the switched-off section of its own number, also
+// with a schedule, and an extra section left by another WLAN when it has none.
+func TestOldSectionReused(t *testing.T) {
+	wpa := func(ssid string, scheduled bool) testWLAN {
+		return testWLAN{ssid: ssid, sec: "wpa2", key: "password-one", scheduled: scheduled}
+	}
+	for name, tc := range map[string]struct {
+		ws   []testWLAN
+		want string
+	}{
+		"own number, scheduled": {[]testWLAN{wpa("new", true)}, "wireless.unifi_radio0_1"},
+		"extra, no schedule":    {[]testWLAN{wpa("b", false), wpa("new", false)}, "wireless.unifi_radio0_2x2"},
+	} {
+		u := testUCI()
+		for s, ssid := range map[string]string{"wireless.unifi_radio0_1": "old", "wireless.unifi_radio0_2": "b", "wireless.unifi_radio0_2x2": "old"} {
+			u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".disabled"] = "wifi-iface", "ap", "radio0", ssid, "1"
+		}
+		if err := step(t, u, tc.ws); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if u[tc.want+".ssid"] != "new" {
+			t.Errorf("%s: not in %s: %v", name, tc.want, u)
+		}
+	}
+}
+
+// Known limit, not a goal: A scheduled WLAN that is renamed while it is off,
+// and whose section number another WLAN holds, gets the next free name each
+// time. The old sections stay behind, switched off.
+func TestScheduledRenamesLeaveSections(t *testing.T) {
+	u := testUCI()
+	const base = "wireless.unifi_radio0_2"
+	u[base], u[base+".mode"], u[base+".device"], u[base+".ssid"] = "wifi-iface", "ap", "radio0", "b"
+	ws := []testWLAN{{ssid: "b", sec: "open"}, {sec: "wpa2", key: "password-one", scheduled: true}}
+	for i, ssid := range []string{"c", "d", "e"} {
+		ws[1].ssid = ssid
+		if err := step(t, u, ws); err != nil {
+			t.Fatalf("%s: %v", ssid, err)
+		}
+		s := fmt.Sprintf("%sx%d", base, i+2)
+		if u[s+".ssid"] != ssid {
+			t.Errorf("%s is not in %s: %v", ssid, s, u)
+		}
+		u[s+".disabled"] = "1" // outside the window
+	}
+	for s, ssid := range map[string]string{base + "x2": "c", base + "x3": "d"} {
+		if u[s+".ssid"] != ssid || u[s+".disabled"] != "1" {
+			t.Errorf("%s: SSID %q, disabled %q", s, u[s+".ssid"], u[s+".disabled"])
+		}
+	}
+}
+
+// For a WLAN that is off, in either status or for its security, the section is
+// the first by name, not the one that is on.
+func TestSectionChoiceOff(t *testing.T) {
+	const ap0, unifi = "wireless.ap0", "wireless.unifi_radio0_1"
+	for key, v := range map[string]string{"wireless.1.status": "disabled", "aaa.1.status": "disabled", "aaa.1.wpa.key.1.mgmt": "WPA-EAP"} {
+		u := testUCI()
+		for _, s := range []string{ap0, unifi} {
+			u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".encryption"] = "wifi-iface", "ap", "radio0", "a", "none"
+		}
+		u[ap0+".disabled"] = "1"
+		c := testCfg([]testWLAN{{ssid: "a", sec: "wpa2", key: "password-one"}})
+		c[key] = v
+		applyOps(t, u, Plan(c, u, testFeatures).Ops)
+		if u[ap0+"."+duplicateOpt] != "" || u[unifi+"."+duplicateOpt] == "" || u[unifi+".disabled"] != "1" || u[ap0+".disabled"] != "1" {
+			t.Errorf("%s=%s: not the first by name: %v", key, v, u)
+		}
+		if ops := Plan(c, u, testFeatures).Ops; len(ops) > 0 {
+			t.Errorf("%s=%s: second plan: %v", key, v, ops)
+		}
+	}
+}
+
+func TestWinnersWithoutSSID(t *testing.T) {
+	c := ParseCfg("wireless.1.parent=wifi0\nwireless.2.parent=wifi0\nwireless.2.ssid=a\n")
+	if got := Winners(c); len(got) != 1 || got["2"] != (WLANKey{"a", "wifi0"}) {
+		t.Errorf("%v", got)
 	}
 }
 
@@ -443,6 +801,7 @@ func changeWLAN(r *rand.Rand, w *testWLAN) {
 	w.vlan = []string{"", "", "77", "88"}[r.Intn(4)]
 	w.mac = []string{"", "", "", "02:00:00:00:00:01"}[r.Intn(4)]
 	w.isolate, w.hidden, w.disabled = r.Intn(3) == 0, r.Intn(4) == 0, r.Intn(6) == 0
+	w.scheduled = r.Intn(6) == 0
 }
 
 // randomEdit makes one to three changes in the controller. SSIDs may repeat.
@@ -478,16 +837,51 @@ func TestSectionsRandom(t *testing.T) {
 		radios := 1 + r.Intn(2)
 		u := testUCI()
 		if r.Intn(3) == 0 { // the user's own interface
-			u["wireless.ap0"], u["wireless.ap0.mode"], u["wireless.ap0.device"] = "wifi-iface", "ap", "radio0"
-			u["wireless.ap0.ssid"], u["wireless.ap0.encryption"], u["wireless.ap0.key"] = "a", "psk2", "password-old"
+			s := []string{"wireless.ap0", "wireless.zlocal"}[r.Intn(2)]
+			u[s], u[s+".mode"], u[s+".device"] = "wifi-iface", "ap", "radio0"
+			u[s+".ssid"], u[s+".encryption"], u[s+".key"] = "a", "psk2", "password-old"
+			if s = "wireless.unifi_radio0_2"; r.Intn(2) == 0 { // a stale one beside it
+				u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"] = "wifi-iface", "ap", "radio0", "a"
+				u[s+".encryption"], u[s+".disabled"] = "none", "1"
+			}
 		}
 		ws := []testWLAN{randomWLAN(r, radios)}
 		var log []string
+		ready := map[wlanID]testWLAN{} // set up by the last plan
 		for range 6 {
 			ws = randomEdit(r, ws, radios)
 			log = append(log, fmt.Sprintf("%+v", ws))
+			if r.Intn(4) == 0 { // the user adds or changes an interface by hand
+				s := "wireless." + []string{"ap1", "wifinet1", "zlocal"}[r.Intn(3)]
+				u[s], u[s+".mode"], u[s+".device"] = "wifi-iface", "ap", fmt.Sprintf("radio%d", r.Intn(radios))
+				u[s+".ssid"], u[s+".key"] = ws[r.Intn(len(ws))].ssid, "password-old"
+				u[s+".encryption"] = []string{"none", "psk2"}[r.Intn(2)]
+				u[s+".disabled"] = strconv.Itoa(r.Intn(4) / 3)
+				log = append(log, fmt.Sprintf("by hand: %s %q on %s", s, u[s+".ssid"], u[s+".device"]))
+				ready = nil
+			}
+			// A WLAN that was set up and keeps its security must not come up
+			// with other security when the schedule script runs.
+			want := wantedWLANs(ws)
+			for k, s := range staleStarts(u, Plan(testCfg(ws), u, testFeatures).Schedules, ws) {
+				if old, ok := ready[k]; ok && old.sec == want[k].sec && old.key == want[k].key {
+					t.Fatalf("seed %d: the schedule switches on %s with old settings\n%s", seed, s, strings.Join(log, "\n"))
+				}
+			}
+			ready = want
 			if err := step(t, u, ws); err != nil {
 				t.Fatalf("seed %d: %v\n%s", seed, err, strings.Join(log, "\n"))
+			}
+			// The schedule script switches its sections: Nothing to plan.
+			c := testCfg(ws)
+			for _, s := range Plan(c, u, testFeatures).Schedules {
+				u["wireless."+s.Section+".disabled"] = strconv.Itoa(r.Intn(2))
+			}
+			if ops := Plan(c, u, testFeatures).Ops; len(ops) > 0 {
+				t.Fatalf("seed %d: after the schedule: %v\n%s", seed, ops, strings.Join(log, "\n"))
+			}
+			if err := checkAir(u, ws); err != nil {
+				t.Fatalf("seed %d: after the schedule: %v\n%s", seed, err, strings.Join(log, "\n"))
 			}
 		}
 	}

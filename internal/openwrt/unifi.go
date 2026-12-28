@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"github.com/antoniocosta/unifi-openwrt/internal/models"
 	"github.com/antoniocosta/unifi-openwrt/internal/translate"
+	"maps"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,8 +32,9 @@ type RadioCaps struct {
 // CfgInfo is what the controller's system_cfg says about VAPs: the WLAN id
 // per SSID and the device name (athN) per SSID and radio.
 type CfgInfo struct {
-	IDs     map[string]string // ssid -> wlan id
-	DevName map[string]string // ssid + "|" + radio name (wifiN) -> athN
+	IDs      map[string]string // ssid -> wlan id, for a radio without that WLAN
+	RadioIDs map[string]string // ssid + "|" + radio name (wifiN) -> wlan id
+	DevName  map[string]string // ssid + "|" + radio name (wifiN) -> athN
 	// GuestVAP: devnames of guest VAPs (aaa.N.is_guest). Authorized: guest
 	// MACs the portal let in (filled by the daemon).
 	GuestVAP   map[string]bool
@@ -330,7 +333,11 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 				vap["anomalies"] = satAnom
 				radioSat, allSat = radioSat+satReal, allSat+satReal
 			}
-			if id, ok := info.IDs[v.SSID]; ok {
+			id, ok := info.RadioIDs[v.SSID+"|"+name]
+			if !ok {
+				id = info.IDs[v.SSID]
+			}
+			if id != "" {
 				vap["id"] = id
 			}
 			vaps = append(vaps, vap)
@@ -558,11 +565,18 @@ func pct(a, b int64) int {
 
 // InfoFromCfg reads WLAN ids and VAP device names from a system_cfg text.
 func InfoFromCfg(systemCfg string) CfgInfo {
-	info := CfgInfo{IDs: WLANIDs(systemCfg), DevName: map[string]string{}, GuestVAP: map[string]bool{}}
+	info := CfgInfo{IDs: map[string]string{}, RadioIDs: map[string]string{}, DevName: map[string]string{}, GuestVAP: map[string]bool{}}
 	cfg := translate.ParseCfg(systemCfg)
-	for k, n := range translate.WLANIndex(cfg) {
+	won := translate.Winners(cfg)
+	for _, n := range slices.Sorted(maps.Keys(won)) {
+		k := won[n].SSID + "|" + won[n].Radio
 		if d := cfg["wireless."+n+".devname"]; d != "" {
 			info.DevName[k] = d
+		}
+		id := cfg["wireless."+n+".id"]
+		info.RadioIDs[k] = id
+		if id != "" && info.IDs[won[n].SSID] == "" {
+			info.IDs[won[n].SSID] = id
 		}
 	}
 	for _, d := range translate.GuestPolicy(cfg).Devnames {
@@ -585,36 +599,6 @@ func InfoFromCfg(systemCfg string) CfgInfo {
 		}
 	}
 	return info
-}
-
-// WLANIDs reads ssid -> wlan id from a system_cfg text (wireless.N.ssid and
-// wireless.N.id lines). Values other than ids and ssids are not read.
-func WLANIDs(systemCfg string) map[string]string {
-	ssid := map[string]string{}
-	id := map[string]string{}
-	for _, line := range strings.Split(systemCfg, "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || !strings.HasPrefix(k, "wireless.") {
-			continue
-		}
-		parts := strings.Split(k, ".")
-		if len(parts) != 3 {
-			continue
-		}
-		switch parts[2] {
-		case "ssid":
-			ssid[parts[1]] = v
-		case "id":
-			id[parts[1]] = v
-		}
-	}
-	out := map[string]string{}
-	for n, s := range ssid {
-		if i, ok := id[n]; ok && s != "" {
-			out[s] = i
-		}
-	}
-	return out
 }
 
 // RadioNames maps the radio names we report (wifiN, by position) to the UCI

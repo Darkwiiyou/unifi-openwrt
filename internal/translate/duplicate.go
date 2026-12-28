@@ -4,26 +4,44 @@ package translate
 
 import "strconv"
 
-// WLANIndex maps "<ssid>|<radio name>" (wireless.N.ssid, wireless.N.parent)
-// to the wireless.N index of the WLAN that Plan sets up there.
-func WLANIndex(cfg Cfg) map[string]string {
-	out := map[string]string{}
+// WLANKey is what the daemon tells WLANs apart by: The SSID and the radio as
+// the controller names it (wireless.N.parent, "wifi0").
+type WLANKey struct{ SSID, Radio string }
+
+// Winners maps the index N of each wireless.N entry that counts to its SSID
+// and radio. Of entries with the same SSID on the same radio only the one that
+// Plan sets up is in the map. Mesh VAPs, which Plan leaves out, lose to any
+// other entry and are in the map when they are alone. Entries without an SSID
+// are left out.
+func Winners(cfg Cfg) map[string]WLANKey {
+	best := map[WLANKey]string{}
 	var vlanNet map[string]string
 	for _, n := range indices(cfg, "wireless") {
-		w := "wireless." + n + "."
-		if cfg[w+"ssid"] == "" || cfg[w+"parent"] == "" {
+		k := WLANKey{wlanSSID(cfg, n), cfg["wireless."+n+".parent"]}
+		if k.SSID == "" {
 			continue
 		}
-		k := cfg[w+"ssid"] + "|" + cfg[w+"parent"]
-		if old, dup := out[k]; dup {
+		if old, dup := best[k]; dup {
 			if vlanNet == nil {
 				vlanNet, _ = vlanNetworks(cfg, Features{})
 			}
 			n = preferWLAN(cfg, vlanNet, old, n)
 		}
-		out[k] = n
+		best[k] = n
+	}
+	out := map[string]WLANKey{}
+	for k, n := range best {
+		out[n] = k
 	}
 	return out
+}
+
+// wlanSSID is the SSID of entry N: wireless.N.ssid, else aaa.N.ssid.
+func wlanSSID(cfg Cfg, n string) string {
+	if s := cfg["wireless."+n+".ssid"]; s != "" {
+		return s
+	}
+	return cfg["aaa."+n+".ssid"]
 }
 
 // preferWLAN picks one of two WLANs with the same SSID on the same radio: An

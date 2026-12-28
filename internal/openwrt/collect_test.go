@@ -89,7 +89,7 @@ func TestTxPowerLimits(t *testing.T) {
 }
 
 func TestWLANIDs(t *testing.T) {
-	got := WLANIDs("wireless.1.ssid=HomeWiFi\nwireless.1.id=6aa0\naaa.1.wpa.psk=secret\nwireless.2.ssid=guest\n")
+	got := InfoFromCfg("wireless.1.ssid=HomeWiFi\nwireless.1.id=6aa0\naaa.1.wpa.psk=secret\nwireless.2.ssid=guest\n").IDs
 	if got["HomeWiFi"] != "6aa0" || len(got) != 1 {
 		t.Fatalf("%v", got)
 	}

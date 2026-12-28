@@ -43,7 +43,7 @@ func BandSteering(cfg Cfg) Steering {
 // dBm), as with minimum RSSI. The daemon acts on it (openwrt.RoamAssist).
 func RoamAssist(cfg Cfg) map[string]int {
 	out := map[string]int{}
-	for k, n := range WLANIndex(cfg) {
+	for n, k := range Winners(cfg) {
 		w := "wireless." + n + "."
 		if cfg[w+"btm_disassoc.status"] != "enabled" {
 			continue
@@ -55,7 +55,7 @@ func RoamAssist(cfg Cfg) map[string]int {
 		if v > 0 {
 			v -= 95
 		}
-		out[k] = v
+		out[k.SSID+"|"+k.Radio] = v
 	}
 	return out
 }

@@ -415,6 +415,37 @@ its WLANs after one is deleted), the new WLAN gets `unifi_<radio>_<N>x2`
 set up: An enabled one, then one with supported security, then one with a
 password, then the lower index.
 
+Of several sections with one SSID on one radio only one is used. For a WLAN
+that is on and has no schedule it is an enabled one, a `unifi_` one before one
+made by hand. If none is enabled, or the WLAN is off, unsupported or on a
+schedule, it is the first by name. The others are disabled, also those made by
+hand. One that was on is named in the log and gets the option `uow_duplicate`.
+One that was off already gets it, without a log line, only if its name sorts
+before the used one. A section with this option (any value counts, also `0`)
+is passed over while there is one without it, and is switched off at the next
+plan if switched on by hand. The option is removed when the section is set up
+again. To use the other section, delete `uow_duplicate` there, and delete the
+used section or set the option on it. The next plan switches over.
+
+Known limits:
+
+- The schedule script runs before the settings are written: A scheduled WLAN
+  whose security changes, or that comes back, can be on air with the previous
+  settings of its section until the apply ends, as in earlier versions.
+- After a downgrade to a version without `uow_duplicate` and an update again,
+  a marked section can hold newer settings than the used one until the next
+  apply.
+- A scheduled WLAN that is renamed while it is off, and whose
+  `unifi_<radio>_<N>` another WLAN holds, gets a new section each time. The
+  old ones stay behind, switched off.
+- On the update from 0.5.2 with a `unifi_` section and one made by hand both
+  enabled for one WLAN without a schedule, the `unifi_` one is used and gets
+  the controller's settings. The other is switched off, and clients reconnect
+  once.
+- A plan runs when the daemon starts, when the controller sends a new config,
+  and when the daemon plans again by itself (automatic channel, fast roaming
+  of other APs). A duplicate switched on by hand stays on air until then.
+
 **Automatic channel that hostapd cannot choose.** `channel 'auto'` leaves
 the choice to hostapd (ACS). On `mwl8k` (Linksys E4200 v2) hostapd chose
 channel 48 for HT40 on 5 GHz every time, a channel without an upper
