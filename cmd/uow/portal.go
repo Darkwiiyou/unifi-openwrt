@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -36,6 +37,7 @@ type portalService struct {
 	addr, token, mac string
 	server           *http.Server
 	queue            chan portalRequest
+	limit            *portalLimit // outlives the listener
 	nextWrite        time.Time
 	retryAt          time.Time
 }
@@ -86,7 +88,7 @@ func (p *portalService) configure(enabled bool) {
 	p.queue = make(chan portalRequest, 4)
 	srv := &http.Server{
 		Addr:              ln.Addr().String(),
-		Handler:           portalHandler(p.token, p.mac, p.queue),
+		Handler:           p.handler(),
 		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
 		WriteTimeout: 8 * time.Second, IdleTimeout: 5 * time.Second,
 		MaxHeaderBytes: 8 << 10,
@@ -99,6 +101,14 @@ func (p *portalService) configure(enabled bool) {
 			log.Printf("PORTAL: %v", err)
 		}
 	}()
+}
+
+// handler keeps the counts of refused cookies over a restart of the listener.
+func (p *portalService) handler() http.Handler {
+	if p.limit == nil {
+		p.limit = newPortalLimit()
+	}
+	return portalHandler(p.token, p.mac, p.queue, p.limit)
 }
 
 // Only traffic intercepted by the guest bridge may reach Accept. A
@@ -212,7 +222,31 @@ func (l *portalListener) admit(c net.Conn) net.Conn {
 	})}
 }
 
-func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {
+// The callback's mark is set on this host, so its table knows the guest.
+// A variable for the tests.
+var neighborMACs = openwrt.NeighborMACs
+
+var errPortalLimit = errors.New("too many refused requests")
+
+// portalCheck opens a cookie and checks it. neighbors are the MACs that the
+// AP has for the sender's address. bind grants access to the guest at that
+// address only. Here a cookie of another client gets the answer of a wrong
+// one, and counts as one. The redirector takes the cookie's MAC from the same
+// table, so guests behind a repeater pass.
+func portalCheck(token, ec, mac string, neighbors []string) (device.PortalGuest, error) {
+	m, err := device.DecryptEC(token, ec)
+	if err != nil {
+		return device.PortalGuest{}, err
+	}
+	g, err := device.ParsePortalGuest(m, mac, time.Now().Unix())
+	if err == nil && len(neighbors) > 0 && !slices.Contains(neighbors, g.MAC) {
+		err = fmt.Errorf("cookie is for %s, the client is %v", g.MAC, neighbors)
+	}
+	return g, err
+}
+
+// Every refused cookie gets the same answer. The reason goes to the log only.
+func portalHandler(token, mac string, queue chan<- portalRequest, limit *portalLimit) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/redirect" {
 			http.NotFound(w, r)
@@ -226,23 +260,38 @@ func portalHandler(token, mac string, queue chan<- portalRequest) http.Handler {
 			http.Error(w, "request too long", http.StatusRequestURITooLong)
 			return
 		}
-		m, err := device.DecryptEC(token, r.URL.Query().Get("ec"))
-		var g device.PortalGuest
-		if err == nil {
-			g, err = device.ParsePortalGuest(m, mac, time.Now().Unix())
-		}
-		if err != nil {
-			http.Error(w, "invalid or expired authorization", http.StatusForbidden)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		peer, err := netip.ParseAddrPort(r.RemoteAddr)
-		if err != nil || !peer.Addr().Unmap().Is4() {
+		from, err := netip.ParseAddrPort(r.RemoteAddr)
+		peer := from.Addr().Unmap()
+		if err != nil || !peer.Is4() {
 			http.Error(w, "invalid guest address", http.StatusForbidden)
 			return
 		}
-		req := portalRequest{ctx: ctx, guest: g, peer: peer.Addr().Unmap(), result: make(chan bool, 1)}
+		// A guest can get another address, so its MAC is what counts
+		src, neighbors := peer.String(), neighborMACs(peer)
+		if len(neighbors) > 0 {
+			src = neighbors[0]
+		}
+		var g device.PortalGuest
+		err = errPortalLimit
+		ec := r.URL.Query().Get("ec")
+		sum := sumCookie(ec)
+		ok, counted := limit.take(src, sum, time.Now())
+		if ok {
+			if g, err = portalCheck(token, ec, mac, neighbors); err != nil {
+				limit.refused(src, sum)
+			}
+		}
+		if err != nil {
+			limit.logRefused(peer, err, time.Now())
+			http.Error(w, "invalid or expired authorization", http.StatusForbidden)
+			return
+		}
+		if counted {
+			limit.giveBack(src)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		req := portalRequest{ctx: ctx, guest: g, peer: peer, result: make(chan bool, 1)}
 		select {
 		case queue <- req:
 			select {

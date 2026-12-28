@@ -48,7 +48,8 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
   own inform sent back to it is refused, as it has no reply type.
 - AES-CBC, used until the controller switches GCM on, has no integrity
   check.
-- The guest portal's cookie format is the controller's.
+- The guest portal's cookie format is the controller's: AES-CBC without an
+  integrity check. The AP can only parse it strictly and limit the tries.
 
 **Rules**
 
@@ -116,7 +117,9 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
    161) runs only when the controller switches SNMP on, with its
    community. The portal callback (TCP 8882) accepts only IPv4 traffic
    marked by the guest redirect rules while the portal is active. Grants
-   require a valid cookie and the current guest association. The
+   require a valid cookie and the current guest association. Every refused
+   cookie gets the same answer, and refused tries are limited per guest and
+   overall. The
    portal redirector (TCP 8085) and the guest DNS forwarder (5300) listen
    on the AP's address, so any host of the LAN can reach them: The first
    only answers with a redirect to the portal, the second only forwards
@@ -136,7 +139,9 @@ Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestGuestKeptOffRetry`, `TestGuestNeverOpen`, `TestGuestSequences`, `TestUncovered`,
 `TestGuestIfnamesAfter`, `TestGuestFollowsReload`,
 `TestGuestClosedWhenUnreadable`, `TestGuestLoadRetry`. Rule 7 `TestPortalFilter`,
-`TestPortalFairCallback`. A
+`TestPortalFairCallback`, `TestPortalSameAnswer`, `TestPortalClient`,
+`TestPortalLockout`, `TestPortalLimit`, `TestPortalLimitRestart`,
+`TestPortalCookieStrict`, `TestStrictObjectRandom`. A
 change near one of these places adds to them.
 
 Found a hole? See `SECURITY.md`: Report it in private.
@@ -1392,10 +1397,42 @@ controller copies both to the device record. Without the token the login
 can never reach the AP.
 
 The AP decrypts the cookie, checks `ap` is its own MAC and that it has not
-expired, installs the grant and redirects to `url`. An invalid cookie gets
-403. The timeout uses whole seconds rounded down. The daemon declines
+expired, installs the grant and redirects to `url`. The timeout uses whole seconds rounded down. The daemon declines
 a grant with less than one second left and ignores expired controller
 deadlines even when the same command includes a duration.
+
+CBC does not show that a cookie was altered, so:
+
+- The text must be one JSON object, no top-level key twice, with `mac` and
+  `ap` as one MAC each and `expire` as a whole number or a text of digits
+  only.
+- The text must be valid UTF-8. A real login with a non-ASCII SSID has not
+  been tested on hardware.
+- When `/proc/net/arp` has a MAC for the sender's address, the cookie must
+  name it. Without an entry the check of the association below decides.
+- Every refused cookie gets the same 403. The reason is only in the AP's
+  log, at most 5 lines at once and then one a minute. HTTP 503 means that the
+  cookie was valid and no grant was made, for example without a matching
+  association. It does not count as refused.
+- A guest has 5 refused requests in 15 minutes, then it gets the 403 unread
+  until the 15 minutes are over, also with a valid cookie. What counts is the
+  MAC in `/proc/net/arp`, so a new address gives no new tries. Without an
+  entry the address counts. Guests behind one repeater or NAT share the
+  tries. The last refused cookie again (a page loaded again) does not count.
+  For that the daemon keeps 16 bytes of its SHA-256 in memory.
+- Over all guests, first tries are limited to 300 at once and one per 3 s,
+  further tries to 20 at once and one per 10 s. A valid cookie takes nothing
+  from either.
+  - The first tries run out with more than 300 new clients that send wrong
+    cookies, then more than one every 3 s. New guests are refused while that
+    lasts. One device can do it by changing its MAC, slowly, as each MAC
+    needs a DHCP lease.
+  - Each client has 4 further tries, so 5 hostile clients can use them up for
+    a moment and about 23 can keep them used up. A guest with an earlier
+    refusal can then get 403 on a valid cookie until the budget refills. New
+    guests are not affected.
+- The counts outlive a restart of the listener, not of the
+  daemon.
 
 A new grant requires an authorized hostapd association on a guest
 interface, an unambiguous IPv4 neighbor and the association start time

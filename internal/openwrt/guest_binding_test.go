@@ -3,6 +3,9 @@
 package openwrt
 
 import (
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,5 +70,27 @@ func TestGuestGrantRules(t *testing.T) {
 func TestGuestStationsNoBSS(t *testing.T) {
 	if _, _, err := parseGuestStations(stationDump[:strings.Index(stationDump, "\nBSS")]); err == nil {
 		t.Fatal("a dump without a BSS was taken as a successful read")
+	}
+}
+
+func TestNeighborMACs(t *testing.T) {
+	defer func(f string) { arpFile = f }(arpFile)
+	arpFile = filepath.Join(t.TempDir(), "arp")
+	if err := os.WriteFile(arpFile, []byte(`IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.10       0x1         0x2         02:00:00:00:00:A1     *        br-lan
+192.0.2.11       0x1         0x0         00:00:00:00:00:00     *        br-lan
+192.0.2.12       0x1         0x0         02:00:00:00:00:a3     *        br-lan
+192.0.2.10       0x1         0x6         02:00:00:00:00:a2     *        br-guest
+192.0.2.1        0x1
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for ip, want := range map[string]string{
+		"192.0.2.10": "02:00:00:00:00:a1 02:00:00:00:00:a2", "::ffff:192.0.2.10": "02:00:00:00:00:a1 02:00:00:00:00:a2",
+		"192.0.2.11": "", "192.0.2.12": "", "192.0.2.1": "", "192.0.2.100": "",
+	} {
+		if got := strings.Join(NeighborMACs(netip.MustParseAddr(ip)), " "); got != want {
+			t.Errorf("%s: %q, want %q", ip, got, want)
+		}
 	}
 }

@@ -130,7 +130,7 @@ func TestPortalFairCallback(t *testing.T) {
 		l := newPortalListener(src, portalConnections)
 		const ap = "02:00:00:00:00:01"
 		queue := make(chan portalRequest, 1)
-		srv := &http.Server{Handler: portalHandler(testDeviceKey, ap, queue), ReadHeaderTimeout: 3 * time.Second}
+		srv := &http.Server{Handler: portalHandler(testDeviceKey, ap, queue, newPortalLimit()), ReadHeaderTimeout: 3 * time.Second}
 		srv.SetKeepAlivesEnabled(false)
 		done := make(chan error, 1)
 		go func() { done <- srv.Serve(l) }()

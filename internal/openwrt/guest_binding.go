@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -150,4 +152,32 @@ func (cl *Client) SetGuestGrants(grants map[string]GuestGrant) error {
 	}
 	_, err = cl.RunStdin("nft -f -", []byte(rules))
 	return err
+}
+
+// arpFile is the kernel's IPv4 neighbour table (a variable for the tests).
+var arpFile = "/proc/net/arp"
+
+// NeighborMACs returns the MACs that this host's neighbour table has for an
+// IPv4 address, none when it has no complete entry. An address can have an
+// entry on several interfaces.
+func NeighborMACs(ip netip.Addr) []string {
+	b, err := os.ReadFile(arpFile)
+	if err != nil {
+		return nil
+	}
+	var macs []string
+	for line := range strings.SplitSeq(string(b), "\n") {
+		f := strings.Fields(line) // IP, HW type, flags, HW address, mask, device
+		if len(f) != 6 {
+			continue
+		}
+		a, err := netip.ParseAddr(f[0])
+		flags, ferr := strconv.ParseUint(f[2], 0, 32)
+		mac := strings.ToLower(f[3])
+		if err == nil && ferr == nil && a == ip.Unmap() && flags&2 != 0 && // 2 = complete
+			macOK.MatchString(mac) && mac != "00:00:00:00:00:00" {
+			macs = append(macs, mac)
+		}
+	}
+	return macs
 }
