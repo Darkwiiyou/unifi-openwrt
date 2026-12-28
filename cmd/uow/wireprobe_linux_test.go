@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"testing"
 )
@@ -64,5 +65,44 @@ func TestARPProbe(t *testing.T) {
 	copy(asked[38:42], []byte{192, 0, 2, 2})
 	if arpProbeOwn(foreign, gw, macs) || arpProbeOwn(asked, gw, macs) || arpProbeOwn(ans, gw, macs) || arpProbeOwn(req[:30], gw, macs) {
 		t.Error("another host's request, one for another address, an answer or a short frame was taken")
+	}
+}
+
+// An interface that cannot be asked is an error, not "no answer": On "no
+// answer" the watcher keeps the wireless uplink and the cable stays out.
+func TestWireProbeMissingInterface(t *testing.T) {
+	if got := wireProbe([]string{"192.0.2.1", "1", "nosuchport0"}); got != 2 {
+		t.Errorf("exit %d for a missing interface, want 2", got)
+	}
+}
+
+func TestProbeTries(t *testing.T) {
+	no := errors.New("network is down")
+	for name, c := range map[string]struct {
+		sends          [][]error // per try, per port
+		answered, back bool
+		want           int
+	}{
+		"silence":              {[][]error{{nil}}, false, false, 1},
+		"answer":               {[][]error{{nil}}, true, false, 0},
+		"answer and own":       {[][]error{{nil}}, true, true, 0},
+		"own request":          {[][]error{{nil}}, false, true, 3},
+		"never sent":           {[][]error{{no}, {no}}, false, false, 2},
+		"one port never sent":  {[][]error{{nil, no}, {nil, no}}, false, false, 2},
+		"sent on second try":   {[][]error{{no}, {nil}}, false, false, 1},
+		"one not sent, answer": {[][]error{{nil, no}}, true, false, 0},
+	} {
+		try := -1
+		got := probeTries(len(c.sends), len(c.sends[0]),
+			func(port int) error {
+				if port == 0 {
+					try++
+				}
+				return c.sends[try][port]
+			},
+			func() (bool, bool) { return c.answered, c.back })
+		if got != c.want {
+			t.Errorf("%s: exit %d, want %d", name, got, c.want)
+		}
 	}
 }

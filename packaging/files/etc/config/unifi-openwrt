@@ -13,8 +13,10 @@ config unifi 'main'
 	option profile_caps '1'
 	# beep on Locate (APs with a speaker)
 	option locate_beep '1'
-	# 1 = mesh: when no cable has link for 20 s, uplink over Wi-Fi to the site's mesh
-	# (UniFi meshing); the wireless uplink is dropped as soon as a cable has link
+	# 1 = mesh: Uplink over Wi-Fi to the site's mesh (UniFi meshing) when no cable
+	# has link for 20 s, or when the gateway stops answering through the cable.
+	# The wired ports are out of the bridge meanwhile, so a device plugged into
+	# the AP has no network until the uplink is gone
 	option mesh_uplink '0'
 	# port of the adoption SSH responder (the controller adopts over SSH)
 	option ssh_port '2222'

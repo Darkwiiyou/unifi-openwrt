@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+# unifi-openwrt: The AP starts without a wireless uplink. The network (START=20)
+# would bridge one that a power cut left in the config next to the cable, and
+# the watcher that keeps the two apart starts last. It adds the uplink again
+# when it is needed.
+
+START=19
+
+boot() {
+	[ "$(uci -q get wireless.unifi_mesh)" = wifi-iface ] || return 0
+	uci -q delete wireless.unifi_mesh
+	uci commit wireless
+}

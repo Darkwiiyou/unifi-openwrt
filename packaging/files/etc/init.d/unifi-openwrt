@@ -85,6 +85,15 @@ start_service() {
 	fi
 }
 
+# Runs when procd has been told to end the watcher, which may take longer or
+# may not have been running (killed): "release" waits, and puts the wired ports
+# back into the bridge if the watcher has not. An older mesh.sh does not know
+# the word.
+service_stopped() {
+	[ -s /var/run/unifi-openwrt/mesh.held ] && grep -q '= release ]' /etc/unifi-openwrt/mesh.sh 2>/dev/null || return 0
+	/etc/unifi-openwrt/mesh.sh release </dev/null >/dev/null 2>&1 &
+}
+
 service_triggers() {
 	procd_add_reload_trigger unifi-openwrt
 }

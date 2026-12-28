@@ -120,6 +120,7 @@ for s in post-install post-upgrade pre-deinstall post-deinstall; do sh -n "$work
 r=$work/root
 mkdir -p "$r/usr/bin" "$r/etc/init.d" "$r/etc/config" "$r/lib/upgrade/keep.d" "$r/lib/apk/packages"
 install -m 755 packaging/files/etc/init.d/unifi-openwrt "$r/etc/init.d/unifi-openwrt"
+install -m 755 packaging/files/etc/init.d/unifi-openwrt-early "$r/etc/init.d/unifi-openwrt-early"
 install -m 644 packaging/files/etc/config/unifi-openwrt "$r/etc/config/unifi-openwrt"
 # conffiles the package does not ship go to sysupgrade's keep list
 echo /etc/unifi-openwrt/ > "$r/lib/upgrade/keep.d/$pkg"
