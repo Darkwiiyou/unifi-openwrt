@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -41,12 +42,12 @@ func TestGuestARPIsolation(t *testing.T) {
 	for _, want := range []string{
 		`iifname @guest_ifs ether type ip jump guest_source`,
 		`@th,64,24 0x010106 @th,1952,32 0x63825363 update @dhcp_requests { iifname . @ll,48,48 . @th,96,32 }`,
-		`@ll,48,48 . @nh,96,32 @guest_leases return`,
-		`@ll,0,48 . @nh,128,32 @guest_leases return`,
+		`@ll,48,48 . @nh,96,32 @guest_leases @ll,48,48 . @nh,96,32 @guest_lease_caps update @guest_leases { @ll,48,48 . @nh,96,32 } return`,
+		`@ll,0,48 . @nh,128,32 @guest_leases @ll,0,48 . @nh,128,32 @guest_lease_caps return`,
 		`arp operation request arp daddr ip 192.0.2.1 ether daddr ff:ff:ff:ff:ff:ff ether daddr set 02:00:00:00:00:01`,
 		`ether type arp oifname != "lan1" drop`,
 		`ether type arp ether daddr != 02:00:00:00:00:01 drop`,
-		`ether daddr 02:00:00:00:00:02 arp daddr ip 192.0.2.2 @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases`,
+		`ether daddr 02:00:00:00:00:02 arp daddr ip 192.0.2.2 @ll,48,48 . @nh,112,32 @guest_leases @ll,48,48 . @nh,112,32 @guest_lease_caps @nh,64,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_lease_caps`,
 		`arp operation reply iifname . ether daddr . arp daddr ip . arp saddr ip @arp_requests`,
 		`arp operation reply oifname . ether daddr . arp daddr ip . arp saddr ip @arp_requests`,
 		`iifname @guest_ifs oifname @guest_ifs drop`,
@@ -71,7 +72,7 @@ func TestGuestMissingGateway(t *testing.T) {
 		if lan.pending() != ErrGuestGateway {
 			t.Errorf("bad %q: the missing gateway is not reported", broken)
 		}
-		if strings.Contains(rs, "update @guest_leases") || strings.Contains(rs, "arp daddr ip 192.0.2.") || strings.Contains(rs, "@nh,192,32 @guest_servers") || strings.Contains(rs, "@guest_leases return") ||
+		if strings.Contains(rs, "update @guest_leases") || strings.Contains(rs, "arp daddr ip 192.0.2.") || strings.Contains(rs, "@nh,192,32 @guest_servers") || strings.Contains(rs, "@guest_lease") ||
 			!strings.Contains(rs, "chain guest_dhcp {\n\t}") ||
 			!strings.Contains(rs, "meta ibrname \"br-uow77\" goto arp_from_guest\n\t\tdrop") ||
 			strings.Count(rs, "br-uow") != 5 {
@@ -95,7 +96,7 @@ func TestGuestLeaseSync(t *testing.T) {
 		t.Fatal("missing policy marker")
 	}
 	lan.marker = "guest_policy_" + strings.Fields(after)[0]
-	if rs := rules(); strings.Contains(rs, "delete table") || strings.Contains(rs, "delete set bridge unifi_guest guest_leases") ||
+	if rs := rules(); strings.Contains(rs, "delete table") || strings.Contains(rs, "delete set bridge unifi_guest guest_lease") ||
 		strings.Contains(rs, "delete set bridge unifi_guest guest_servers") ||
 		strings.Contains(rs, "delete set bridge unifi_guest vlan_hosts") ||
 		!strings.Contains(rs, "flush table bridge unifi_guest") || !strings.Contains(rs, "delete set bridge unifi_guest authorized") {
@@ -118,6 +119,141 @@ func chainOf(t *testing.T, rs, name string) string {
 	return body
 }
 
+// A binding counts only while it is in both sets. Its own packets renew the
+// idle time, only an ACK renews the cap.
+func TestGuestLeaseCap(t *testing.T) {
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	g := translate.Guest{Portal: true, PortalURL: "http://192.0.2.7:8880/guest/s/default/", PortalHost: "192.0.2.7"}
+	rs, err := guestRuleset(guestAP2, g, dns, lan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const set = " { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout "
+	for _, want := range []string{"\tset guest_leases" + set + "24h; size 4096; }\n", "\tset guest_lease_caps" + set + "7d; size 4096; }\n"} {
+		if strings.Count(rs, want) != 1 {
+			t.Errorf("missing %q", want)
+		}
+	}
+	const (
+		ack     = "{ @th,288,48 . @th,192,32 }"
+		sender  = "@ll,48,48 . @nh,96,32 "
+		refresh = sender + "@guest_leases " + sender + "@guest_lease_caps update @guest_leases { " + sender + "} return"
+	)
+	if src := chainOf(t, rs, "guest_source"); !strings.HasSuffix(src, "\n\t\tmeta ibrname \"br-lan\" "+refresh+"\n\t\tdrop") {
+		t.Errorf("the refresh is not the last rule before the drop, behind both sets:\n%s", src)
+	}
+	if !strings.Contains(chainOf(t, rs, "guest_dhcp"), "update @guest_lease_caps "+ack+" update @guest_leases "+ack+" ") {
+		t.Error("an ACK does not renew both sets")
+	}
+	// Those two rules are the only ones that write
+	for text, n := range map[string]int{
+		"update @guest_lease_caps ": 1, "update @guest_leases ": 2,
+		"add @guest_lease": 0, "delete @guest_lease": 0, "add element": 0,
+	} {
+		if strings.Count(rs, text) != n {
+			t.Errorf("%q is there %d times, want %d", text, strings.Count(rs, text), n)
+		}
+	}
+	// Each lookup in the one set has the same lookup in the other next to it
+	lookup := regexp.MustCompile(`(@\w+,\d+,\d+ \. @\w+,\d+,\d+) @guest_leases`)
+	reads := 0
+	for _, line := range strings.Split(rs, "\n") {
+		all := strings.Count(line, "@guest_leases") - strings.Count(line, "update @guest_leases")
+		found := lookup.FindAllStringSubmatch(line, -1)
+		if len(found) != all {
+			t.Errorf("a lookup with another form:\n%s", line)
+		}
+		for _, m := range found {
+			reads++
+			if !strings.Contains(line, m[0]+" "+m[1]+" @guest_lease_caps ") {
+				t.Errorf("%q does not require the cap:\n%s", m[0], line)
+			}
+		}
+	}
+	if reads != 8 { // source, destination, and two in each of three ARP rules
+		t.Errorf("%d lookups, want 8", reads)
+	}
+}
+
+// A guest can ask for its server's MAC address as long as its binding lasts.
+func TestGuestServerLifetime(t *testing.T) {
+	lan, _ := parseGuestLAN(nativeGuestLAN, guestAP2)
+	rs := lan.arpRules(nil)
+	server := regexp.MustCompile(`update @guest_servers \{ @nh,96,32 timeout (\w+) \}`).FindAllStringSubmatch(rs, -1)
+	bound := regexp.MustCompile(`set guest_lease_caps \{.* timeout (\w+);`).FindStringSubmatch(rs)
+	if len(server) != 1 || bound == nil || server[0][1] != bound[1] {
+		t.Errorf("a learned server lives for %v, the cap is %v", server, bound)
+	}
+}
+
+// A renewal is a unicast REQUEST, and its ACK may be unicast too. Neither
+// rule asks for a broadcast, and the ACK renews both sets.
+func TestGuestLeaseRenewal(t *testing.T) {
+	lan, _ := parseGuestLAN(nativeGuestLAN, guestAP2)
+	rs := lan.arpRules(nil)
+	ruleOf := func(chain, part string) string {
+		t.Helper()
+		var found []string
+		for _, line := range strings.Split(chainOf(t, rs, chain), "\n") {
+			if strings.Contains(line, part) {
+				found = append(found, strings.TrimSpace(line))
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("%d rules with %q in %s", len(found), part, chain)
+		}
+		return found[0]
+	}
+	// The one rule before it that looks at the destination lets the subnet pass
+	if got := ruleOf("guest_source", "ip daddr"); got != `meta ibrname "br-lan" udp sport 68 udp dport 67 ip daddr != { 255.255.255.255, 192.0.2.0/24 } drop` {
+		t.Errorf("a request to a server in the subnet: %s", got)
+	}
+	if got := ruleOf("guest_source", "@dhcp_requests"); got != `meta ibrname "br-lan" udp sport 68 udp dport 67 @th,64,24 0x010106 @th,1952,32 0x63825363 update @dhcp_requests { iifname . @ll,48,48 . @th,96,32 } return` {
+		t.Errorf("the request rule: %s", got)
+	}
+	ack := ruleOf("guest_dhcp", "update ")
+	for _, set := range []string{"guest_lease_caps", "guest_leases"} {
+		if !strings.Contains(ack, "update @"+set+" { @th,288,48 . @th,192,32 }") {
+			t.Errorf("the ACK does not renew %s: %s", set, ack)
+		}
+	}
+	dhcp := chainOf(t, rs, "guest_dhcp")
+	for _, cond := range []string{"daddr", "pkttype", "broadcast", "255.255.255.255", "ff:ff", "@ll,0,", "@nh,128,"} {
+		if strings.Contains(dhcp, cond) {
+			t.Errorf("a DHCP reply depends on its destination (%s):\n%s", cond, dhcp)
+		}
+	}
+}
+
+// Writes the ruleset with short lease timers to the file that
+// UOW_GUEST_RULESET names, for a check with nft in a VM. The file with the
+// suffix .again is what an identical sync loads after it.
+func TestWriteGuestRuleset(t *testing.T) {
+	file := os.Getenv("UOW_GUEST_RULESET")
+	if file == "" {
+		t.Skip("UOW_GUEST_RULESET is not set")
+	}
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	for _, name := range []string{file, file + ".again"} {
+		rs, err := guestRuleset(guestAP2, translate.Guest{}, dns, lan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, after, _ := strings.Cut(rs, "chain guest_policy_")
+		lan.marker = "guest_policy_" + strings.Fields(after)[0]
+		for long, short := range map[string]string{guestLeaseIdle: "5s", guestLeaseCap: "15s"} {
+			long = "timeout " + long + ";"
+			if strings.Count(rs, long) != 1 {
+				t.Fatalf("%q is not there once", long)
+			}
+			rs = strings.Replace(rs, long, "timeout "+short+";", 1)
+		}
+		if err := os.WriteFile(name, []byte(rs), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Any host of the LAN may serve DHCP, for a client that asked. A guest may
 // not, on this AP or towards another one.
 func TestGuestDHCPServer(t *testing.T) {
@@ -137,12 +273,12 @@ func TestGuestDHCPServer(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"\n\t\tip saddr != 192.0.2.0/24 drop\n", "\n\t\t@th,192,32 { 0xc0000201, 0xc0000202, 0xc6336402 } drop\n", "\n\t\t@th,192,32 @guest_servers drop\n"} {
-		if i := strings.Index(dhcp, want); i < 0 || i > strings.Index(dhcp, "update @guest_leases") {
+		if i := strings.Index(dhcp, want); i < 0 || i > strings.Index(dhcp, "update @guest_lease_caps") {
 			t.Errorf("%q does not come before a lease is learned:\n%s", want, dhcp)
 		}
 	}
 	const asked = "oifname . @th,288,48 . @th,96,32 @dhcp_requests "
-	if !strings.Contains(dhcp, "@th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 "+asked+"update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 24h }") ||
+	if !strings.Contains(dhcp, "@th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 "+asked+"update @guest_lease_caps { @th,288,48 . @th,192,32 } update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 7d }") ||
 		strings.Count(dhcp, asked) != 2 || strings.Count(dhcp, "accept") != 1 || !strings.Contains(dhcp, asked+"accept") {
 		t.Errorf("a DHCP reply is not tied to a request:\n%s", dhcp)
 	}
@@ -170,7 +306,7 @@ func TestGuestServerARP(t *testing.T) {
 	const others = "ip != { 192.0.2.1, 192.0.2.2, 198.51.100.2 } "
 	for chain, want := range map[string]string{
 		"guest_arp_forward": "arp daddr " + others + "@nh,192,32 @guest_servers accept",
-		"guest_arp":         "arp daddr " + others + "@nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases goto arp_from_guest",
+		"guest_arp":         "arp daddr " + others + "@nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @ll,48,48 . @nh,112,32 @guest_lease_caps @nh,64,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_lease_caps goto arp_from_guest",
 		"guest_arp_out":     "arp saddr " + others + "@nh,112,32 @guest_servers goto arp_to_guest",
 	} {
 		if body := chainOf(t, rs, chain); !strings.Contains(body, want) || strings.Count(body, "@guest_servers") != 1 {
@@ -310,7 +446,7 @@ func TestSetGuestGateway(t *testing.T) {
 		if err := setGuest(f, guestAP2, translate.Guest{}); err != tc.want {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
-		if open := strings.Contains(f.rules, "@guest_leases return"); open != (tc.want == nil) || f.rules == "" {
+		if open := strings.Contains(f.rules, "@guest_leases "); open != (tc.want == nil) || f.rules == "" {
 			t.Errorf("%s: open for guests = %v\n%s", name, open, f.rules)
 		}
 	}

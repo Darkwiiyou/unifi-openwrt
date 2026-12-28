@@ -21,6 +21,14 @@ var ErrGuestGateway = errors.New("The gateway of br-lan is not known (no default
 // cut off. The portal needs an address of the AP in their network.
 var ErrGuestPortalVLAN = errors.New("The guest portal is not supported on a guest VLAN yet")
 
+// The lifetime of a guest's MAC/IP binding, as nft timeouts. It ends after
+// guestLeaseIdle without an IPv4 packet from the guest, and at the latest
+// guestLeaseCap after the last DHCP ACK.
+const (
+	guestLeaseIdle = "24h"
+	guestLeaseCap  = "7d"
+)
+
 // Only the native LAN shares the management gateway. Under bridge VLAN
 // filtering the L3 device is br-lan.1 but nft still sees the br-lan bridge.
 // The bridge knows the gateway's port only while it has seen a frame from it
@@ -220,17 +228,20 @@ func (lan guestLAN) arpRules(servers []string) string {
 		// An ACK without an address (DHCPINFORM) passes and binds nothing.
 		// Offsets in bits from the UDP header: BOOTP op/htype/hlen (64),
 		// xid (96), yiaddr (192), chaddr (288), cookie and message type
-		// (1952). The 24h binding timeout is fixed, not DHCP option 51.
+		// (1952). The lifetime of a binding is fixed, as nft cannot use DHCP
+		// option 51 as a timeout. Only an ACK writes guest_lease_caps, and a
+		// binding counts only while it is in both sets. The server stays known
+		// as long, so that the guest can ask for its MAC at a renewal.
 		dst.WriteString(`		iifname != @guest_ifs udp sport 67 udp dport 68 jump guest_dhcp
 		udp sport 67 udp dport 68 drop
-		meta obrname "br-lan" @ll,0,48 . @nh,128,32 @guest_leases return
+		meta obrname "br-lan" @ll,0,48 . @nh,128,32 @guest_leases @ll,0,48 . @nh,128,32 @guest_lease_caps return
 `)
 		fmt.Fprintf(&dhcp, `		ip saddr != %s drop
 		@th,192,32 { %s } drop
 		@th,192,32 @guest_servers drop
-		meta obrname "br-lan" @th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 oifname . @th,288,48 . @th,96,32 @dhcp_requests update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 24h }
+		meta obrname "br-lan" @th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 oifname . @th,288,48 . @th,96,32 @dhcp_requests update @guest_lease_caps { @th,288,48 . @th,192,32 } update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout %s }
 		meta obrname "br-lan" @th,64,24 0x020106 oifname . @th,288,48 . @th,96,32 @dhcp_requests accept
-`, lan.subnet, ownHex)
+`, lan.subnet, ownHex, guestLeaseCap)
 		// A renewal sent to a server behind a relay would get its answer from
 		// outside the subnet. Without one the client asks by broadcast.
 		fmt.Fprintf(&req, `		meta ibrname "br-lan" udp sport 68 udp dport 67 ip daddr != { 255.255.255.255, %s } drop
@@ -242,7 +253,9 @@ func (lan guestLAN) arpRules(servers []string) string {
 		iifname @guest_ifs meta ibrname "br-lan" ether type arp oifname != %[1]q drop
 		iifname @guest_ifs meta ibrname "br-lan" ether type arp ether daddr != %[2]s drop
 `, lan.uplink, lan.gatewayMAC, own)
-		src.WriteString(`		meta ibrname "br-lan" @ll,48,48 . @nh,96,32 @guest_leases return
+		// The guest's own packets keep its binding from going idle. An update
+		// adds a missing element, so both sets have to match before it.
+		src.WriteString(`		meta ibrname "br-lan" @ll,48,48 . @nh,96,32 @guest_leases @ll,48,48 . @nh,96,32 @guest_lease_caps update @guest_leases { @ll,48,48 . @nh,96,32 } return
 `)
 		for _, peer := range [][2]string{{lan.gateway, lan.gatewayMAC}, {lan.local, lan.mac}} {
 			ip, mac := peer[0], peer[1]
@@ -252,17 +265,18 @@ func (lan guestLAN) arpRules(servers []string) string {
 			// Turn broadcasts into unicast before the bridge selects ports.
 			fmt.Fprintf(&pre, `		iifname @guest_ifs meta ibrname "br-lan" arp operation request arp daddr ip %s ether daddr ff:ff:ff:ff:ff:ff ether daddr set %s
 `, ip, mac)
-			fmt.Fprintf(&in, `		meta ibrname "br-lan" ether daddr %s arp daddr ip %s @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases goto arp_from_guest
+			fmt.Fprintf(&in, `		meta ibrname "br-lan" ether daddr %s arp daddr ip %s @ll,48,48 . @nh,112,32 @guest_leases @ll,48,48 . @nh,112,32 @guest_lease_caps @nh,64,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_lease_caps goto arp_from_guest
 `, mac, ip)
 			fmt.Fprintf(&out, `		meta obrname "br-lan" ether saddr %[1]s arp saddr ether %[1]s arp saddr ip %[2]s goto arp_to_guest
 `, mac, ip)
 		}
-		fmt.Fprintf(&in, `		meta ibrname "br-lan" arp daddr ip != { %s } @nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases goto arp_from_guest
+		fmt.Fprintf(&in, `		meta ibrname "br-lan" arp daddr ip != { %s } @nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @ll,48,48 . @nh,112,32 @guest_lease_caps @nh,64,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_lease_caps goto arp_from_guest
 `, own)
 		fmt.Fprintf(&out, `		meta obrname "br-lan" arp saddr ip != { %s } @nh,112,32 @guest_servers goto arp_to_guest
 `, own)
 	}
-	return fmt.Sprintf(`	set guest_leases { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout 24h; size 4096; }
+	return fmt.Sprintf(`	set guest_leases { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout %s; size 4096; }
+	set guest_lease_caps { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout %s; size 4096; }
 	set dhcp_requests { typeof iifname . @ll,48,48 . @th,96,32; flags dynamic,timeout; timeout 1m; size 4096; }
 	set guest_servers { typeof @nh,96,32; flags dynamic,timeout; size 256;%s }
 	set vlan_hosts { type ifname . ether_addr . ipv4_addr; flags dynamic,timeout; timeout 1h; size 4096; }
@@ -304,5 +318,5 @@ func (lan guestLAN) arpRules(servers []string) string {
 		oifname @guest_ifs meta obrname "br-lan" ether type ip udp sport 67 udp dport 68 jump guest_dhcp
 		oifname @guest_ifs meta obrname "br-lan" ether type ip udp sport 67 udp dport 68 drop
 	}
-`, nftElements(strings.Join(hex, ", ")), req.String(), src.String(), dhcp.String(), dst.String(), pre.String(), fwd.String(), in.String(), out.String())
+`, guestLeaseIdle, guestLeaseCap, nftElements(strings.Join(hex, ", ")), req.String(), src.String(), dhcp.String(), dst.String(), pre.String(), fwd.String(), in.String(), out.String())
 }

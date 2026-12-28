@@ -1160,16 +1160,51 @@ server. A reply without an address (DHCPINFORM) binds nothing.
 Behind a DHCP relay a client sends its first renewal straight to the server.
 If that server is outside the subnet the request is dropped. The client then
 asks by broadcast late in its lease (after 7/8 of it by default), the relay
-answers and the binding is renewed. With a lease of more than about 27 hours
-the 24 hour binding ends before that, and the guest is cut off until then.
+answers and the binding is renewed. With a lease of more than 8 days the
+binding ends before that, and the guest is cut off until then.
 The AP drops DHCP server replies that a guest sends, so its guests cannot
 serve DHCP to the guests of another AP either. A client request and
 matching ACK establish the MAC and IPv4 pair. The ACK must start its
-options with the DHCP message type. A binding lasts at most 24 hours from
-the last matching ACK. This fixed limit can differ from the server's lease
-time: With a lease of more than about 48 hours a guest that never moves and
-renews at half the lease outlives its binding, without a relay too. An
-identical sync retains bindings. A policy change, an AP reboot or roaming
+options with the DHCP message type.
+
+A binding ends after 24 hours in which nothing renewed it. An IPv4 packet with
+the bound MAC and address starts the 24 hours again, unless it is a DHCP
+request: There the server's ACK does. ARP alone does not. At the latest a
+binding ends 7 days after the last matching ACK, whatever the guest sends.
+Only an ACK starts the 7 days again. The rules keep two sets for this,
+`guest_leases` (24 hours) and `guest_lease_caps` (7 days), and a binding
+counts only while it is in both.
+
+The server's lease time plays no part, as the rules cannot read it reliably.
+An active binding can outlive the original lease: A guest that keeps sending
+can keep an address after its lease has ended, up to 7 days after the last
+ACK, even if the server has given the address to another client by then. It
+can never use an address that no server gave it.
+
+A release does not end a binding either. A guest can take an address, release
+it and keep the binding for up to 7 days by sending from it. Meanwhile it can
+answer ARP requests for that address from the gateway, the AP and the servers
+named below, so their traffic for a later holder of the address can reach the
+guest instead. The later holder can be an ordinary LAN client, as the guests
+share the address pool with the LAN. With the earlier fixed limit this window
+was 24 hours.
+
+The other way round, a guest that is silent for 24 hours, or that gets no ACK
+for 7 days, loses access until its next DHCP exchange, even if its lease still
+runs. A client that renews at half the lease meets the second limit with
+leases of more than 14 days.
+
+Each set holds 4096 bindings. A guest can fill them: It can collect many
+addresses with one MAC address by request and release, or keep changing its
+MAC address. New guests then get a lease but no access until entries expire.
+Entries in the cap set stay for 7 days, also after that guest has left.
+Existing bindings still renew. A restart of the AP or any change of the guest
+rules clears both sets.
+
+A DHCP server that has answered a guest stays known for 7 days after its last
+ACK, as long as the binding can last. The guest needs its MAC address to renew.
+
+An identical sync retains bindings. A policy change, an AP reboot or roaming
 to this AP requires a new DHCP exchange. Bindings are local to each AP, and
 many clients do not repeat DHCP when they roam within one SSID. Such a
 guest has no access on the new AP until it does. Static IPv4 guests on this
