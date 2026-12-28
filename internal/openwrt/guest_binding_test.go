@@ -26,7 +26,7 @@ func TestGuestStations(t *testing.T) {
 		strings.Replace(stationDump, "\nBSS", "\n192.0.2.4 0x1 0x2 02:00:00:00:00:03 * br-lan\nBSS", 1),
 		stationDump + strings.Replace(stationDump[strings.Index(stationDump, "\nBSS"):], "phy0-ap1", "phy1-ap1", 1),
 	} {
-		if live, err := parseGuestStations(s); err != nil || len(live) != 0 {
+		if live, _, err := parseGuestStations(s); err != nil || len(live) != 0 {
 			t.Fatal("invalid association", live, err)
 		}
 	}
@@ -34,8 +34,8 @@ func TestGuestStations(t *testing.T) {
 
 func TestGuestGrantRules(t *testing.T) {
 	const mac = "02:00:00:00:00:03"
-	live, err := parseGuestStations(stationDump)
-	if err != nil || len(live) != 1 {
+	live, up, err := parseGuestStations(stationDump)
+	if err != nil || len(up) != 1 || up[0] != "phy0-ap1" || len(live) != 1 {
 		t.Fatal(live, err)
 	}
 	now := time.Now()
@@ -47,11 +47,25 @@ func TestGuestGrantRules(t *testing.T) {
 	} {
 		rules, err := guestGrantRules(map[string]GuestGrant{mac: {live[mac], now.Add(tt.ttl)}}, now)
 		if tt.want == "" {
-			if err == nil || rules != "" {
+			if err != nil || strings.Contains(rules, "add element") {
 				t.Fatal("issued expired grant")
 			}
 		} else if err != nil || !strings.Contains(rules, `{ "phy0-ap1" . 02:00:00:00:00:03 . 192.0.2.3 timeout `+tt.want+" }") {
 			t.Fatal(rules, err)
 		}
+	}
+	// One guest in its last second does not cost the others their access
+	const other = "02:00:00:00:00:04"
+	rules, err := guestGrantRules(map[string]GuestGrant{mac: {live[mac], now.Add(time.Hour)}, other: {live[mac], now.Add(time.Millisecond)}}, now)
+	if err != nil || !strings.Contains(rules, mac) || strings.Contains(rules, other) {
+		t.Fatal("expiring guest not skipped alone", rules, err)
+	}
+}
+
+// While hostapd or ubus restarts no BSS is listed. That says nothing about
+// the guests.
+func TestGuestStationsNoBSS(t *testing.T) {
+	if _, _, err := parseGuestStations(stationDump[:strings.Index(stationDump, "\nBSS")]); err == nil {
+		t.Fatal("a dump without a BSS was taken as a successful read")
 	}
 }

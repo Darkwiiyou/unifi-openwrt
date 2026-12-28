@@ -33,14 +33,21 @@ redirector.url=http://192.0.2.1/guest/
 type fakeGuestAP struct {
 	rules, grants int
 	grantErr      error
+	readErr       error
+	guestErr      error
+	collectErr    error
+	looks         int      // for the gateway
+	steps         []string // looks and grants in order
+	cleared       int      // grants replaced by none
+	up            []string // interfaces of hostapd, nil = all
 	stations      map[string]openwrt.GuestStation
 	installed     map[string]openwrt.GuestGrant
 }
 
 func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
-	return &openwrt.Snapshot{Radios: []openwrt.Radio{{VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, nil
+	return &openwrt.Snapshot{Radios: []openwrt.Radio{{VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, a.collectErr
 }
-func (a *fakeGuestAP) SetGuest([]string, translate.Guest) error   { a.rules++; return nil }
+func (a *fakeGuestAP) SetGuest([]string, translate.Guest) error   { a.rules++; return a.guestErr }
 func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; return a.grantErr }
 
 func newGuestRuntime(t *testing.T, apply bool) (*guestRuntime, *fakeGuestAP) {
@@ -247,6 +254,9 @@ func TestPortalGrantFailures(t *testing.T) {
 func TestPortalBusyDuringApply(t *testing.T) {
 	g, ap := newGuestRuntime(t, true)
 	guestReply(t, g, device.Reply{Type: "setparam", SystemCfg: guestConfig})
+	if g.portal.server == nil {
+		t.Fatal("the portal listener did not start")
+	}
 	ec, err := device.EncryptEC(g.portal.token, map[string]any{"mac": "02:00:00:00:00:03", "ap": g.portal.mac, "expire": time.Now().Unix() + 600})
 	if err != nil {
 		t.Fatal(err)
@@ -279,8 +289,13 @@ func TestGuestRestoreFailure(t *testing.T) {
 	g.session.S.Guests = map[string]int64{"02:00:00:00:00:03": time.Now().Unix() + 600}
 	ap.grantErr = errors.New("grant unavailable")
 	g.afterReboot()
-	if ap.grants != 1 || len(g.session.S.Guests) != 0 {
-		t.Fatal("failed restore still treated as active")
+	if ap.grants != 1 || len(g.session.S.Guests) != 1 {
+		t.Fatal("failed restore dropped the login")
+	}
+	ap.grantErr = nil
+	g.tick()
+	if ap.grants != 2 || len(ap.installed) != 1 {
+		t.Fatal("grant not restored by the next refresh")
 	}
 }
 
@@ -305,6 +320,9 @@ func TestPortalRevocation(t *testing.T) {
 	g, ap := newGuestRuntime(t, true)
 	guestReply(t, g, device.Reply{Type: "setparam", SystemCfg: guestConfig, CfgVersion: "one"})
 	p, x := g.portal, g.session
+	if p.server == nil {
+		t.Fatal("the portal listener did not start")
+	}
 	const client, other = "02:00:00:00:00:04", "02:00:00:00:00:05"
 	path := filepath.Join(x.StateDir, "state.json")
 	end := time.Now().Unix() + 600

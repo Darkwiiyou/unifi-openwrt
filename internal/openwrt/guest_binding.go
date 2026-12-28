@@ -40,22 +40,27 @@ for obj in $(ubus list 'hostapd.*'); do
 done
 `
 
-func (cl *Client) GuestStations() (map[string]GuestStation, error) {
+// GuestStations returns the associated stations by MAC and the interfaces
+// that hostapd serves now. A missing interface says nothing about its guests.
+func (cl *Client) GuestStations() (map[string]GuestStation, []string, error) {
 	out, err := cl.Run(guestStationScript)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return parseGuestStations(string(out))
 }
 
 var stationSince = regexp.MustCompile(`^[0-9]+\.[0-9]+s$`)
 
-func parseGuestStations(data string) (map[string]GuestStation, error) {
+func parseGuestStations(data string) (map[string]GuestStation, []string, error) {
 	boot, first, ok := strings.Cut(data, "\n")
 	if !ok || len(boot) != 36 {
-		return nil, errors.New("missing AP boot ID")
+		return nil, nil, errors.New("missing AP boot ID")
 	}
 	sections := strings.Split(first, "\nBSS ")
+	if len(sections) == 1 {
+		return nil, nil, errors.New("No BSS in the hostapd station dump")
+	}
 	ips := make(map[string]netip.Addr)
 	owners := make(map[netip.Addr]string)
 	ambiguous := make(map[string]bool)
@@ -79,6 +84,7 @@ func parseGuestStations(data string) (map[string]GuestStation, error) {
 	}
 	stations := make(map[string]GuestStation)
 	seen := make(map[string]bool)
+	var up []string
 	for _, sec := range sections[1:] {
 		iface, rest, _ := strings.Cut(sec, "\n")
 		body, dump, ok := strings.Cut(rest, "\nIW\n")
@@ -86,8 +92,9 @@ func parseGuestStations(data string) (map[string]GuestStation, error) {
 			Clients map[string]struct{ Assoc, Authorized bool }
 		}
 		if !ok || !ifnameOK.MatchString(iface) || json.Unmarshal([]byte(body), &h) != nil || h.Clients == nil {
-			return nil, errors.New("invalid hostapd station dump")
+			return nil, nil, errors.New("invalid hostapd station dump")
 		}
+		up = append(up, iface)
 		since := make(map[string]string)
 		var current string
 		for line := range strings.SplitSeq(dump, "\n") {
@@ -113,11 +120,12 @@ func parseGuestStations(data string) (map[string]GuestStation, error) {
 			}
 		}
 	}
-	return stations, nil
+	return stations, up, nil
 }
 
 // Replace only the timed set in one transaction. A stalled daemon
-// cannot leave a long-lived grant on the AP.
+// cannot leave a long-lived grant on the AP. A guest in its last second is
+// left out, the others keep their access.
 func guestGrantRules(grants map[string]GuestGrant, now time.Time) (string, error) {
 	var b strings.Builder
 	b.WriteString("flush set bridge unifi_guest authorized\n")
@@ -128,7 +136,7 @@ func guestGrantRules(grants map[string]GuestGrant, now time.Time) (string, error
 		}
 		seconds, err := guestSeconds(min(6*time.Second, g.End.Sub(now)))
 		if err != nil {
-			return "", err
+			continue
 		}
 		fmt.Fprintf(&b, "add element bridge unifi_guest authorized { %q . %s . %s timeout %ds }\n", s.Iface, mac, s.IP, seconds)
 	}

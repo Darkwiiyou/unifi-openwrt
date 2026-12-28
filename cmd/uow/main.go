@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/antoniocosta/unifi-openwrt/internal/models"
@@ -552,7 +553,7 @@ func main() {
 				guests.authorize(req, statePath)
 				continue
 			case <-guestTick.C:
-				guests.refreshGrants(false)
+				guests.tick()
 				continue
 			case <-stop:
 				log.Printf("stopped by signal")
@@ -1003,9 +1004,13 @@ func runAction(ap *openwrt.Client, a string, guests *guestRuntime) {
 		if guests.apply {
 			if err := guests.bind(mac, x.S.Guests[mac], netip.Addr{}); err != nil {
 				log.Printf("authorize guest: %v", err)
-				delete(x.S.Guests, mac)
-				delete(x.S.GuestBindings, mac)
-				guests.refreshGrants(true)
+				// A failed read or nft run does not end a login that is bound
+				gone := errors.Is(err, errNoGuest)
+				if gone || x.S.GuestBindings[mac] == "" {
+					delete(x.S.Guests, mac)
+					delete(x.S.GuestBindings, mac)
+				}
+				guests.refreshGrants(gone)
 			}
 			guests.saveBindings()
 		}

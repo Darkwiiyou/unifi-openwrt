@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/translate"
@@ -28,6 +29,13 @@ func (s *Snapshot) IfnamesByDevname(info CfgInfo) map[string]string {
 }
 
 var ifnameOK = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
+
+func nftElements(s string) string {
+	if s == "" {
+		return ""
+	}
+	return " elements = { " + s + " };"
+}
 
 // guestRuleset renders the nftables bridge table for guest interfaces.
 func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLAN) (string, error) {
@@ -99,11 +107,9 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	for i, n := range ifnames {
 		q[i] = `"` + n + `"`
 	}
-	elem := func(s string) string {
-		if s == "" {
-			return ""
-		}
-		return " elements = { " + s + " };"
+	servers := slices.Clone(dns)
+	if g.Portal && !slices.Contains(dns, g.PortalHost) {
+		servers = append(servers, g.PortalHost)
 	}
 	rs := fmt.Sprintf(`table bridge unifi_guest
 delete table bridge unifi_guest
@@ -142,7 +148,7 @@ table bridge unifi_guest {
 		iifname @guest_ifs jump guest_in
 	}
 }
-`, " elements = { "+strings.Join(q, ", ")+" };", elem(restricted), elem(pre), elem(dnsl), redirect, lan.arpRules(), portalAllow, portalTail)
+`, nftElements(strings.Join(q, ", ")), nftElements(restricted), nftElements(pre), nftElements(dnsl), redirect, lan.arpRules(servers), portalAllow, portalTail)
 	return lan.retainLeases(rs), nil
 }
 
@@ -156,18 +162,47 @@ nft list table ip unifi_guest_nat >/dev/null 2>&1 && nft delete table ip unifi_g
 
 // SetGuest installs (or, with no interfaces, removes) the guest rules and
 // the guest DNS forwarder. Runtime only: call again after an AP reboot.
+// ErrGuestGateway means that the rules are in place and still closed for
+// guests on br-lan.
 func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
+	return setGuest(cl, ifnames, g)
+}
+
+// GuestGateway looks for the gateway again and changes no rules. The error
+// is ErrGuestGateway while guests on br-lan have to stay cut off.
+func (cl *Client) GuestGateway(ifnames []string) error {
+	lan, _, err := readGuestLAN(cl, ifnames)
+	if err != nil {
+		return err
+	}
+	return lan.pending()
+}
+
+type guestRunner interface {
+	Run(cmd string) ([]byte, error)
+	RunStdin(cmd string, stdin []byte) ([]byte, error)
+}
+
+func readGuestLAN(cl guestRunner, ifnames []string) (guestLAN, []string, error) {
+	out, err := cl.Run(guestLANScript)
+	if err != nil {
+		return guestLAN{}, nil, err
+	}
+	lan, dns := parseGuestLAN(string(out), ifnames)
+	return lan, dns, nil
+}
+
+func setGuest(cl guestRunner, ifnames []string, g translate.Guest) error {
 	if len(ifnames) == 0 {
 		_, err := cl.Run(`nft list table bridge unifi_guest >/dev/null 2>&1 && nft delete table bridge unifi_guest; ` + guestDNSStop + "\n" + portalStop)
 		return err
 	}
 	// the LAN's DNS servers and gateway as the AP learnt them; the bridge
 	// MAC and address (for the DNS redirect)
-	out, err := cl.Run(guestLANScript)
+	lan, dns, err := readGuestLAN(cl, ifnames)
 	if err != nil {
 		return err
 	}
-	lan, dns := parseGuestLAN(string(out))
 	// forwarder: DNS only (no dhcp-range = no DHCP), on the AP's address,
 	// side port, upstream = the LAN's DNS
 	fwd := ""
@@ -188,17 +223,17 @@ NAT
 	}
 	rs, err := guestRuleset(ifnames, g, dns, lan)
 	if err == nil {
-		err = cl.loadGuestRules("set -e\n"+fwd, rs)
+		err = loadGuestRules(cl, "set -e\n"+fwd, rs)
 	}
 	if err == nil {
-		return nil
+		return lan.pending()
 	}
 	// The controller's guest settings could not be applied. The guest WLAN
 	// is on the air all the same, so its clients are cut off: Without rules
 	// they would be ordinary clients of the LAN.
 	closed, cerr := guestClosed(ifnames)
 	if cerr == nil {
-		cerr = cl.loadGuestRules("set -e\n", closed)
+		cerr = loadGuestRules(cl, "set -e\n", closed)
 	}
 	if cerr != nil {
 		return fmt.Errorf("%v; cutting the guests off failed too: %v", err, cerr)
@@ -207,7 +242,7 @@ NAT
 }
 
 // loadGuestRules runs pre and loads ruleset rs.
-func (cl *Client) loadGuestRules(pre, rs string) error {
+func loadGuestRules(cl guestRunner, pre, rs string) error {
 	script := pre + "nft -f /var/run/unifi-openwrt/guest.nft\nrm -f /var/run/unifi-openwrt/guest.nft\n"
 	if _, err := cl.RunStdin(runDirScript+` && cat > /var/run/unifi-openwrt/guest.nft`, []byte(rs)); err != nil {
 		return fmt.Errorf("guest rules: %v", err)

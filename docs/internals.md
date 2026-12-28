@@ -96,7 +96,10 @@ Tests that fail when a rule is broken: Rule 1 `TestInformOnceKey`,
 Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestUCIBatchControlCharacters`. Rule 4 `TestNoSharedTempFiles`,
 `TestRuntimeDirectory`. Rule 5 `TestSecretsInThePlanText`,
-`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`. Rule 7 `TestPortalFilter`,
+`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`,
+`TestGuestMissingGateway`, `TestGuestDHCPServer`,
+`TestGuestUplinkIsNoGuest`, `TestGuestFrameTypes`,
+`TestSetGuestGateway`. Rule 7 `TestPortalFilter`,
 `TestPortalFairCallback`. A
 change near one of these places adds to them.
 
@@ -1123,18 +1126,68 @@ allows established or related IPv4 return traffic and drops unsolicited
 IPv4. These rules are runtime only and disappear with the last guest WLAN.
 
 Prefer a routed guest VLAN. On the shared `br-lan` bridge the AP needs
-a learned port and neighbor entry for the gateway, which must also serve
-DHCP. A client request and matching gateway ACK establish the MAC and
-IPv4 pair. The ACK must start its options with the DHCP message type.
-A binding lasts at most 24 hours from the last matching ACK. This fixed
-limit can differ from the server's lease time. An identical sync retains
-bindings. A policy change or AP reboot requires a new DHCP exchange.
-Static IPv4 guests on this bridge cannot use this path.
+a learned port and neighbor entry for the default gateway of `br-lan`, and
+an address in its subnet. It pings the gateway before it reads them. If the
+bridge still does not know the port it flushes the neighbor entry and pings
+again, so the gateway has to answer an ARP request. A gateway that drops
+pings is found too. Until all is known the guests on this bridge stay cut
+off, DHCP included. The log says so once per configuration. The daemon
+looks again after 30 seconds and doubles the wait up to 10 minutes. It
+only loads the rules again when the gateway is there, so guests on other
+bridges are not interrupted meanwhile. An AP whose default route does not
+go through `br-lan` or `br-lan.1` never opens the shared bridge. A guest
+interface is never taken as the gateway's port.
 
-Shared-LAN guest ARP is limited to the AP and gateway. The bridge tracks
-requests for ten seconds and only passes corresponding replies. Tagged
-guest networks on separate `br-uow` bridges use their own DHCP and gateway
-infrastructure. Apply inter-network access rules at their router.
+Guest frames other than IPv4, ARP and EAPOL are dropped on arrival. That
+includes frames with a VLAN tag, VLAN 0 as well. A bridge that filters VLANs
+would remove the tag after the source checks had missed the packet. The
+802.2 update frame that the Wi-Fi driver sends for a new station is dropped
+too, so the bridge learns the port of a guest that roamed here from its
+first IPv4, ARP or EAPOL frame.
+
+Any host in the subnet of `br-lan` that is not a guest interface of this AP
+may serve DHCP: The gateway, a relay, another server or the AP itself. There
+is no DHCP snooping for the LAN side: A wired host or a client of an
+ordinary WLAN can act as DHCP server for the guests, as it can for every
+other client of the LAN. Replies only pass to a guest that sent the matching
+request within the last minute. Replies from outside the subnet are dropped,
+and so are guests' requests to servers there: A guest could otherwise ask a
+server of its own on the internet for any address. No reply can give a guest
+the address of the gateway, the AP, a DNS server, the portal host or a DHCP
+server. A reply without an address (DHCPINFORM) binds nothing.
+
+Behind a DHCP relay a client sends its first renewal straight to the server.
+If that server is outside the subnet the request is dropped. The client then
+asks by broadcast late in its lease (after 7/8 of it by default), the relay
+answers and the binding is renewed. With a lease of more than about 27 hours
+the 24 hour binding ends before that, and the guest is cut off until then.
+The AP drops DHCP server replies that a guest sends, so its guests cannot
+serve DHCP to the guests of another AP either. A client request and
+matching ACK establish the MAC and IPv4 pair. The ACK must start its
+options with the DHCP message type. A binding lasts at most 24 hours from
+the last matching ACK. This fixed limit can differ from the server's lease
+time: With a lease of more than about 48 hours a guest that never moves and
+renews at half the lease outlives its binding, without a relay too. An
+identical sync retains bindings. A policy change, an AP reboot or roaming
+to this AP requires a new DHCP exchange. Bindings are local to each AP, and
+many clients do not repeat DHCP when they roam within one SSID. Such a
+guest has no access on the new AP until it does. Static IPv4 guests on this
+bridge cannot use this path.
+
+Shared-LAN guest ARP is limited to the AP, the gateway, the LAN's DNS
+servers as the AP knows them, the portal host and the DHCP servers that
+have answered a guest. A guest needs the MAC address of a DNS server on its
+own subnet before it can send the query that the AP intercepts. What guests
+may send to these hosts does not change. Other pre-allowed hosts on the
+same subnet cannot be resolved. The bridge tracks requests for ten seconds
+and only passes corresponding replies. Tagged guest networks on separate
+`br-uow` bridges use their own DHCP and gateway infrastructure. Apply
+inter-network access rules at their router.
+
+`br-lan` may have several subnets. The rules use the AP's address in the
+gateway's subnet, as the kernel asks for a guest's MAC address from there.
+The DNS forwarder listens on the first address, where nft `redirect` sends
+the queries.
 
 ### Portal
 
@@ -1193,7 +1246,12 @@ reported by `iw` in AP boot time. The callback source must match the
 neighbor IP. The firewall matches the interface, MAC and IPv4 together.
 The daemon records the boot ID and association start time with the grant.
 Restarting the daemon retains access only for an unchanged association.
-A reconnect, roam or missing neighbor can require a fresh login.
+A reconnect, roam or missing neighbor can require a fresh login. Guests of
+an interface that hostapd does not serve at the moment keep their login
+without access. After a failed read of the associations or a failed
+firewall update the daemon keeps the logins and renews the entries when it
+works again. If that happens while a guest is being removed, all guests
+lose access until then.
 
 The inform loop rechecks active grants every two seconds while idle.
 Each firewall entry expires within six seconds without renewal. A long

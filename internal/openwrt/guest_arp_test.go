@@ -3,6 +3,9 @@
 package openwrt
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,17 +14,22 @@ import (
 )
 
 const nativeGuestLAN = `ip 192.0.2.2
+net 192.0.2.2/24
+net 198.51.100.2/24
 mac 02:00:00:00:00:02
 dns 192.0.2.53
 dns 192.0.2.53
 gateway 192.0.2.1 02:00:00:00:00:01
 port lan1 0x0003
+port phy0-ap2 0x0004
 020000000001 3 0 12 0
-vlan br-uow77
+vlan br-uow77 lan1.77 phy0-ap3
 `
 
+var guestAP2 = []string{"phy0-ap2"}
+
 func TestGuestARPIsolation(t *testing.T) {
-	lan, dns := parseGuestLAN(nativeGuestLAN)
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
 	if lan.uplink != "lan1" || !reflect.DeepEqual(dns, []string{"192.0.2.53", "192.0.2.1"}) {
 		t.Fatal(lan, dns)
 	}
@@ -32,7 +40,6 @@ func TestGuestARPIsolation(t *testing.T) {
 	for _, want := range []string{
 		`iifname @guest_ifs ether type ip jump guest_source`,
 		`@th,64,24 0x010106 @th,1952,32 0x63825363 update @dhcp_requests { iifname . @ll,48,48 . @th,96,32 }`,
-		`iifname "lan1" ether saddr 02:00:00:00:00:01 ip saddr 192.0.2.1 udp sport 67 udp dport 68 @th,64,24 0x020106 @th,1952,56 0x63825363350105 oifname . @th,288,48 . @th,96,32 @dhcp_requests update @guest_leases { @th,288,48 . @th,192,32 }`,
 		`@ll,48,48 . @nh,96,32 @guest_leases return`,
 		`@ll,0,48 . @nh,128,32 @guest_leases return`,
 		`arp operation request arp daddr ip 192.0.2.1 ether daddr ff:ff:ff:ff:ff:ff ether daddr set 02:00:00:00:00:01`,
@@ -56,11 +63,15 @@ func TestGuestARPIsolation(t *testing.T) {
 }
 
 func TestGuestMissingGateway(t *testing.T) {
-	for _, broken := range []string{"gateway", "port", "020000000001", "02:00:00:00:00:01"} {
-		lan, _ := parseGuestLAN(strings.ReplaceAll(nativeGuestLAN, broken, "bad") +
-			"vlan br-uow1\nvlan br-uow4095\nvlan br-uow77*\n")
-		rs := lan.arpRules()
-		if strings.Contains(rs, "update @guest_leases") || strings.Contains(rs, "arp daddr ip 192.0.2.") ||
+	for _, broken := range []string{"gateway", "port", "020000000001", "02:00:00:00:00:01", "net", "192.0.2.2/24"} {
+		lan, _ := parseGuestLAN(strings.ReplaceAll(nativeGuestLAN, broken, "bad")+
+			"vlan br-uow1\nvlan br-uow4095\nvlan br-uow77*\n", guestAP2)
+		rs := lan.arpRules([]string{"192.0.2.53"})
+		if lan.pending() != ErrGuestGateway {
+			t.Errorf("bad %q: the missing gateway is not reported", broken)
+		}
+		if strings.Contains(rs, "update @guest_leases") || strings.Contains(rs, "arp daddr ip 192.0.2.") || strings.Contains(rs, "@nh,192,32 @guest_servers") || strings.Contains(rs, "@guest_leases return") ||
+			!strings.Contains(rs, "chain guest_dhcp {\n\t}") ||
 			!strings.Contains(rs, "meta ibrname \"br-uow77\" goto arp_from_guest\n\t\tdrop") ||
 			strings.Count(rs, "br-uow") != 4 {
 			t.Errorf("bad %q left unsafe rules\n%s", broken, rs)
@@ -69,7 +80,7 @@ func TestGuestMissingGateway(t *testing.T) {
 }
 
 func TestGuestLeaseSync(t *testing.T) {
-	lan, dns := parseGuestLAN(nativeGuestLAN)
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
 	rules := func() string {
 		t.Helper()
 		rs, err := guestRuleset([]string{"phy0-ap2"}, translate.Guest{}, dns, lan)
@@ -84,11 +95,273 @@ func TestGuestLeaseSync(t *testing.T) {
 	}
 	lan.marker = "guest_policy_" + strings.Fields(after)[0]
 	if rs := rules(); strings.Contains(rs, "delete table") || strings.Contains(rs, "delete set bridge unifi_guest guest_leases") ||
+		strings.Contains(rs, "delete set bridge unifi_guest guest_servers") ||
 		!strings.Contains(rs, "flush table bridge unifi_guest") || !strings.Contains(rs, "delete set bridge unifi_guest authorized") {
-		t.Fatal("identical sync must keep only DHCP leases")
+		t.Fatal("identical sync must keep only the DHCP leases and servers")
 	}
 	lan.gateway = "192.0.2.3"
 	if !strings.Contains(rules(), "delete table bridge unifi_guest") {
 		t.Fatal("new gateway retained stale DHCP bindings")
+	}
+}
+
+// The body of one chain.
+func chainOf(t *testing.T, rs, name string) string {
+	t.Helper()
+	_, body, ok := strings.Cut(rs, "chain "+name+" {")
+	if !ok {
+		t.Fatalf("no chain %s", name)
+	}
+	body, _, _ = strings.Cut(body, "\n\t}\n")
+	return body
+}
+
+// Any host of the LAN may serve DHCP, for a client that asked. A guest may
+// not, on this AP or towards another one.
+func TestGuestDHCPServer(t *testing.T) {
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	rs, err := guestRuleset(guestAP2, translate.Guest{}, dns, lan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := chainOf(t, rs, "guest_destination")
+	if !strings.Contains(dst, "iifname != @guest_ifs udp sport 67 udp dport 68 jump guest_dhcp\n\t\tudp sport 67 udp dport 68 drop\n") {
+		t.Errorf("DHCP replies are not taken from every port but the guests':\n%s", dst)
+	}
+	dhcp := chainOf(t, rs, "guest_dhcp")
+	for _, bound := range []string{"lan1", "192.0.2.1 ", "02:00:00:00:00:01"} {
+		if strings.Contains(dhcp, bound) {
+			t.Errorf("DHCP is bound to the gateway's %s:\n%s", bound, dhcp)
+		}
+	}
+	for _, want := range []string{"\n\t\tip saddr != 192.0.2.0/24 drop\n", "\n\t\t@th,192,32 { 0xc0000201, 0xc0000202, 0xc6336402 } drop\n", "\n\t\t@th,192,32 @guest_servers drop\n"} {
+		if i := strings.Index(dhcp, want); i < 0 || i > strings.Index(dhcp, "update @guest_leases") {
+			t.Errorf("%q does not come before a lease is learned:\n%s", want, dhcp)
+		}
+	}
+	const asked = "oifname . @th,288,48 . @th,96,32 @dhcp_requests "
+	if !strings.Contains(dhcp, "@th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 "+asked+"update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 24h }") ||
+		strings.Count(dhcp, asked) != 2 || strings.Count(dhcp, "accept") != 1 || !strings.Contains(dhcp, asked+"accept") {
+		t.Errorf("a DHCP reply is not tied to a request:\n%s", dhcp)
+	}
+	if src := chainOf(t, rs, "guest_source"); !strings.HasPrefix(src, "\n\t\tudp sport 67 udp dport 68 drop\n\t\tmeta ibrname \"br-lan\" udp sport 68 udp dport 67 ip daddr != { 255.255.255.255, 192.0.2.0/24 } drop\n") {
+		t.Errorf("a guest may serve DHCP, or ask a server outside the subnet:\n%s", src)
+	}
+	// DHCP from the AP itself does not pass the forward hook
+	if out := chainOf(t, rs, "guest_arp_output"); !strings.Contains(out, "udp sport 67 udp dport 68 jump guest_dhcp\n") {
+		t.Errorf("no lease is learned from the AP's own DHCP server:\n%s", out)
+	}
+}
+
+// The guests can ask for the address of the LAN's DNS and portal hosts. The
+// gateway and the AP keep the rules that name their MAC.
+func TestGuestServerARP(t *testing.T) {
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	g := translate.Guest{Portal: true, PortalURL: "http://192.0.2.7:8880/guest/s/default/", PortalHost: "192.0.2.7"}
+	rs, err := guestRuleset(guestAP2, g, dns, lan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs, "set guest_servers { typeof @nh,96,32; flags dynamic,timeout; size 256; elements = { 0xc0000235, 0xc0000201, 0xc0000207 }; }") {
+		t.Error("the DNS and portal hosts are not among the servers")
+	}
+	const others = "ip != { 192.0.2.1, 192.0.2.2, 198.51.100.2 } "
+	for chain, want := range map[string]string{
+		"guest_arp_forward": "arp daddr " + others + "@nh,192,32 @guest_servers accept",
+		"guest_arp":         "arp daddr " + others + "@nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases goto arp_from_guest",
+		"guest_arp_out":     "arp saddr " + others + "@nh,112,32 @guest_servers goto arp_to_guest",
+	} {
+		if body := chainOf(t, rs, chain); !strings.Contains(body, want) || strings.Count(body, "@guest_servers") != 1 {
+			t.Errorf("%s: missing %q in\n%s", chain, want, body)
+		}
+	}
+}
+
+// A guest that sends from the gateway's MAC does not become the uplink.
+func TestGuestUplinkIsNoGuest(t *testing.T) {
+	spoofed := strings.Replace(nativeGuestLAN, "020000000001 3 0", "020000000001 4 0", 1)
+	if lan, _ := parseGuestLAN(spoofed, guestAP2); lan.uplink != "" || lan.gatewayKnown() {
+		t.Fatalf("guest interface %q taken as the uplink", lan.uplink)
+	}
+	// With VLAN filtering the same MAC may have a second, real entry
+	if lan, _ := parseGuestLAN(spoofed+"020000000001 3 0 12 0\n", guestAP2); lan.uplink != "lan1" {
+		t.Fatalf("uplink %q", lan.uplink)
+	}
+}
+
+// Only guests on br-lan need its gateway.
+func TestGuestSharedLAN(t *testing.T) {
+	for _, tc := range []struct {
+		ifs  []string
+		want bool
+	}{
+		{[]string{"phy0-ap2"}, true}, {[]string{"phy0-ap3"}, false}, {[]string{"phy0-ap3", "phy0-ap2"}, true},
+		{[]string{"phy9-ap9"}, true}, // on no bridge yet
+	} {
+		if lan, _ := parseGuestLAN(nativeGuestLAN, tc.ifs); lan.shared != tc.want {
+			t.Errorf("%v: shared = %v", tc.ifs, lan.shared)
+		} else if lan.pending() != nil {
+			t.Errorf("%v: known gateway reported as missing", tc.ifs)
+		}
+		lan, _ := parseGuestLAN(strings.ReplaceAll(nativeGuestLAN, "gateway", "bad"), tc.ifs)
+		if (lan.pending() != nil) != tc.want {
+			t.Errorf("%v without a gateway: %v", tc.ifs, lan.pending())
+		}
+	}
+}
+
+// The script asks for the gateway before it reads the neighbour table and
+// the bridge ports, and goes on when the ping is not answered.
+func TestGuestLANScriptResolves(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	dir := t.TempDir()
+	for _, d := range []string{"net/br-lan/brif/lan1", "net/br-uow77/bridge", "net/br-uow77/brif/lan1.77", "net/br-uow77/brif/phy0-ap3"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "net/br-lan/address"), []byte("02:00:00:00:00:02\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "net/br-lan/brif/lan1/port_no"), []byte("0x3\n"), 0o644)
+	script := strings.NewReplacer("/sys/class/net", dir+"/net", "/proc/net/arp", dir+"/arp", "/tmp/resolv.conf.d", dir).Replace(guestLANScript)
+	pre := `ip() { case "$*" in *route*) echo "default via 192.0.2.1 dev br-lan proto static";; "neigh flush to 192.0.2.1 dev br-lan") : > ` + dir + `/arp; : > ` + dir + `/flushed;; *"show br-lan") echo " inet 198.51.100.2/24"; echo " inet 192.0.2.2/24";; esac; }
+ping() { for a; do :; done; [ -s ` + dir + `/arp ] && return 1; echo "$a 0x1 0x2 02:00:00:00:00:01 * br-lan" > ` + dir + `/arp; echo "020000000001 3 0 12 0" > ` + dir + `/fdb; return 1; }
+hexdump() { cat ` + dir + `/fdb; }
+nft() { return 1; }
+`
+	var out []byte
+	// Nothing known. Then a neighbour entry that is still valid while the
+	// bridge has forgotten the port: Only an ARP question brings a frame from
+	// a gateway that drops pings.
+	// When the port is known the entry stays: The AP needs it for its own
+	// connection.
+	const neigh, own, port = "192.0.2.1 0x1 0x2 02:00:00:00:00:01 * br-lan\n", "020000000002 3 1 0 0\n", "020000000001 3 0 12 0\n"
+	for _, tc := range []struct {
+		arp, fdb string
+		flushed  bool
+	}{{"", own, false}, {neigh, own, true}, {neigh, own + port, false}} {
+		os.WriteFile(filepath.Join(dir, "arp"), []byte(tc.arp), 0o644)
+		os.WriteFile(filepath.Join(dir, "fdb"), []byte(tc.fdb), 0o644)
+		os.Remove(filepath.Join(dir, "flushed"))
+		if out, err = exec.Command(sh, "-c", pre+script).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		lan, _ := parseGuestLAN(string(out), guestAP2)
+		if !lan.gatewayKnown() || lan.gateway != "192.0.2.1" || lan.uplink != "lan1" || lan.subnet.String() != "192.0.2.0/24" || lan.ip != "198.51.100.2" || lan.local != "192.0.2.2" || !reflect.DeepEqual(lan.vlans, []string{"br-uow77"}) {
+			t.Fatalf("gateway not resolved: %+v\n%s", lan, out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "flushed")); (err == nil) != tc.flushed {
+			t.Fatalf("neighbour entry flushed = %v, want %v", err == nil, tc.flushed)
+		}
+	}
+	if lan, _ := parseGuestLAN(string(out), []string{"phy0-ap3"}); lan.shared {
+		t.Fatalf("a guest interface on a VLAN bridge taken as shared:\n%s", out)
+	}
+}
+
+// Guest frames of other types are dropped on arrival. A VLAN 0 tag would hide
+// ARP and IPv4 from the checks.
+func TestGuestFrameTypes(t *testing.T) {
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	for _, lan := range []guestLAN{lan, {}} {
+		rs, err := guestRuleset(guestAP2, translate.Guest{}, dns, lan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pre := chainOf(t, rs, "guest_arp_pre")
+		if !strings.HasPrefix(pre, " type filter hook prerouting priority -310; policy accept;\n\t\tiifname @guest_ifs ether type != { ip, arp, 0x888e } drop\n") {
+			t.Errorf("tagged guest frames get past the checks:\n%s", pre)
+		}
+	}
+}
+
+// fakeRunner answers the LAN script and keeps the scripts and the ruleset it is given.
+type fakeRunner struct{ lan, rules, scripts string }
+
+func (f *fakeRunner) Run(cmd string) ([]byte, error) {
+	if cmd == guestLANScript {
+		return []byte(f.lan), nil
+	}
+	f.scripts += cmd
+	return nil, nil
+}
+
+func (f *fakeRunner) RunStdin(_ string, in []byte) ([]byte, error) {
+	f.rules = string(in)
+	return nil, nil
+}
+
+// SetGuest reports a missing gateway and does not take a guest interface for
+// the way to it.
+func TestSetGuestGateway(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lan  string
+		want error
+	}{
+		"known":   {nativeGuestLAN, nil},
+		"missing": {strings.ReplaceAll(nativeGuestLAN, "gateway", "bad"), ErrGuestGateway},
+		"spoofed": {strings.Replace(nativeGuestLAN, "020000000001 3 0", "020000000001 4 0", 1), ErrGuestGateway},
+	} {
+		f := &fakeRunner{lan: tc.lan}
+		if err := setGuest(f, guestAP2, translate.Guest{}); err != tc.want {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
+		}
+		if open := strings.Contains(f.rules, "@guest_leases return"); open != (tc.want == nil) || f.rules == "" {
+			t.Errorf("%s: open for guests = %v\n%s", name, open, f.rules)
+		}
+	}
+}
+
+// A portal host that is a DNS server too is listed once.
+func TestGuestServersOnce(t *testing.T) {
+	lan, dns := parseGuestLAN(nativeGuestLAN, guestAP2)
+	rs, err := guestRuleset(guestAP2, translate.Guest{Portal: true, PortalURL: "http://192.0.2.53:8880/guest/", PortalHost: "192.0.2.53"}, dns, lan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs, "size 256; elements = { 0xc0000235, 0xc0000201 }; }") {
+		t.Error("the portal host is listed twice")
+	}
+}
+
+// The gateway is in the second subnet of br-lan. The AP's ARP uses its
+// address there, the DNS forwarder the first one, and no guest gets either.
+func TestGuestTwoSubnets(t *testing.T) {
+	out := strings.Replace(nativeGuestLAN, "ip 192.0.2.2\nnet 192.0.2.2/24\nnet 198.51.100.2/24\n", "ip 198.51.100.2\nnet 198.51.100.2/24\nnet 192.0.2.2/24\n", 1)
+	f := &fakeRunner{lan: out}
+	if err := setGuest(f, guestAP2, translate.Guest{}); err != nil {
+		t.Fatal(err)
+	}
+	for chain, want := range map[string]string{
+		"guest_arp_out": `ether saddr 02:00:00:00:00:02 arp saddr ether 02:00:00:00:00:02 arp saddr ip 192.0.2.2 goto arp_to_guest`,
+		"guest_arp":     `ether daddr 02:00:00:00:00:02 arp daddr ip 192.0.2.2 `,
+		"guest_arp_pre": `arp daddr ip 192.0.2.2 ether daddr ff:ff:ff:ff:ff:ff ether daddr set 02:00:00:00:00:02`,
+		"guest_dhcp":    `@th,192,32 { 0xc0000201, 0xc6336402, 0xc0000202 } drop`,
+	} {
+		if body := chainOf(t, f.rules, chain); !strings.Contains(body, want) {
+			t.Errorf("%s: missing %q in\n%s", chain, want, body)
+		}
+	}
+	if !strings.Contains(f.scripts, "--listen-address=198.51.100.2 ") {
+		t.Error("the DNS forwarder does not listen where redirect sends the queries")
+	}
+}
+
+// Of two subnets that hold the gateway the smaller one is used, as the kernel
+// does. An almost open prefix is none.
+func TestGuestSubnetChoice(t *testing.T) {
+	for nets, want := range map[string]string{
+		"net 192.0.0.2/16\nnet 192.0.2.2/24\n": "192.0.2.0/24",
+		"net 192.0.2.2/24\nnet 192.0.0.2/16\n": "192.0.2.0/24",
+		"net 192.0.2.2/8\n":                    "192.0.0.0/8",
+		"net 192.0.2.2/7\n":                    "",
+		"net 0.0.0.0/0\n":                      "",
+	} {
+		lan, _ := parseGuestLAN(strings.Replace(nativeGuestLAN, "net 192.0.2.2/24\n", nets, 1), guestAP2)
+		if got := lan.subnet.String(); lan.gatewayKnown() != (want != "") || (want != "" && got != want) {
+			t.Errorf("%q gave %s, want %q", nets, got, want)
+		}
 	}
 }

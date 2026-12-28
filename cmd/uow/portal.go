@@ -309,7 +309,8 @@ func (p *portalService) authorize(req portalRequest, x *device.Session, statePat
 type guestAP interface {
 	Collect() (*openwrt.Snapshot, error)
 	SetGuest([]string, translate.Guest) error
-	GuestStations() (map[string]openwrt.GuestStation, error)
+	GuestGateway([]string) error
+	GuestStations() (map[string]openwrt.GuestStation, []string, error)
 	SetGuestGrants(map[string]openwrt.GuestGrant) error
 }
 
@@ -319,6 +320,47 @@ type guestRuntime struct {
 	apply   bool
 	portal  *portalService
 	ifaces  []string
+
+	guests        []string        // guest interfaces of the last sync
+	gatewayRetry  time.Time       // zero = the guests' gateway is known
+	gatewayWait   time.Duration   // until the next look for it
+	granted       map[string]bool // guests with a grant after the last refresh
+	refreshFailed bool            // the last refresh of the grants failed
+	problem       string          // last failure logged by sync
+}
+
+// The waits between two looks for a gateway that was not found: Doubled each
+// time, as an AP without a default route on br-lan never finds one.
+const (
+	guestGatewayRetry = 30 * time.Second
+	guestGatewayMax   = 10 * time.Minute
+)
+
+// tick runs every two seconds between informs.
+func (r *guestRuntime) tick() {
+	r.refreshGrants(false)
+	if !r.gatewayRetry.IsZero() && !time.Now().Before(r.gatewayRetry) {
+		// Only look at first. Loading the rules again would interrupt the
+		// guests of other bridges for nothing.
+		if r.ap.GuestGateway(r.guests) == nil {
+			r.syncGuests(true)
+		}
+		if !r.gatewayRetry.IsZero() {
+			r.gatewayWait = min(2*r.gatewayWait, guestGatewayMax)
+			r.gatewayRetry = time.Now().Add(r.gatewayWait)
+		}
+		// The look can take three seconds, and a grant lasts six
+		r.refreshGrants(false)
+	}
+}
+
+// failed logs a failure of sync. A retry logs the same one only once.
+func (r *guestRuntime) failed(retry bool, format string, err error) {
+	msg := fmt.Sprintf(format, err)
+	if !retry || msg != r.problem {
+		log.Print(msg)
+	}
+	r.problem = msg
 }
 
 // The guest policy sometimes needs restoring without a UCI change.
@@ -342,6 +384,7 @@ func (r *guestRuntime) afterReply(o device.Outcome) {
 			r.clearGrants()
 		}
 		r.ifaces = nil
+		r.gatewayRetry = time.Time{}
 		r.portal.stop()
 	case o.GuestConfigConfirmed:
 		r.sync()
@@ -364,10 +407,19 @@ func (r *guestRuntime) afterReboot() {
 
 // sync installs guest restrictions and replays unexpired grants only in
 // apply mode. A failed policy update closes the redirect listener.
-func (r *guestRuntime) sync() {
-	enabled := false
+func (r *guestRuntime) sync() { r.syncGuests(false) }
+
+func (r *guestRuntime) syncGuests(retry bool) {
+	enabled, unchanged := false, false
+	ifaces := r.ifaces
 	r.ifaces = nil
-	defer func() { r.portal.configure(enabled) }()
+	defer func() {
+		if unchanged {
+			r.ifaces = ifaces
+			return
+		}
+		r.portal.configure(enabled)
+	}()
 	b, err := os.ReadFile(filepath.Join(r.session.StateDir, "system_cfg.txt"))
 	if err != nil {
 		return
@@ -375,7 +427,9 @@ func (r *guestRuntime) sync() {
 	g := translate.GuestPolicy(translate.ParseCfg(string(b)))
 	snap, err := r.ap.Collect()
 	if err != nil {
-		log.Printf("guest: %v", err)
+		// The rules in place still serve the guests of other bridges
+		unchanged = retry
+		r.failed(retry, "guest: %v", err)
 		return
 	}
 	byDev := snap.IfnamesByDevname(openwrt.InfoFromCfg(string(b)))
@@ -389,9 +443,21 @@ func (r *guestRuntime) sync() {
 		log.Printf("GUEST (log-only): guest interfaces %v", ifs)
 		return
 	}
-	if err := r.ap.SetGuest(ifs, g); err != nil {
-		log.Printf("GUEST FAILED: %v", err)
+	r.guests = ifs
+	err = r.ap.SetGuest(ifs, g)
+	waiting := errors.Is(err, openwrt.ErrGuestGateway)
+	switch {
+	case waiting:
+		if !retry {
+			r.gatewayWait = guestGatewayRetry
+		}
+		r.gatewayRetry = time.Now().Add(r.gatewayWait)
+		r.failed(retry, "GUEST: Guests on the shared LAN are cut off: %v. Looking for it again in 30 s, then less often", err)
+	case err != nil:
+		r.failed(retry, "GUEST FAILED: %v", err)
 		return
+	default:
+		r.gatewayRetry = time.Time{}
 	}
 	if r.session.S.Adopted && r.session.S.SystemCfgN > 0 && g.Portal && len(ifs) > 0 {
 		if r.portal != nil {
@@ -401,7 +467,7 @@ func (r *guestRuntime) sync() {
 		r.ifaces = ifs
 		r.refreshGrants(false)
 	}
-	if len(ifs) > 0 {
+	if len(ifs) > 0 && !waiting {
 		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)
 	}
 }

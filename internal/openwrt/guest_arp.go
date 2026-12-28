@@ -4,44 +4,72 @@ package openwrt
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
 
+// ErrGuestGateway: The rules are loaded, but guests on the shared LAN stay
+// cut off because its gateway is not known yet. Call SetGuest again later.
+var ErrGuestGateway = errors.New("The gateway of br-lan is not known (no default route through it, no address of the AP in its subnet, or no neighbour entry or bridge port for it)")
+
 // Only the native LAN shares the management gateway. Under bridge VLAN
 // filtering the L3 device is br-lan.1 but nft still sees the br-lan bridge.
-const guestLANScript = `sed -n 's/^nameserver \([0-9.]*\)$/dns \1/p' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null
+// The bridge knows the gateway's port only while it has seen a frame from it
+// in the last minutes. A gateway may drop pings, so when the first ping did
+// not bring one the neighbour entry is flushed: The next ping then has to ask
+// by ARP, and the gateway's ARP reply teaches the bridge the port.
+const guestLANScript = `fdb() { hexdump -v -e '6/1 "%02x" 1/1 " %u" 1/1 " %u" 1/4 " %u" 1/1 " %u" 3/1 "" "\n"' /sys/class/net/br-lan/brforward 2>/dev/null; }
+sed -n 's/^nameserver \([0-9.]*\)$/dns \1/p' /tmp/resolv.conf.d/resolv.conf.auto 2>/dev/null
 echo "mac $(cat /sys/class/net/br-lan/address)"
 echo "ip $({ ip -4 addr show br-lan.1 2>/dev/null; ip -4 addr show br-lan; } | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"
+{ ip -4 addr show br-lan.1 2>/dev/null; ip -4 addr show br-lan; } | sed -n 's/.*inet \([0-9./]*\).*/net \1/p'
 ip -4 route show default | awk '$1=="default" && $2=="via" && $4=="dev" && ($5=="br-lan" || $5=="br-lan.1") {print $3, $5; exit}' |
 while read -r gw dev; do
-  awk -v gw="$gw" -v dev="$dev" '$1==gw && $3 ~ /^0x[26]$/ && $6==dev {print "gateway", gw, $4; exit}' /proc/net/arp
+  neigh() { awk -v gw="$gw" -v dev="$dev" '$1==gw && $3 ~ /^0x[26]$/ && $6==dev {print "gateway", gw, $4; exit}' /proc/net/arp; }
+  ping -c 1 -W 1 "$gw" >/dev/null 2>&1 </dev/null
+  mac=$(neigh)
+  if ! fdb | grep -q "^$(echo "${mac##* }" | tr -d :) "; then
+    ip neigh flush to "$gw" dev "$dev" >/dev/null 2>&1
+    ping -c 2 -W 1 "$gw" >/dev/null 2>&1 </dev/null
+  fi
+  neigh
 done
 for port in /sys/class/net/br-lan/brif/*; do
   [ -e "$port/port_no" ] || continue
   echo "port ${port##*/} $(cat "$port/port_no")"
 done
-hexdump -v -e '6/1 "%02x" 1/1 " %u" 1/1 " %u" 1/4 " %u" 1/1 " %u" 3/1 "" "\n"' /sys/class/net/br-lan/brforward 2>/dev/null
+fdb
 nft list table bridge unifi_guest 2>/dev/null | awk '$1 == "chain" && $2 ~ /^guest_policy_/ { print "marker", $2 }'
 for br in /sys/class/net/br-uow[0-9]*; do
   [ -d "$br/bridge" ] || continue
-  echo "vlan ${br##*/}"
+  echo vlan "${br##*/}" $(ls "$br/brif" 2>/dev/null)
 done`
 
 type guestLAN struct {
-	ip, mac, gateway, gatewayMAC string
-	uplink, marker               string
-	vlans                        []string
+	// ip is the first address of br-lan, the one nft redirect sends to. The
+	// kernel asks for a guest's MAC from the address in the guest's subnet,
+	// local. They differ when br-lan has more than one subnet.
+	ip, local                string
+	addrs                    []string // all addresses of the AP on br-lan
+	mac, gateway, gatewayMAC string
+	uplink, marker           string
+	subnet                   netip.Prefix // of br-lan, the one that holds the gateway
+	vlans                    []string
+	shared                   bool // a guest interface is on br-lan, not on a VLAN bridge
 }
 
-func parseGuestLAN(out string) (guestLAN, []string) {
+func parseGuestLAN(out string, ifnames []string) (guestLAN, []string) {
 	var lan guestLAN
 	var dns []string
 	seen := map[string]bool{}
 	ports := map[int]string{}
+	tagged := map[string]bool{}
+	var nets []netip.Prefix
 	validMAC := func(s string) bool {
 		m, err := net.ParseMAC(s)
 		return err == nil && macOK.MatchString(s) && m[0]&1 == 0 && s != "00:00:00:00:00:00"
@@ -64,6 +92,17 @@ func parseGuestLAN(out string) (guestLAN, []string) {
 			lan.mac = f[1]
 		case f[0] == "ip" && ip:
 			lan.ip = f[1]
+		case f[0] == "net":
+			p, err := netip.ParsePrefix(f[1])
+			if err != nil || !p.Addr().Is4() {
+				continue
+			}
+			if a := p.Addr().String(); !slices.Contains(lan.addrs, a) {
+				lan.addrs = append(lan.addrs, a)
+			}
+			if p.Bits() >= 8 {
+				nets = append(nets, p)
+			}
 		case f[0] == "gateway" && ip && len(f) == 3 && validMAC(f[2]):
 			lan.gateway, lan.gatewayMAC = f[1], f[2]
 		case f[0] == "dns" && ip && !seen[f[1]]:
@@ -73,19 +112,51 @@ func parseGuestLAN(out string) (guestLAN, []string) {
 			id, err := strconv.Atoi(strings.TrimPrefix(f[1], "br-uow"))
 			if err == nil && id > 1 && id <= 4094 && f[1] == "br-uow"+strconv.Itoa(id) {
 				lan.vlans = append(lan.vlans, f[1])
+				for _, port := range f[2:] {
+					tagged[port] = true
+				}
 			}
 		}
 	}
 	for _, e := range parseFDB([]byte(out)) {
-		if e.MAC == lan.gatewayMAC && !e.Local {
-			lan.uplink = ports[e.Port]
+		// A guest that sends from the gateway's MAC moves the entry to its
+		// own port. That port is never the way to the gateway.
+		if p := ports[e.Port]; e.MAC == lan.gatewayMAC && !e.Local && !slices.Contains(ifnames, p) {
+			lan.uplink = p
 			break
 		}
 	}
+	if gw, err := netip.ParseAddr(lan.gateway); err == nil {
+		for _, p := range nets {
+			if p.Contains(gw) && p.Bits() > lan.subnet.Bits() {
+				lan.subnet, lan.local = p.Masked(), p.Addr().String()
+			}
+		}
+	}
+	lan.shared = slices.ContainsFunc(ifnames, func(i string) bool { return !tagged[i] })
 	if lan.gateway != "" && !seen[lan.gateway] {
 		dns = append(dns, lan.gateway)
 	}
 	return lan, dns
+}
+
+func (lan guestLAN) gatewayKnown() bool {
+	return lan.gatewayMAC != "" && lan.gateway != "" && lan.uplink != "" && lan.subnet.IsValid()
+}
+
+// ipHex writes an IPv4 address as the number that a raw nft match takes.
+func ipHex(s string) string {
+	a, _ := netip.ParseAddr(s)
+	return fmt.Sprintf("%#x", a.AsSlice())
+}
+
+// pending tells the caller of SetGuest that guests on br-lan are still cut
+// off. Guests on VLAN bridges do not need the gateway of br-lan.
+func (lan guestLAN) pending() error {
+	if lan.shared && !lan.gatewayKnown() {
+		return ErrGuestGateway
+	}
+	return nil
 }
 
 // Keep DHCP bindings across an identical sync. A changed gateway, bridge,
@@ -105,33 +176,65 @@ func (lan guestLAN) retainLeases(rules string) string {
 
 // Only deliver ARP replies for a recent question on that guest port, in
 // either direction. Keep VLANs on their own bridge, where the AP has no
-// IPv4 address or default route.
-func (lan guestLAN) arpRules() string {
-	var in, out, pre, fwd, src, dst strings.Builder
+// IPv4 address or default route. The servers are the hosts of the LAN that
+// guests may use (DNS, portal). A DHCP server joins them with its first ACK.
+// Their set holds plain numbers, as nft compares yiaddr with nothing else.
+// Guest frames of any other type are dropped on arrival: A frame tagged with
+// VLAN 0 would pass the checks on ARP and IPv4 unseen, and a bridge that
+// filters VLANs then removes the tag.
+func (lan guestLAN) arpRules(servers []string) string {
+	hex := make([]string, len(servers))
+	for i, s := range servers {
+		hex[i] = ipHex(s)
+	}
+	var in, out, pre, fwd, src, dst, dhcp, req strings.Builder
 	for _, br := range lan.vlans {
 		fmt.Fprintf(&in, "\t\tmeta ibrname %q goto arp_from_guest\n", br)
 		fmt.Fprintf(&out, "\t\tmeta obrname %q goto arp_to_guest\n", br)
 		fmt.Fprintf(&src, "\t\tmeta ibrname %q return\n", br)
 		fmt.Fprintf(&dst, "\t\tmeta obrname %q return\n", br)
 	}
-	if lan.gatewayMAC != "" && lan.gateway != "" && lan.uplink != "" {
-		// A DHCPACK from the gateway establishes a guest's MAC/IP binding.
+	if lan.gatewayKnown() {
+		// The gateway and the AP are never servers in the rules below. They
+		// have rules of their own, bound to their MAC.
+		own, ownHex := lan.gateway, ipHex(lan.gateway)
+		for _, a := range lan.addrs {
+			own += ", " + a
+			ownHex += ", " + ipHex(a)
+		}
+		// Any host of the subnet that is not a guest may serve DHCP, the AP
+		// included. Its ACK to a recent request establishes the guest's
+		// MAC/IP binding. A reply that was routed here teaches nothing: The
+		// guest may have asked a server of its own on the internet. No reply
+		// can hand a guest the address of the gateway, the AP or a server.
+		// An ACK without an address (DHCPINFORM) passes and binds nothing.
 		// Offsets in bits from the UDP header: BOOTP op/htype/hlen (64),
 		// xid (96), yiaddr (192), chaddr (288), cookie and message type
 		// (1952). The 24h binding timeout is fixed, not DHCP option 51.
-		fmt.Fprintf(&dst, `		meta obrname "br-lan" iifname %[3]q ether saddr %[2]s ip saddr %[1]s udp sport 67 udp dport 68 @th,64,24 0x020106 @th,1952,56 0x63825363350105 oifname . @th,288,48 . @th,96,32 @dhcp_requests update @guest_leases { @th,288,48 . @th,192,32 }
-		meta obrname "br-lan" iifname %[3]q ether saddr %[2]s ip saddr %[1]s udp sport 67 udp dport 68 accept
+		dst.WriteString(`		iifname != @guest_ifs udp sport 67 udp dport 68 jump guest_dhcp
 		udp sport 67 udp dport 68 drop
 		meta obrname "br-lan" @ll,0,48 . @nh,128,32 @guest_leases return
-`, lan.gateway, lan.gatewayMAC, lan.uplink)
+`)
+		fmt.Fprintf(&dhcp, `		ip saddr != %s drop
+		@th,192,32 { %s } drop
+		@th,192,32 @guest_servers drop
+		meta obrname "br-lan" @th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 oifname . @th,288,48 . @th,96,32 @dhcp_requests update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 24h }
+		meta obrname "br-lan" @th,64,24 0x020106 oifname . @th,288,48 . @th,96,32 @dhcp_requests accept
+`, lan.subnet, ownHex)
+		// A renewal sent to a server behind a relay would get its answer from
+		// outside the subnet. Without one the client asks by broadcast.
+		fmt.Fprintf(&req, `		meta ibrname "br-lan" udp sport 68 udp dport 67 ip daddr != { 255.255.255.255, %s } drop
+`, lan.subnet)
 		// Limit forwarding to the learned gateway port even if the bridge
 		// later floods an unknown unicast. AP-directed ARP stays local.
-		fmt.Fprintf(&fwd, `		iifname @guest_ifs meta ibrname "br-lan" ether type arp oifname != %q drop
-		iifname @guest_ifs meta ibrname "br-lan" ether type arp ether daddr != %s drop
-`, lan.uplink, lan.gatewayMAC)
+		// A server may be on any port.
+		fmt.Fprintf(&fwd, `		iifname @guest_ifs meta ibrname "br-lan" ether type arp arp daddr ip != { %[3]s } @nh,192,32 @guest_servers accept
+		iifname @guest_ifs meta ibrname "br-lan" ether type arp oifname != %[1]q drop
+		iifname @guest_ifs meta ibrname "br-lan" ether type arp ether daddr != %[2]s drop
+`, lan.uplink, lan.gatewayMAC, own)
 		src.WriteString(`		meta ibrname "br-lan" @ll,48,48 . @nh,96,32 @guest_leases return
 `)
-		for _, peer := range [][2]string{{lan.gateway, lan.gatewayMAC}, {lan.ip, lan.mac}} {
+		for _, peer := range [][2]string{{lan.gateway, lan.gatewayMAC}, {lan.local, lan.mac}} {
 			ip, mac := peer[0], peer[1]
 			if ip == "" || mac == "" {
 				continue
@@ -144,18 +247,27 @@ func (lan guestLAN) arpRules() string {
 			fmt.Fprintf(&out, `		meta obrname "br-lan" ether saddr %[1]s arp saddr ether %[1]s arp saddr ip %[2]s goto arp_to_guest
 `, mac, ip)
 		}
+		fmt.Fprintf(&in, `		meta ibrname "br-lan" arp daddr ip != { %s } @nh,192,32 @guest_servers @ll,48,48 . @nh,112,32 @guest_leases @nh,64,48 . @nh,112,32 @guest_leases goto arp_from_guest
+`, own)
+		fmt.Fprintf(&out, `		meta obrname "br-lan" arp saddr ip != { %s } @nh,112,32 @guest_servers goto arp_to_guest
+`, own)
 	}
 	return fmt.Sprintf(`	set guest_leases { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout 24h; size 4096; }
 	set dhcp_requests { typeof iifname . @ll,48,48 . @th,96,32; flags dynamic,timeout; timeout 1m; size 4096; }
+	set guest_servers { typeof @nh,96,32; flags dynamic,timeout; size 256;%s }
 	set arp_requests { type ifname . ether_addr . ipv4_addr . ipv4_addr; flags dynamic,timeout; timeout 10s; size 4096; }
 	chain guest_source {
-		meta ibrname "br-lan" udp sport 68 udp dport 67 @th,64,24 0x010106 @th,1952,32 0x63825363 update @dhcp_requests { iifname . @ll,48,48 . @th,96,32 } return
+		udp sport 67 udp dport 68 drop
+%s		meta ibrname "br-lan" udp sport 68 udp dport 67 @th,64,24 0x010106 @th,1952,32 0x63825363 update @dhcp_requests { iifname . @ll,48,48 . @th,96,32 } return
 %s		drop
 	}
+	chain guest_dhcp {
+%s	}
 	chain guest_destination {
 %s		drop
 	}
 	chain guest_arp_pre { type filter hook prerouting priority -310; policy accept;
+		iifname @guest_ifs ether type != { ip, arp, 0x888e } drop
 		iifname @guest_ifs ether type ip jump guest_source
 %s	}
 	chain guest_arp_forward { type filter hook forward priority -10; policy accept;
@@ -178,6 +290,8 @@ func (lan guestLAN) arpRules() string {
 	}
 	chain guest_arp_output { type filter hook output priority 0; policy accept;
 		oifname @guest_ifs ether type arp jump guest_arp_out
+		oifname @guest_ifs meta obrname "br-lan" ether type ip udp sport 67 udp dport 68 jump guest_dhcp
+		oifname @guest_ifs meta obrname "br-lan" ether type ip udp sport 67 udp dport 68 drop
 	}
-`, src.String(), dst.String(), pre.String(), fwd.String(), in.String(), out.String())
+`, nftElements(strings.Join(hex, ", ")), req.String(), src.String(), dhcp.String(), dst.String(), pre.String(), fwd.String(), in.String(), out.String())
 }

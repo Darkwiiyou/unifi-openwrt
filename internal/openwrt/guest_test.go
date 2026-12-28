@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,9 +64,9 @@ func TestGuestDump(t *testing.T) {
 	}
 	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.0.2.1:8880/guest/s/default/", PortalHost: "192.0.2.1"}
 	lan := guestLAN{
-		ip: "192.0.2.2", mac: "02:00:00:00:00:02",
+		ip: "192.0.2.2", local: "192.0.2.2", addrs: []string{"192.0.2.2"}, mac: "02:00:00:00:00:02",
 		gateway: "192.0.2.1", gatewayMAC: "02:00:00:00:00:01",
-		uplink: "lan1", vlans: []string{"br-uow77"},
+		uplink: "lan1", subnet: netip.MustParsePrefix("192.0.2.0/24"), vlans: []string{"br-uow77"},
 	}
 	var rules string
 	for range 2 {
