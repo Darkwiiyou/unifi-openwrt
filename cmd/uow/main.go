@@ -840,7 +840,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if apply && len(r.Ops) == 0 && !aclsSynced {
 		syncACLs(ap, r, blocked)
 	}
-	if !apply || len(r.Ops) == 0 {
+	if nothingToApply(apply, len(r.Ops)) {
 		return
 	}
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
@@ -970,6 +970,15 @@ var (
 	replanAt    time.Time
 	replanTries int
 )
+
+// nothingToApply reports whether syncAP ends after the plan. A plan without
+// changes also ends the row of tries: The next change gets its own two.
+func nothingToApply(apply bool, changes int) bool {
+	if apply && changes == 0 {
+		replanAfter(0)
+	}
+	return !apply || changes == 0
+}
 
 func replanAfter(left int) {
 	if left == 0 {
