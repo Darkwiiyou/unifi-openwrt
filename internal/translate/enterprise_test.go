@@ -87,6 +87,19 @@ func TestEnterprise(t *testing.T) {
 			t.Error("unstable", op.Key)
 		}
 	}
+	// Losing the uplink invalidates the mapping even if the bridge still
+	// exists in the current UCI snapshot.
+	f.UplinkPort = ""
+	apply()
+	check("disabled", "1")
+	check("auth_secret", "")
+	if _, ok := u["wireless.uowppsk_ap0_v77"]; ok {
+		t.Fatal("mapping without uplink")
+	}
+	f.UplinkPort = "eth0"
+	apply()
+	check("disabled", "0")
+	check("dynamic_vlan", "1")
 	c["aaa.1.dynamic_vlan"] = "0"
 	c["aaa.1.radius.auth.1.secret"] = "example-rotated"
 	apply()
@@ -120,6 +133,7 @@ func TestEnterpriseReject(t *testing.T) {
 			t.Error(k)
 		}
 	}
+	f.CCMP = map[string]bool{"wifi0": true, "wifi1": false}
 	for _, radio := range []string{"wifi1", "wifi0"} {
 		if radio == "wifi0" {
 			f.EAPSHA256 = false
@@ -186,5 +200,63 @@ func TestEnterpriseVLANPolicy(t *testing.T) {
 	c["aaa.1.wpa3.transition"] = "enabled"
 	if enc, _, _ := enterprise(c, "1", "6g", "", nil, f); enc != "" {
 		t.Error("transition mode on 6 GHz")
+	}
+}
+
+func TestEnterpriseUnknownCiphers(t *testing.T) {
+	c := ParseCfg(enterpriseCfg)
+	f := Features{RADIUS: true, EAPSHA256: true}
+	if enc, _, why := enterprise(c, "1", "5g", "", nil, f); enc != "wpa3" {
+		t.Fatal(why)
+	}
+	f.CMAC = map[string]bool{"wifi0": false}
+	if enc, _, _ := enterprise(c, "1", "5g", "", nil, f); enc != "" {
+		t.Fatal("CMAC missing from reported list")
+	}
+}
+
+func TestRadiusMACAuth(t *testing.T) {
+	for _, security := range []string{"", "aaa.1.wpa=2\naaa.1.wpa.key.1.mgmt=WPA-PSK\naaa.1.wpa.psk=example-personal\n"} {
+		base := strings.Split(enterpriseCfg, "aaa.1.wpa=")[0] + security
+		c := ParseCfg(base + "aaa.1.radius.macacl.status=enabled\naaa.1.radius.auth.1.ip=192.0.2.3\naaa.1.radius.auth.1.secret=example-local\n")
+		u := ParseUCI(cur)
+		u["wireless.ap0.auth_secret"] = "example-local"
+		if enterpriseRequested(c, "aaa.1.") {
+			t.Fatal("MAC authentication selected Enterprise")
+		}
+		for _, op := range Plan(c, u, Features{}).Ops {
+			if strings.HasPrefix(op.Key, "wireless.ap0.auth_") || op.Key == "wireless.ap0.disabled" && op.Value == "1" {
+				t.Error(op.Key)
+			}
+		}
+	}
+}
+
+func TestRadiusOwnership(t *testing.T) {
+	const k = "wireless.ap0."
+	u := UCI{k + "acct_secret": "example-local", k + "acct_server": "192.0.2.2", k + "acct_port": "1813"}
+	opts := map[string]string{"auth_secret": "example-managed", "auth_server": "192.0.2.1", "auth_port": "1812"}
+	var r Result
+	r.radiusOptions(u, k, opts)
+	for _, op := range r.Ops {
+		if strings.Contains(op.Key, "acct_") || strings.Contains(op.String(), "example-") {
+			t.Fatal(op.Key)
+		}
+		u[op.Key] = op.Value
+	}
+	var cleanup Result
+	cleanup.radiusOptions(u, k, nil)
+	for _, op := range cleanup.Ops {
+		if !op.Del || strings.Contains(op.String(), "example-") {
+			t.Fatal(op.Key)
+		}
+		delete(u, op.Key)
+	}
+	if len(u) != 3 || u[k+"acct_secret"] != "example-local" || u[k+"auth_secret"] != "" {
+		t.Fatal("local and managed options confused")
+	}
+	opts["acct_secret"] = "example-different"
+	if !radiusConflict(u, "ap0", opts) {
+		t.Fatal("would overwrite local accounting")
 	}
 }

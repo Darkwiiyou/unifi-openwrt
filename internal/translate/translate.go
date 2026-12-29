@@ -277,7 +277,9 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	wanted := map[iface]bool{}
 	reused := map[string]bool{}
 	keepPrivate := map[string]bool{}
-	vlanNet, vids := vlanNetworks(cfg, f) // VAP devname -> network of its VLAN (vlan.go)
+	vlanNet, requested := vlanNetworks(cfg, f)
+	var vlanPlan Result
+	vlanOps, vids := planVLANs(cfg, cur, f, &vlanPlan, requested)
 	radioRates := map[string][]wlanRate{}
 	for _, n := range indices(cfg, "wireless") {
 		w, a := "wireless."+n+".", "aaa."+n+"."
@@ -315,7 +317,10 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			if target == "" {
 				target = fmt.Sprintf("unifi_%s_%s", sec, n)
 			}
-			if radius != nil && radiusConflict(cur, target) {
+			if radius != nil && network != "" && !slices.Contains(vids, strings.TrimPrefix(network, "uow")) {
+				enc, note = "", "Enterprise VLAN has no usable uplink"
+			}
+			if radius != nil && radiusConflict(cur, target, radius) {
 				enc, note = "", "local authentication settings conflict with external RADIUS"
 			}
 		}
@@ -327,7 +332,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			// Never broadcast a WLAN with a different security type than
 			// the one configured: leave it off (and do not create it).
 			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): %s: left off", n, ssid, sec, note))
-			if ifs != "" && cur["wireless."+ifs+".auth_secret"] != "" {
+			if ifs != "" && cur["wireless."+ifs+".uow_radius"] != "" {
 				r.radiusOptions(cur, "wireless."+ifs+".", nil)
 			}
 			if ifs != "" && cur["wireless."+ifs+".disabled"] != "1" {
@@ -476,10 +481,15 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 				}
 			}
 		}
-		if radius != nil || cur[k+"auth_secret"] != "" || cur[k+"acct_secret"] != "" {
+		if radius != nil || cur[k+"uow_radius"] != "" {
 			r.radiusOptions(cur, k, radius)
 		}
 		if radius != nil {
+			// For CCMP, netifd defaults to AES-128-CMAC unless a local
+			// ieee80211w_mgmt_cipher overrides it.
+			if opt := k + "ieee80211w_mgmt_cipher"; want["ieee80211w"] != "0" && cfg[a+"pmf.cipher"] == "AES-128-CMAC" && cur[opt] != "" && cur[opt] != "AES-128-CMAC" {
+				r.Ops = append(r.Ops, Op{Key: opt, Del: true, Old: cur[opt]})
+			}
 			var vlans []string
 			if v := radius["dynamic_vlan"]; v != "" {
 				keepPrivate["wireless."+ifs] = true
@@ -517,7 +527,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		if wanted[iface{cur[key+".ssid"], cur[key+".device"]}] {
 			continue
 		}
-		if strings.HasPrefix(s, "unifi_") && cur[key+".auth_secret"] != "" {
+		if cur[key+".uow_radius"] != "" {
 			r.radiusOptions(cur, key+".", nil)
 		}
 		if cur[key+".disabled"] != "1" {
@@ -528,7 +538,8 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 
 	r.Ops = append(r.Ops, planSystem(cfg, cur, &r)...)
 	r.Ops = append(r.Ops, planNetwork(cfg, cur, f.APAddr, &r)...)
-	r.Ops = append(r.Ops, planVLAN(cfg, cur, f, &r)...)
+	r.Ops = append(r.Ops, vlanOps...)
+	r.Notes = append(r.Notes, vlanPlan.Notes...)
 
 	seen := map[string]bool{}
 	for k := range cfg {

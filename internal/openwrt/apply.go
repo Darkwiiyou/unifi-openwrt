@@ -548,6 +548,7 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // for the capabilities each radio's driver lists in iw phy.
 const apVLANProbe = `iw phy 2>/dev/null | awk '
   $1 == "Wiphy" { phy = $2 }
+  phy != "" && $1 == "Supported" && $2 == "Ciphers:" { print "ciphers:" phy }
   phy != "" && $1 == "*" && $2 == "CCMP-128" { print "ccmp:" phy }
   phy != "" && $1 == "*" && $2 == "CMAC" { print "cmac:" phy }
   phy != "" && $1 == "*" && $2 == "AP/VLAN" && NF == 2 { print "ap-vlan:" phy }'`
@@ -582,8 +583,20 @@ grep -qs 'netifd/hostapd\.sh' /lib/netifd/wireless/mac80211.sh &&
 true`
 
 // Features reports what the AP's hostapd supports, plus its radios.
-func (cl *Client) Features() translate.Features {
-	out, _ := cl.Run(featureScript)
+// A failed read must stop this plan before it can change a working WLAN.
+func (cl *Client) Features() (translate.Features, error) {
+	out, err := cl.Run(featureScript)
+	if err != nil {
+		return translate.Features{}, fmt.Errorf("reading hostapd features: %w", err)
+	}
+	snap, err := cl.Collect()
+	if err != nil {
+		return translate.Features{}, fmt.Errorf("collecting radio features: %w", err)
+	}
+	return radioFeatures(out, snap), nil
+}
+
+func radioFeatures(out []byte, snap *Snapshot) translate.Features {
 	has := map[string]bool{}
 	for _, l := range strings.Fields(string(out)) {
 		has[l] = true
@@ -591,15 +604,16 @@ func (cl *Client) Features() translate.Features {
 	f := translate.Features{K: has["11k"], V: has["11v"], R: has["11r"], SplitBSSOptions: has["split-bss"],
 		RADIUS: has["radius"], EAPSHA256: has["eap256"], DynamicVLAN: has["dynamic-vlan"],
 		CCMP: map[string]bool{}, CMAC: map[string]bool{}, RequiresPSKFile: has["requires-psk-file"]}
-	if snap, err := cl.Collect(); err == nil {
-		f.APVLAN = make(map[string]bool)
-		for i, radio := range snap.Radios {
-			name := fmt.Sprintf("wifi%d", i)
-			f.CCMP[name] = radio.Phy != "" && has["ccmp:"+radio.Phy]
-			f.CMAC[name] = radio.Phy != "" && has["cmac:"+radio.Phy]
-			f.APVLAN[name] = radio.Phy != "" && has["ap-vlan:"+radio.Phy]
+	f.APVLAN = make(map[string]bool)
+	for i, radio := range snap.Radios {
+		name := fmt.Sprintf("wifi%d", i)
+		// Stock iw omits the whole list. Only a reported list can rule a cipher out.
+		if radio.Phy != "" && (has["ciphers:"+radio.Phy] || has["ccmp:"+radio.Phy] || has["cmac:"+radio.Phy]) {
+			f.CCMP[name] = has["ccmp:"+radio.Phy]
+			f.CMAC[name] = has["cmac:"+radio.Phy]
 		}
-		f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
+		f.APVLAN[name] = radio.Phy != "" && has["ap-vlan:"+radio.Phy]
 	}
+	f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
 	return f
 }

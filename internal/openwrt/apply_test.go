@@ -611,9 +611,9 @@ func TestHostapdCtrlStateUnixgramAndFallback(t *testing.T) {
 }
 
 func TestAPVLANProbe(t *testing.T) {
-	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' ' * CCMP-128 (00-0f-ac:4)' 'Wiphy wl1' ' * CMAC (00-0f-ac:6)' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
+	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' ' Supported Ciphers:' ' * CCMP-128 (00-0f-ac:4)' 'Wiphy wl1' ' * CMAC (00-0f-ac:6)' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
 `+apVLANProbe)
-	if out, err := c.CombinedOutput(); err != nil || string(out) != "ccmp:phy0\ncmac:wl1\nap-vlan:wl1\n" {
+	if out, err := c.CombinedOutput(); err != nil || string(out) != "ciphers:phy0\nccmp:phy0\ncmac:wl1\nap-vlan:wl1\n" {
 		t.Fatalf("%s %v", out, err)
 	}
 }
@@ -648,5 +648,28 @@ func TestNoSharedTempFiles(t *testing.T) {
 	}
 	if !strings.HasPrefix(sc, "set -e\n"+runDirScript+"\n") {
 		t.Error("the apply script does not make the runtime directory first")
+	}
+}
+
+func TestFeaturesFailedCollect(t *testing.T) {
+	// Without ubus there is no board data. Do not return a usable plan.
+	t.Setenv("PATH", t.TempDir())
+	cl := NewClient(Target{Addr: "local"})
+	if _, err := cl.Features(); err == nil || !strings.Contains(err.Error(), "collecting radio features") {
+		t.Fatalf("expected a failed collection, got %v", err)
+	}
+}
+
+func TestRadioCipherList(t *testing.T) {
+	snap := &Snapshot{Radios: []Radio{{Phy: "phy0"}, {Phy: "phy1"}, {Phy: "phy2"}}}
+	f := radioFeatures([]byte("ciphers:phy1 ccmp:phy1 ciphers:phy2"), snap)
+	if _, ok := f.CCMP["wifi0"]; ok {
+		t.Error("stock iw omitted the cipher list")
+	}
+	if !f.CCMP["wifi1"] || f.CMAC["wifi1"] {
+		t.Error("expected only CCMP on phy1")
+	}
+	if v, ok := f.CCMP["wifi2"]; !ok || v {
+		t.Error("reported list without CCMP")
 	}
 }

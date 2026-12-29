@@ -1093,6 +1093,10 @@ For CCMP the daemon sets `encryption=wpa2`, or `wpa3` when
 `aaa.N.wpa3.transition` is also enabled. WPA3-only needs mandatory PMF.
 The daemon checks hostapd and the active netifd script, and looks for
 CCMP and (with PMF) CMAC in `iw phy` on the radio serving the WLAN.
+Stock `iw` can omit the cipher list. In that case the cipher check is
+skipped. Install `iw-full` to get the list. A failed AP snapshot stops
+the plan. A conflicting local management cipher is cleared so CCMP uses
+the requested AES-128-CMAC default.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies
@@ -1102,11 +1106,19 @@ leave the WLAN off. Protect UCI backups as for PPSK. OpenWrt 25.12.7 can
 write the accounting settings twice for one UCI entry. Check delivery
 at the server.
 
+Only EAP key management selects Enterprise. RADIUS MAC authentication
+on an open or Personal WLAN does not. The `uow_radius` option on each
+wifi-iface lists the names of RADIUS options written by the daemon.
+Only those options are removed when the WLAN goes away or changes
+security. Unmarked settings, including those from earlier test builds,
+are treated as local. A conflicting local value leaves the WLAN off.
+
 With `aaa.N.dynamic_vlan=1` a client without a VLAN assignment uses the
 native network. With `2` the server must assign a VLAN. Both need an
 untagged WLAN and AP/VLAN support on that radio. Each tagged VLAN already
 planned for a WLAN or PPSK gets a `wifi-vlan` section on the Enterprise
-BSS. With no such VLANs the WLAN stays off. Check DHCP and isolation
+BSS. Only bridges with an uplink in the plan count. With no such VLANs
+the WLAN stays off. Check DHCP and isolation
 on each network, including what happens with an unmapped VLAN ID.
 
 The WLAN stays off for guest policies, Suite B 192, an integrated EAP

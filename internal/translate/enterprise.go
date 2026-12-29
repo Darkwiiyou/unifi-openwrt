@@ -3,6 +3,7 @@ package translate
 
 import (
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -10,7 +11,7 @@ import (
 
 // radiusConflict checks for a local EAP server or options that would
 // override auth_server, acct_server and their ports and secrets.
-func radiusConflict(cur UCI, iface string) bool {
+func radiusConflict(cur UCI, iface string, opts map[string]string) bool {
 	k := "wireless." + iface + "."
 	switch cur[k+"eap_server"] {
 	case "", "0", "false", "off", "no":
@@ -24,18 +25,33 @@ func radiusConflict(cur UCI, iface string) bool {
 			}
 		}
 	}
+	// Never overwrite a hand-made option. Identical values can be used
+	// without taking ownership of them.
+	owned := strings.Fields(cur[k+"uow_radius"])
+	for _, o := range radiusFields {
+		old, exists := cur[k+o]
+		if !exists || slices.Contains(owned, o) || old == opts[o] {
+			continue
+		}
+		if strings.HasSuffix(o, "_server") && listEq(old, []string{opts[o]}) {
+			continue
+		}
+		if opts[o] != "" {
+			return true
+		}
+	}
 	return false
 }
 
-// A RADIUS server without a key management line must not fall through
-// to the WPA-PSK default in encryption.
+// RADIUS MAC authentication can also put radius.auth on a Personal
+// or open WLAN. Only the key management selects Enterprise.
 func enterpriseRequested(c Cfg, a string) bool {
 	for _, i := range indices(c, a+"wpa.key") {
 		if strings.Contains(c[a+"wpa.key."+i+".mgmt"], "EAP") {
 			return true
 		}
 	}
-	return len(indices(c, a+"radius.auth")) > 0
+	return false
 }
 
 // enterprise returns the OpenWrt encryption, RADIUS options and a note.
@@ -88,7 +104,9 @@ func enterprise(c Cfg, n, band, network string, vids []string, f Features) (stri
 		return fail("6 GHz requires WPA3 Enterprise")
 	}
 	cipher := c[a+"pmf.cipher"]
-	if !f.CCMP[radio] || pm != "0" && (!f.CMAC[radio] || cipher != "" && cipher != "AES-128-CMAC") {
+	ccmp, knownCCMP := f.CCMP[radio]
+	cmac, knownCMAC := f.CMAC[radio]
+	if knownCCMP && !ccmp || pm != "0" && (knownCMAC && !cmac || cipher != "" && cipher != "AES-128-CMAC") {
 		return fail("Enterprise cipher support not confirmed for this radio")
 	}
 	opts := map[string]string{}
@@ -124,12 +142,25 @@ func enterprise(c Cfg, n, band, network string, vids []string, f Features) (stri
 	return mode, opts, ""
 }
 
+var radiusFields = []string{"auth_server", "auth_port", "auth_secret", "acct_server", "acct_port", "acct_secret"}
+
 // radiusOptions replaces the server lists and removes old settings when
 // the WLAN changes security. Mark deletions secret too: Op prints Old.
 func (r *Result) radiusOptions(cur UCI, k string, opts map[string]string) {
-	for _, o := range []string{"auth_server", "auth_port", "auth_secret", "acct_server", "acct_port", "acct_secret"} {
+	// An existing wifi-iface can have any name. Remember just the names
+	// of the options we wrote, in the same UCI transaction as the options.
+	marker := k + "uow_radius"
+	owned := strings.Fields(cur[marker])
+	var next []string
+	for _, o := range radiusFields {
 		old, ok := cur[k+o]
 		val := opts[o]
+		if ok && !slices.Contains(owned, o) {
+			continue
+		}
+		if val != "" {
+			next = append(next, o)
+		}
 		if !ok && val == "" {
 			continue
 		}
@@ -148,5 +179,8 @@ func (r *Result) radiusOptions(cur UCI, k string, opts map[string]string) {
 			op.Value = val
 		}
 		r.Ops = append(r.Ops, op)
+	}
+	if v := strings.Join(next, " "); v != cur[marker] {
+		r.Ops = append(r.Ops, Op{Key: marker, Old: cur[marker], Value: v, Del: v == ""})
 	}
 }

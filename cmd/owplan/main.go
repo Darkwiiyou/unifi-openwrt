@@ -39,7 +39,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	f := cl.Features()
+	f, err := cl.Features()
+	if err != nil {
+		log.Fatal(err)
+	}
 	f.APAddr, _, _ = net.SplitHostPort(*addr)
 	f.UplinkPort = *uplinkName
 	if snap, err := cl.Collect(); err == nil {
