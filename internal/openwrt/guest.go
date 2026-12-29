@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -38,6 +39,58 @@ func nftElements(s string) string {
 	return " elements = { " + s + " };"
 }
 
+// parseRanges reads IPv4 addresses and prefixes. An address becomes a /32.
+func parseRanges(vs []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, v := range vs {
+		p, err := netip.ParsePrefix(v)
+		if err != nil {
+			var a netip.Addr
+			if a, err = netip.ParseAddr(v); err == nil {
+				p = netip.PrefixFrom(a, a.BitLen())
+			}
+		}
+		// IPv4 only: An IPv6 address may carry a zone of any text, which
+		// would go into the ruleset as it is
+		if err != nil || !p.Addr().Is4() {
+			return nil, fmt.Errorf("bad address %q", v)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// disjointRanges sorts ps and leaves out each range that lies inside another
+// one, as nft refuses a set with overlapping ranges and the whole ruleset with it.
+func disjointRanges(ps []netip.Prefix) []netip.Prefix {
+	ps = slices.Clone(ps)
+	for i, p := range ps {
+		ps[i] = p.Masked()
+	}
+	slices.SortFunc(ps, func(a, b netip.Prefix) int {
+		return cmp.Or(a.Addr().Compare(b.Addr()), cmp.Compare(a.Bits(), b.Bits()))
+	})
+	// Prefixes nest or are apart, and one that holds others comes before them
+	var out []netip.Prefix
+	for _, p := range ps {
+		if len(out) == 0 || !out[len(out)-1].Contains(p.Addr()) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// nftRanges writes ps as set elements, a /32 as a plain address.
+func nftRanges(ps []netip.Prefix) string {
+	out := make([]string, len(ps))
+	for i, p := range ps {
+		if out[i] = p.String(); p.IsSingleIP() {
+			out[i] = p.Addr().String()
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
 // guestRuleset renders the nftables bridge table for guest interfaces.
 func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLAN) (string, error) {
 	brMAC := lan.mac
@@ -47,18 +100,8 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 		}
 	}
 	nets := func(vs []string) (string, error) {
-		var out []string
-		for _, v := range vs {
-			// IPv4 only: An IPv6 address may carry a zone of any text, which
-			// would go into the ruleset as it is
-			if p, err := netip.ParsePrefix(v); err != nil || !p.Addr().Is4() {
-				if a, err := netip.ParseAddr(v); err != nil || !a.Is4() {
-					return "", fmt.Errorf("bad address %q", v)
-				}
-			}
-			out = append(out, v)
-		}
-		return strings.Join(out, ", "), nil
+		ps, err := parseRanges(vs)
+		return nftRanges(disjointRanges(ps)), err
 	}
 	restricted, err := nets(g.Restricted)
 	if err != nil {
@@ -68,10 +111,12 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	if err != nil {
 		return "", err
 	}
-	dnsl, err := nets(dns)
-	if err != nil {
+	// The servers are single addresses, each listed once (parseGuestLAN). Their
+	// order stays: It is part of the marker (retainLeases).
+	if _, err := parseRanges(dns); err != nil {
 		return "", err
 	}
+	dnsl := strings.Join(dns, ", ")
 	// guest DNS -> the AP's own forwarder (UniFi GUEST_DNS/REDIRECT_DNS): hand
 	// the frame to the AP's IP stack, marked; ip nat redirects it to :5300.
 	// Only on br-lan: On a VLAN bridge the AP has no address, and nft

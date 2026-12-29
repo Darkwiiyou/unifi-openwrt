@@ -19,7 +19,7 @@ func TestGuestRuleset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "192.168.0.0/16, 10.0.0.0/8", "192.0.2.53, 192.0.2.1", "ip daddr @restricted drop", "ether daddr set 02:00:00:00:00:01"} {
+	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "10.0.0.0/8, 192.168.0.0/16", "192.0.2.53, 192.0.2.1", "ip daddr @restricted drop", "ether daddr set 02:00:00:00:00:01"} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}

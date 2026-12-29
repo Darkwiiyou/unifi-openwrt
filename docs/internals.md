@@ -1164,10 +1164,11 @@ the private ranges, `guest_pre_allow`, `guest_authorized_mac`) and
 The `unifi_guest` nftables bridge table filters guest interfaces. It
 requires bridge filtering and connection tracking. EAPOL and DHCP pass.
 On `br-lan` the AP forwards DNS through a separate dnsmasq on port 5300.
-Pre-allowed ranges pass. IPv6 and restricted destinations are dropped. The
-bridge allows established or related IPv4 return traffic and drops
-unsolicited IPv4. These rules are runtime only and disappear with the last
-guest WLAN.
+Pre-allowed ranges pass. IPv6 and restricted destinations are dropped. In
+both lists, ranges inside other ranges and duplicates are left out before the
+rules are written, as nft refuses overlapping ranges. The bridge allows
+established or related IPv4 return traffic and drops unsolicited IPv4. These
+rules are runtime only and disappear with the last guest WLAN.
 
 Prefer a routed guest VLAN. On the shared `br-lan` bridge the AP needs
 a learned port and neighbor entry for the default gateway of `br-lan`, and
@@ -1286,9 +1287,6 @@ Known limits:
   a moment the guests on `br-lan` are cut off until the gateway is found
   again, which can be up to 10 minutes after the frames stop, and are then
   disconnected once.
-- Two restricted or pre-allowed ranges of which one lies inside the other
-  (`192.168.0.0/16` and `192.168.5.0/24`) are refused by nft. The guest
-  network then stays closed until the list is changed.
 - With a lease of more than 8 days a client that renews at half time loses
   access 4 days after its last ACK until it renews. The daemon does not
   disconnect it then.
