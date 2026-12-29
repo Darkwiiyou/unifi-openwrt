@@ -24,6 +24,49 @@ func TestPreferWLANEnterprise(t *testing.T) {
 	}
 }
 
+// Plan goes by that rank, wherever the two are in the config. An incomplete
+// Enterprise WLAN never goes before another. A complete one and one with a
+// password have the same rank, so the lower index counts. That a failed read
+// left the capabilities unknown changes nothing: The choice would flip with it.
+func TestEnterpriseRankInPlan(t *testing.T) {
+	const password = "aaa.0.wpa.psk=password-two\n"
+	unknown := Features{EnterpriseUnknown: true}
+	for name, tc := range map[string]struct {
+		other, eap string
+		f          Features
+		want       string // the encryption on air, "" = none
+		last       string // the same with the Enterprise WLAN first
+	}{
+		"open":                {"", "", knownFeatures, "wpa3", "wpa3"},
+		"open, unknown":       {"", "", unknown, "", ""},
+		"password":            {password, "", knownFeatures, "psk2+ccmp", "wpa3"}, // equal rank, lower index
+		"password, unknown":   {password, "", unknown, "psk2+ccmp", ""},
+		"password, no server": {password, "aaa.1.radius.auth.1.ip=\n", knownFeatures, "psk2+ccmp", "psk2+ccmp"},
+		"password, no secret": {password, "aaa.1.radius.auth.1.secret=\n", unknown, "psk2+ccmp", "psk2+ccmp"},
+		"open, no server":     {"", "aaa.1.radius.auth.1.ip=\n", knownFeatures, "none", "none"},
+	} {
+		first := ParseCfg(enterpriseCfg + "wireless.0.ssid=home\nwireless.0.parent=wifi0\n" + tc.other + tc.eap)
+		second := Cfg{}
+		for k, v := range first { // the other WLAN gets the higher index
+			k = strings.Replace(strings.Replace(k, "wireless.0.", "wireless.2.", 1), "aaa.0.", "aaa.2.", 1)
+			second[k] = v
+		}
+		for c, want := range map[*Cfg]string{&first: tc.want, &second: tc.last} {
+			u := testUCI()
+			applyOps(t, u, Plan(*c, u, tc.f).Ops)
+			got := ""
+			for k, v := range u {
+				if v == "wifi-iface" && u[k+".disabled"] != "1" {
+					got += u[k+".encryption"]
+				}
+			}
+			if got != want {
+				t.Errorf("%s, other WLAN first %t: %q on air, want %q", name, c == &first, got, want)
+			}
+		}
+	}
+}
+
 // An Enterprise WLAN with two sections uses the one that is on, also when the
 // capabilities could not be read, and the other one is marked.
 func TestEnterpriseSectionChoice(t *testing.T) {
