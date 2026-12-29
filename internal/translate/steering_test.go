@@ -40,3 +40,15 @@ wireless.7.btm_disassoc.threshold=-70
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+func TestRoamAssistSameSSIDTwice(t *testing.T) {
+	const two = "wireless.1.ssid=a\nwireless.1.parent=wifi1\nwireless.2.ssid=a\nwireless.2.parent=wifi1\n"
+	c := ParseCfg(two + "wireless.2.btm_disassoc.status=enabled\nwireless.2.btm_disassoc.threshold=-70\n")
+	if got := RoamAssist(c); len(got) != 0 {
+		t.Errorf("threshold of the WLAN that is not on air: %v", got)
+	}
+	c["aaa.2.wpa.psk"] = "password-one"
+	if got := RoamAssist(c)["a|wifi1"]; got != -70 {
+		t.Errorf("threshold %d, want -70", got)
+	}
+}

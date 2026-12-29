@@ -53,9 +53,9 @@ func planStamgr(cfg Cfg, cur UCI, r *Result) []Op {
 	// interfaces the UniFi manages: named unifi_*, or carrying one of its
 	// SSIDs (a WLAN adopted onto an existing section, like ap0/ap1 here)
 	ssids := map[string]bool{}
-	for k, v := range cfg {
-		if p := strings.Split(k, "."); len(p) == 3 && p[0] == "wireless" && p[2] == "ssid" && v != "" {
-			ssids[v] = true
+	for _, n := range indices(cfg, "wireless") {
+		if s := wlanSSID(cfg, n); s != "" {
+			ssids[s] = true
 		}
 	}
 	var ops []Op

@@ -14,8 +14,8 @@ import (
 var knownFeatures = Features{RADIUS: true, EAPSHA256: true, DynamicVLAN: true, K: true, V: true, UplinkPort: "eth0",
 	Sections: map[string]string{"wifi0": "radio0", "wifi1": "radio1"}, APVLAN: map[string]bool{"wifi0": true, "wifi1": true}}
 
-// applyOps puts the plan's changes into u, as uci would.
-func applyOps(u UCI, ops []Op) {
+// applyChanges puts the plan's changes into u, as uci would.
+func applyChanges(u UCI, ops []Op) {
 	for _, op := range ops {
 		switch {
 		case op.Del:
@@ -37,7 +37,7 @@ func applyOps(u UCI, ops []Op) {
 // liveEnterprise is an AP whose ap0 runs the WLAN of enterpriseCfg.
 func liveEnterprise() (Cfg, UCI) {
 	c, u := ParseCfg(enterpriseCfg), ParseUCI(cur)
-	applyOps(u, Plan(c, u, knownFeatures).Ops)
+	applyChanges(u, Plan(c, u, knownFeatures).Ops)
 	return c, u
 }
 
@@ -69,7 +69,7 @@ func TestEnterpriseUnknownSchedule(t *testing.T) {
 	// A guest WLAN is unsupported and stays off. Its schedule must not turn
 	// it on during a failed read.
 	c["aaa.1.is_guest"] = "true"
-	applyOps(u, Plan(c, u, knownFeatures).Ops)
+	applyChanges(u, Plan(c, u, knownFeatures).Ops)
 	r := Plan(c, u, Features{EnterpriseUnknown: true})
 	if u["wireless.ap0.disabled"] != "1" || len(r.Schedules) != 0 {
 		t.Errorf("disabled=%s, schedules %v for a WLAN that was left off", u["wireless.ap0.disabled"], r.Schedules)
@@ -88,7 +88,7 @@ aaa.2.wpa.psk=example-personal`) {
 	}
 	rates := func(f Features) UCI {
 		after := maps.Clone(u)
-		applyOps(after, Plan(c, u, f).Ops)
+		applyChanges(after, Plan(c, u, f).Ops)
 		return radioRates(after)
 	}
 	want, got := rates(knownFeatures), rates(Features{EnterpriseUnknown: true})
@@ -178,7 +178,7 @@ func TestEnterpriseUnknownConverges(t *testing.T) {
 		for i := 1; i <= live; i++ {
 			add(c, i, r.Intn(3) > 0)
 		}
-		applyOps(u, Plan(c, u, knownFeatures).Ops)
+		applyChanges(u, Plan(c, u, knownFeatures).Ops)
 		for _, s := range Plan(c, u, knownFeatures).Schedules {
 			u["wireless."+s.Section+".disabled"] = pick("0", "1") // the AP's script
 		}
@@ -200,8 +200,8 @@ func TestEnterpriseUnknownConverges(t *testing.T) {
 		}
 		good, failed := Plan(c, u, knownFeatures), Plan(c, u, bad)
 		direct, later := maps.Clone(u), maps.Clone(u)
-		applyOps(direct, good.Ops)
-		applyOps(later, failed.Ops)
+		applyChanges(direct, good.Ops)
+		applyChanges(later, failed.Ops)
 
 		// A new Enterprise WLAN is not on air yet: Leave it out.
 		off := UCI{}
@@ -241,7 +241,7 @@ func TestEnterpriseUnknownConverges(t *testing.T) {
 			limited++
 		}
 
-		applyOps(later, Plan(c, later, knownFeatures).Ops)
+		applyChanges(later, Plan(c, later, knownFeatures).Ops)
 		for _, x := range []UCI{direct, later} {
 			for _, s := range good.Schedules {
 				delete(x, "wireless."+s.Section+".disabled") // up to the AP's script

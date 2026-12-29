@@ -283,7 +283,16 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 
 	// --- WLANs: aaa.N (security) + wireless.N (vap) per radio ---
 	type iface struct{ ssid, device string }
-	wanted := map[iface]bool{}
+	type wlan struct {
+		n, band, ssid, sec string
+		enc, note, ifs     string // ifs: its section now, "" = none
+		keys               []privateKey
+		radius             map[string]string // Enterprise only
+		unknown            bool              // Enterprise, and the capabilities could not be read
+	}
+	var wlans []wlan
+	wanted := map[iface]int{} // -> index in wlans
+	held := map[string]bool{} // sections taken by a wanted WLAN
 	reused := map[string]bool{}
 	keepSections := map[string]bool{}
 	vlanNet, requested := vlanNetworks(cfg, f)
@@ -291,15 +300,15 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	vlanOps, vids := planVLANs(cfg, cur, f, &vlanPlan, requested)
 	radioRates := map[string][]wlanRate{}
 	for _, n := range indices(cfg, "wireless") {
-		w, a := "wireless."+n+".", "aaa."+n+"."
-		if cfg[w+"usage"] == "uplink" || cfg[w+"vwire"] == "enabled" || cfg[w+"vport"] == "enabled" {
+		w := "wireless." + n + "."
+		if meshVAP(cfg, w) {
 			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: mesh/uplink vap, not translated (serving mesh children is not supported; the wireless uplink is the mesh_uplink watcher)", n))
 			continue
 		}
 		if cfg[w+"element_adopt"] == "enabled" {
 			// UniFi's hidden adoption SSID (new UniFi devices join it to be
 			// adopted over Wi-Fi). Translated like any WLAN; it is hidden.
-			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: element-adopt hidden SSID %q", n, cfg[w+"ssid"]))
+			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: element-adopt hidden SSID %q", n, wlanSSID(cfg, n)))
 		}
 		band, known := phyBand[cfg[w+"parent"]]
 		sec, ok := radios[band]
@@ -307,55 +316,100 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			sec, ok = s, true
 		}
 		if !known || !ok {
-			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): radio not on this AP, ignored", n, cfg[w+"ssid"], cfg[w+"parent"]))
+			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): radio not on this AP, ignored", n, wlanSSID(cfg, n), cfg[w+"parent"]))
 			continue
 		}
-		ssid := cfg[w+"ssid"]
-		if ssid == "" {
-			ssid = cfg[a+"ssid"]
+		ssid := wlanSSID(cfg, n)
+		// One WLAN per SSID and radio: The rest of the daemon tells WLANs
+		// apart by these two.
+		wl := wlan{n: n, band: band, ssid: ssid, sec: sec}
+		if i, dup := wanted[iface{ssid, sec}]; dup {
+			if preferWLAN(cfg, vlanNet, wlans[i].n, n) == n {
+				wl, wlans[i] = wlans[i], wl
+			}
+			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): same SSID and radio as wireless.%s, ignored", wl.n, ssid, sec, wlans[i].n))
+			continue
 		}
-		wanted[iface{ssid, sec}] = true
-		ifs := findIface(cur, sec, ssid)
-		enc, note := encryption(cfg, a)
-		var radius map[string]string
+		wanted[iface{ssid, sec}] = len(wlans)
+		wlans = append(wlans, wl)
+	}
+	for i := range wlans {
+		wl := &wlans[i]
+		w, a := "wireless."+wl.n+".", "aaa."+wl.n+"."
+		disabled := cfg[w+"status"] == "disabled" || cfg[a+"status"] == "disabled"
 		network := vlanNet[cfg[w+"devname"]]
+		wl.enc, wl.note = encryption(cfg, a)
 		if enterpriseRequested(cfg, a) {
-			if f.EnterpriseUnknown && cfg[a+"wpa.key.1.mgmt"] == "WPA-EAP" && cfg[w+"status"] != "disabled" && cfg[a+"status"] != "disabled" {
-				r.EnterpriseDeferred = cmp.Or(f.ProbeError, "unknown cause")
-				if keepEnterprise(cur, ifs, keepSections) {
-					r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: Enterprise capabilities unknown, leaving WLAN unchanged", n))
-					// The WLAN still counts for what is planned outside its
-					// section. A disabled one without uow_radius was left off
-					// by an earlier plan: A schedule must not turn it on.
-					if k := "wireless." + ifs; cur[k+".disabled"] != "1" || cur[k+".uow_radius"] != "" {
-						if sched := wlanSchedule(cfg, w, ifs); sched != nil {
-							r.Schedules = append(r.Schedules, *sched)
-						}
-						sup, basic := wlanRates(cfg, w, band)
-						radioRates[sec] = append(radioRates[sec], wlanRate{ssid, sup, basic, band})
-						r.ACLs = append(r.ACLs, ACLsFromUCI(cur, []string{ifs})...)
-					}
-					continue
-				}
-				enc, note = "", "Enterprise capabilities unknown, off until they are known"
+			if f.EnterpriseUnknown && cfg[a+"wpa.key.1.mgmt"] == "WPA-EAP" && !disabled {
+				wl.unknown = true
+				wl.enc, wl.note = "", "Enterprise capabilities unknown, off until they are known"
 			} else {
-				enc, radius, note = enterprise(cfg, n, band, network, vids, f)
-				// A renamed WLAN may reuse the section for the same wireless.N.
-				target := ifs
-				if target == "" {
-					target = fmt.Sprintf("unifi_%s_%s", sec, n)
-				}
-				if radius != nil && network != "" && !slices.Contains(vids, strings.TrimPrefix(network, "uow")) {
-					enc, note = "", "Enterprise VLAN has no usable uplink"
-				}
-				if radius != nil && radiusConflict(cur, target, radius) {
-					enc, note = "", "local authentication settings conflict with external RADIUS"
+				wl.enc, wl.radius, wl.note = enterprise(cfg, wl.n, wl.band, network, vids, f)
+				if wl.radius != nil && network != "" && !slices.Contains(vids, strings.TrimPrefix(network, "uow")) {
+					wl.enc, wl.note = "", "Enterprise VLAN has no usable uplink"
 				}
 			}
 		}
-		keys, problem := privateKeys(cfg, n, enc, network, f)
+		var problem string
+		wl.keys, problem = privateKeys(cfg, wl.n, wl.enc, network, f)
 		if problem != "" {
-			enc, note = "", problem
+			wl.enc, wl.note = "", problem
+		}
+		off := wl.enc == "" && !wl.unknown || disabled
+		wl.ifs = findIface(cur, wl.sec, wl.ssid, !off && cfg[w+"schedule_enabled"] != "enabled")
+		if wl.ifs != "" {
+			held[wl.ifs] = true
+		}
+	}
+	// Every WLAN that already has a section is known now, so a new one can
+	// not take the section of another.
+	for _, wl := range wlans {
+		n, band, ssid, sec := wl.n, wl.band, wl.ssid, wl.sec
+		enc, note, ifs, keys := wl.enc, wl.note, wl.ifs, wl.keys
+		w, a := "wireless."+n+".", "aaa."+n+"."
+		radius, network := wl.radius, vlanNet[cfg[w+"devname"]]
+		if wl.unknown {
+			r.EnterpriseDeferred = cmp.Or(f.ProbeError, "unknown cause")
+			if keepEnterprise(cur, ifs, keepSections) {
+				r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: Enterprise capabilities unknown, leaving WLAN unchanged", n))
+				// The WLAN still counts for what is planned outside its
+				// section. A disabled one without uow_radius was left off
+				// by an earlier plan: A schedule must not turn it on.
+				if k := "wireless." + ifs; cur[k+".disabled"] != "1" || cur[k+".uow_radius"] != "" {
+					if sched := wlanSchedule(cfg, w, ifs); sched != nil {
+						r.Schedules = append(r.Schedules, *sched)
+					}
+					sup, basic := wlanRates(cfg, w, band)
+					radioRates[sec] = append(radioRates[sec], wlanRate{ssid, sup, basic, band})
+					r.ACLs = append(r.ACLs, ACLsFromUCI(cur, []string{ifs})...)
+				}
+				continue
+			}
+		}
+		target := ifs // the section it gets
+		if target == "" {
+			// A WLAN's number can change between configs, so another WLAN
+			// may live in the section of this number. The names after it
+			// (unifi_radio0_2x2, x3, ...) are never the first choice of any
+			// WLAN.
+			base := fmt.Sprintf("unifi_%s_%s", sec, n)
+			target = base
+			taken := func(s string) bool { // also a duplicate of another WLAN
+				_, dup := wanted[iface{cur["wireless."+s+".ssid"], cur["wireless."+s+".device"]}]
+				return held[s] || dup
+			}
+			// The schedule script may switch a section on before its new
+			// settings are written: No old extra section for such a WLAN.
+			old := func(s string) bool {
+				return s != base && cfg[w+"schedule_enabled"] == "enabled" && cur["wireless."+s+".disabled"] == "1"
+			}
+			for i := 2; taken(target) || old(target); i++ {
+				target = fmt.Sprintf("%sx%d", base, i)
+			}
+		}
+		// A renamed WLAN may reuse the section for the same wireless.N.
+		if radius != nil && radiusConflict(cur, target, radius) {
+			enc, note = "", "local authentication settings conflict with external RADIUS"
 		}
 		if enc == "" {
 			// Never broadcast a WLAN with a different security type than
@@ -370,7 +424,8 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			continue
 		}
 		if ifs == "" {
-			ifs = fmt.Sprintf("unifi_%s_%s", sec, n)
+			ifs = target
+			held[ifs] = true
 			if cur["wireless."+ifs] == "wifi-iface" {
 				// A rename can keep the same wireless.N. Cleanup below
 				// still sees the old SSID on the section we just chose.
@@ -381,6 +436,9 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			}
 		}
 		k := "wireless." + ifs + "."
+		if old, has := cur[k+duplicateOpt]; has {
+			r.Ops = append(r.Ops, Op{Del: true, Key: k + duplicateOpt, Old: old})
+		}
 		sched := wlanSchedule(cfg, w, ifs)
 		want := map[string]string{
 			"device": sec, "mode": "ap", "network": "lan", "ssid": ssid,
@@ -553,15 +611,23 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		if cur[key+".mode"] != "ap" || reused[s] {
 			continue
 		}
-		if wanted[iface{cur[key+".ssid"], cur[key+".device"]}] {
-			continue
-		}
-		if cur[key+".uow_radius"] != "" {
+		i, ok := wanted[iface{cur[key+".ssid"], cur[key+".device"]}]
+		why := "is not in the controller's config"
+		if !ok && cur[key+".uow_radius"] != "" {
 			r.radiusOptions(cur, key+".", nil)
 		}
-		if cur[key+".disabled"] != "1" {
+		if ok && !held[s] {
+			// It would keep its own password and security on air.
+			ok, why = false, "has the SSID and radio of the managed section "+wlans[i].ifs
+			// One that is off already needs the mark only if findIface could
+			// take it by name.
+			if cur[key+"."+duplicateOpt] == "" && (cur[key+".disabled"] != "1" || s < wlans[i].ifs) {
+				r.Ops = append(r.Ops, Op{Key: key + "." + duplicateOpt, Value: "1"})
+			}
+		}
+		if !ok && cur[key+".disabled"] != "1" {
 			r.Ops = append(r.Ops, Op{Key: key + ".disabled", Value: "1", Old: cur[key+".disabled"]})
-			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) is not in the controller's config: would be disabled", s, cur[key+".ssid"]))
+			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) %s: would be disabled", s, cur[key+".ssid"], why))
 		}
 	}
 
@@ -632,7 +698,17 @@ func apRadios(cur UCI) map[string]string {
 	return out
 }
 
-func findIface(cur UCI, device, ssid string) string {
+// duplicateOpt marks a section that Plan switched off because another one has
+// the SSID and radio of its WLAN. OpenWrt does not know the option.
+const duplicateOpt = "uow_duplicate"
+
+// findIface is the AP section with this SSID on this radio, "" when there is
+// none. A marked duplicate has old settings, so it counts only when all are
+// marked. Of several the one in use counts for a WLAN that should be on air
+// now (on): A section that is enabled, a unifi_ one before one of the user's
+// own. When that says nothing (all are disabled, or the WLAN is off or on a
+// schedule, which sets "disabled" too) it is the first by name.
+func findIface(cur UCI, device, ssid string, on bool) string {
 	var keys []string
 	for k, v := range cur {
 		if v == "wifi-iface" && cur[k+".device"] == device && cur[k+".ssid"] == ssid && cur[k+".mode"] == "ap" {
@@ -640,10 +716,24 @@ func findIface(cur UCI, device, ssid string) string {
 		}
 	}
 	sort.Strings(keys)
-	if len(keys) > 0 {
-		return keys[0]
+	if len(keys) == 0 {
+		return ""
 	}
-	return ""
+	marked := func(s string) bool { return cur["wireless."+s+"."+duplicateOpt] != "" }
+	if rest := slices.DeleteFunc(slices.Clone(keys), marked); len(rest) > 0 {
+		keys = rest
+	}
+	best := keys[0]
+	if on {
+		enabled := slices.DeleteFunc(slices.Clone(keys), func(s string) bool { return cur["wireless."+s+".disabled"] == "1" })
+		if len(enabled) > 0 {
+			best = enabled[0]
+		}
+		if i := slices.IndexFunc(enabled, func(s string) bool { return strings.HasPrefix(s, "unifi_") }); i >= 0 {
+			best = enabled[i]
+		}
+	}
+	return best
 }
 
 func indices(cfg Cfg, top string) []string {
