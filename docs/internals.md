@@ -1798,15 +1798,19 @@ can never reach the AP.
 The AP decrypts the cookie, checks `ap` is its own MAC and that it has not
 expired, installs the grant and redirects to `url`. The timeout uses whole seconds rounded down. The daemon declines
 a grant with less than one second left and ignores expired controller
-deadlines even when the same command includes a duration.
+deadlines even when the same command includes a duration. When the
+controller sends no duration (an `authorize-guest` without an end time and
+without `minutes`), the grant lasts eight hours on the AP unless the
+controller revokes it. A short grant can therefore outlast its time if the
+controller goes offline before it revokes the grant.
 
 CBC does not show that a cookie was altered, so:
 
 - The text must be one JSON object, no top-level key twice, with `mac` and
   `ap` as one MAC each and `expire` as a whole number or a text of digits
   only.
-- The text must be valid UTF-8. A real login with a non-ASCII SSID has not
-  been tested on hardware.
+- The text must be valid UTF-8. A real login with a non-ASCII SSID was
+  tested on a Linksys MX8500 with an iPhone.
 - When `/proc/net/arp` has a MAC for the sender's address, the cookie must
   name it. Without an entry the check of the association below decides.
 - Every refused cookie gets the same 403. The reason is only in the AP's
@@ -2085,6 +2089,8 @@ OpenWrt 25.12.6 (TP-Link OnHub) and a UniFi Express 7, WPA2/WPA3 WLAN:
 - 178 ordered roams of a WPA3 test client across the four radios, first
   login on either AP: All fast. Typically 120 to 150 ms, at most 240 ms;
   470 ms for the first roam after a Wi-Fi restart of the OpenWrt AP.
+- With replies sent as broadcast, 32 of 32 roams were fast against a UniFi
+  Express 7 (micro test client, FT-SAE).
 - A walk with a WPA3 laptop, both ways: Fast. One lost ping (0.2 s) one
   way; 2.2 s the other, spent before the roam, while the client held on to
   a weak 6 GHz signal.
