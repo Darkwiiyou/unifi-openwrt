@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -654,8 +655,26 @@ func TestNoSharedTempFiles(t *testing.T) {
 func TestFeaturesFailedCollect(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	cl := NewClient(Target{Addr: "local"})
-	if !cl.Features().EnterpriseUnknown {
+	f := cl.Features()
+	if !f.EnterpriseUnknown {
 		t.Fatal("missing ubus should leave Enterprise support unknown")
+	}
+	if !strings.Contains(f.ProbeError, "collecting radio features: ") {
+		t.Errorf("lost the cause: %q", f.ProbeError)
+	}
+}
+
+func TestProbeError(t *testing.T) {
+	a, b := errors.New("exit status 1: one\ntwo"), errors.New("no answer")
+	for want, got := range map[string]string{
+		"": probeError(nil, nil),
+		"reading hostapd features: exit status 1: one two":                                       probeError(a, nil),
+		"collecting radio features: no answer":                                                   probeError(nil, b),
+		"reading hostapd features: exit status 1: one two, collecting radio features: no answer": probeError(a, b),
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }
 

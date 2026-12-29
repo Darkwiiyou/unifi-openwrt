@@ -1096,9 +1096,12 @@ CCMP and (with PMF) CMAC in `iw phy` on the radio serving the WLAN.
 Stock `iw` can omit the cipher list. In that case the cipher check is
 skipped. Install `iw-full` to get the list. If the AP snapshot or hostapd probe fails,
 planning continues for other WLANs. Existing Enterprise WLANs keep their
-settings and VLAN mappings. New ones stay off. With PMF, an omitted
-management cipher means AES-128-CMAC, so a conflicting local override
-is cleared.
+settings and VLAN mappings. Their schedule and minimum data rate still
+count. New ones stay off. The daemon reads the capabilities again after
+30 seconds, then at growing intervals of up to 5 minutes, and plans again
+once a read succeeds and shows a radio. It logs the cause when it starts waiting and one
+line when it is done. With PMF, an omitted management cipher means
+AES-128-CMAC, so a conflicting local override is cleared.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies

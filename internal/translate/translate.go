@@ -8,6 +8,7 @@
 package translate
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -95,6 +96,11 @@ type Result struct {
 	// not (openwrt.LiveACL decides from it whether a plan can be applied
 	// without a Wi-Fi reload).
 	ACLs []ACL
+	// EnterpriseDeferred: an Enterprise WLAN was kept as it is or left off
+	// only because the AP's capabilities could not be read, and why. Empty
+	// when no WLAN is waiting for them.
+	EnterpriseDeferred string
+	NoRadios           bool // Features.NoRadios
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -174,13 +180,15 @@ type Features struct {
 	// netifd to know the WPA3 Enterprise key management modes.
 	RADIUS, EAPSHA256, DynamicVLAN bool
 	EnterpriseUnknown              bool            // a failed probe says nothing about Enterprise support
+	ProbeError                     string          // why EnterpriseUnknown is set, for the log
+	NoRadios                       bool            // the AP was read but showed no radio, not even one switched off
 	CCMP, CMAC                     map[string]bool // per radio, like APVLAN
 }
 
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
 // the AP cannot honour are clamped (left off) and noted.
 func Plan(cfg Cfg, cur UCI, f Features) Result {
-	var r Result
+	r := Result{NoRadios: f.NoRadios}
 	radios := apRadios(cur) // band -> uci radio section
 	phyBand := map[string]string{}
 
@@ -313,11 +321,23 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		network := vlanNet[cfg[w+"devname"]]
 		if enterpriseRequested(cfg, a) {
 			if f.EnterpriseUnknown && cfg[a+"wpa.key.1.mgmt"] == "WPA-EAP" && cfg[w+"status"] != "disabled" && cfg[a+"status"] != "disabled" {
+				r.EnterpriseDeferred = cmp.Or(f.ProbeError, "unknown cause")
 				if keepEnterprise(cur, ifs, keepSections) {
 					r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: Enterprise capabilities unknown, leaving WLAN unchanged", n))
+					// The WLAN still counts for what is planned outside its
+					// section. A disabled one without uow_radius was left off
+					// by an earlier plan: A schedule must not turn it on.
+					if k := "wireless." + ifs; cur[k+".disabled"] != "1" || cur[k+".uow_radius"] != "" {
+						if sched := wlanSchedule(cfg, w, ifs); sched != nil {
+							r.Schedules = append(r.Schedules, *sched)
+						}
+						sup, basic := wlanRates(cfg, w, band)
+						radioRates[sec] = append(radioRates[sec], wlanRate{ssid, sup, basic, band})
+						r.ACLs = append(r.ACLs, ACLsFromUCI(cur, []string{ifs})...)
+					}
 					continue
 				}
-				enc, note = "", "Enterprise capabilities unknown"
+				enc, note = "", "Enterprise capabilities unknown, off until they are known"
 			} else {
 				enc, radius, note = enterprise(cfg, n, band, network, vids, f)
 				// A renamed WLAN may reuse the section for the same wireless.N.

@@ -586,8 +586,23 @@ true`
 // Either probe can fail independently. Keep what the other one read.
 func (cl *Client) Features() translate.Features {
 	out, err := cl.Run(featureScript)
-	snap, _ := cl.Collect()
-	return radioFeatures(out, snap, err != nil)
+	snap, snapErr := cl.Collect()
+	f := radioFeatures(out, snap, err != nil)
+	f.ProbeError = probeError(err, snapErr)
+	return f
+}
+
+// probeError puts the causes on one line. They hold the exit status and
+// error output of the read-only probes, never what these read.
+func probeError(features, snapshot error) string {
+	var l []string
+	if features != nil {
+		l = append(l, fmt.Sprintf("reading hostapd features: %v", features))
+	}
+	if snapshot != nil {
+		l = append(l, fmt.Sprintf("collecting radio features: %v", snapshot))
+	}
+	return strings.Join(strings.Fields(strings.Join(l, ", ")), " ")
 }
 
 func radioFeatures(out []byte, snap *Snapshot, failed bool) translate.Features {
@@ -605,6 +620,7 @@ func radioFeatures(out []byte, snap *Snapshot, failed bool) translate.Features {
 	if snap == nil {
 		return f
 	}
+	f.NoRadios = len(snap.Radios) == 0 && len(snap.OffRadios) == 0
 	f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
 	if failed {
 		return f

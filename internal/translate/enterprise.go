@@ -57,9 +57,6 @@ func enterpriseRequested(c Cfg, a string) bool {
 // keepEnterprise protects the station VLANs from the cleanup pass too.
 // A Personal or open WLAN with the same SSID must not stay on air.
 func keepEnterprise(cur UCI, iface string, keep map[string]bool) bool {
-	if iface == "" {
-		return true
-	}
 	key := "wireless." + iface
 	enc, _, _ := strings.Cut(cur[key+".encryption"], "+")
 	switch enc {

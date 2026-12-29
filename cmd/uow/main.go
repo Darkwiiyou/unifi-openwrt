@@ -438,7 +438,7 @@ func main() {
 				runAction(ap, x, a)
 			}
 		}
-		if ap != nil && x.S.CfgVersion != cfgBefore {
+		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, filepath.Join(*stateDir, "system_cfg.txt"))) {
 			syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
 			scans.rrmSoon()       // ... and its neighbour lists
@@ -794,6 +794,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		log.Printf("plan: %v", err)
 		return
 	}
+	noteEnterprise(r.EnterpriseDeferred)
 	// IP settings that cut the AP off from the controller last time are
 	// not tried again: every later change (a new WLAN) would take the AP
 	// off the network for a minute and be rolled back with them.
