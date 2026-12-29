@@ -563,6 +563,29 @@ func TestGuestNeverOpen(t *testing.T) {
 	}
 }
 
+// An ordinary WLAN with a password gets the SSID of an open guest WLAN on the
+// same radio, and the apply is rolled back. The controller's settings have both
+// then, and the AP has the guest WLAN: It keeps its rules.
+func TestGuestSameSSIDRolledBack(t *testing.T) {
+	s := newSim(t, 1)
+	s.wlans = []simWLAN{simOn("G1", 0)}
+	open := strings.ReplaceAll(s.config(), "aaa.1.wpa=0\n", "")
+	os.WriteFile(s.path, []byte(open), 0o600)
+	s.sync()
+	s.idle(60)
+	s.sick = true
+	os.WriteFile(s.path, []byte(open+"wireless.9.ssid=G1\nwireless.9.parent=wifi0\nwireless.9.devname=ath9\nwireless.9.status=enabled\n"+
+		"aaa.9.devname=ath9\naaa.9.wpa=2\naaa.9.wpa.key.1.mgmt=WPA-PSK\naaa.9.wpa.psk=password-one\naaa.9.is_guest=false\n"), 0o600)
+	s.sync()
+	s.idle(600)
+	if s.rolledBack == 0 || !slices.Equal(s.onAir(), []string{"G1"}) || s.find("unifi_radio0_1").opt["encryption"] != "none" {
+		t.Fatalf("no rollback to the guest WLAN: On the air %v, %v", s.onAir(), s.uci)
+	}
+	if s.wrong() != nil || s.open > 0 || !slices.Equal(s.ifs, []string{"phy0-ap0"}) {
+		t.Errorf("without rules for %d s, rules on %v", s.open, s.ifs)
+	}
+}
+
 // An ordinary WLAN moves to the name a guest WLAN had. It loses the guest
 // rules 5 seconds after netifd has the new names, not only after the apply.
 func TestGuestOrdinaryFreedSoon(t *testing.T) {
