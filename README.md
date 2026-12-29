@@ -300,7 +300,8 @@ part of this repository.
   in some cases, for example for up to 2 s after a network reload ([all the remaining cases](docs/internals.md#the-watcher)).
   Disabling mesh in the controller stops future joins and keeps the current
   uplink while no cable has link. The uplink goes, and is not added again, when
-  a cable is the uplink again, when the AP restarts, or when a device is plugged
+  a cable is the uplink again or nobody can ask whether it is, when a wired port
+  cannot be taken out of the bridge, when the AP restarts, or when a device is plugged
   into the AP and one of these happens: The gateway does not answer over the
   mesh for 60 s, the uplink is not associated for 60 s, or the watcher stops or
   restarts ([details](docs/internals.md#the-watcher)). Switching `mesh_uplink`

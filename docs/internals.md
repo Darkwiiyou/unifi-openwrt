@@ -85,10 +85,15 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
    - After a restart of the AP the Wi-Fi is up before the daemon has loaded
      the rules. When the daemon's first reading fails then, it knows no
      interface to cut off until a try works, every 30 seconds. The same goes
-     for a first reading that shows no radio.
+     for a first reading that shows no radio. Rules of an earlier run of the
+     daemon stay until the plan has run.
    - A guest WLAN whose name changes without an apply has no rules until the
      next look, up to 10 seconds: Its schedule gives it the name of an
      ordinary WLAN, or an ordinary WLAN's schedule moves it to a new one.
+   - A schedule or a change by hand renames a guest interface while the AP
+     reports no radios: That WLAN has no rules until the radios are back.
+   - The controller makes an ordinary WLAN a guest WLAN while the AP reports no
+     radios: It has no guest rules until the radios are back.
    - An interface name that could not be worked out has no rules for a second
      or two after it appears.
    - When the names cannot be read just before an apply, the apply goes on. A
@@ -101,6 +106,9 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
      bring back a guest WLAN that its schedule has off. When the schedule
      switches it on after more than 6 minutes it has no rules until the next
      configuration from the controller.
+   - Guests whose DHCP bindings were cleared are to be disconnected. When the AP
+     then reports no radios for more than 2 minutes, they are not. They have no
+     access until they renew their lease.
    - One apply makes an ordinary WLAN a guest WLAN and takes it off a radio.
      When it is rolled back, the WLAN has no rules on that radio until the
      next configuration from the controller.
@@ -1460,6 +1468,11 @@ This keeps existing WLANs, RADIUS settings, schedules and MAC lists in
 place until the radios return. A radio reported as switched off counts
 as present. Guest rules that are loaded stay as well, with their bindings and
 logins, and no guest is disconnected. New guest settings wait for the next plan.
+The names in the rules stay until that plan has run, as a WLAN that the
+controller has changed or removed is on the air until then. After a restart of
+the daemon the rules that are there are neither replaced nor removed before the
+plan, which runs as soon as a read shows the radios. The portal grants are not
+refreshed in that time. They lapse after a few seconds, and the logins are kept.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies
