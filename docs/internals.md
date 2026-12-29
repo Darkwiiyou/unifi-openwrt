@@ -1492,13 +1492,30 @@ survey data only for channel 1 and the channel in use.
 
 UniFi has no central steering: Each AP applies what system_cfg says. With a
 WLAN's 802.11k on (`aaa.N.11k.status=enabled` or `-force-11k` -> `ieee80211k 1`), hostapd's
-neighbour list still holds only itself. The daemon adds sibling BSSes from
-its scans (same SSID, matched to a LAN device as above, remembered for an
-hour) and its own BSS of the same SSID on the other band, with
+neighbour list still holds only itself. The daemon adds its own BSSes on other
+radios and locally configured peers on the same SSID with
 `ubus call hostapd.<if> rrm_nr_set` (own entry from `rrm_nr_get_own` first),
 every 5 minutes and right after each Wi-Fi reload (hostapd forgets the list
 on restart). Element: BSSID, BSSID info `0x08af` (+`0x1000` VHT on 5 GHz),
 the 20 MHz operating class (81, 115, 118, 121, 125), channel, PHY type 7/9.
+
+Radio scans supply telemetry. A match with a LAN device cannot establish
+a remote BSS's identity, channel or key types. To include remote APs, an
+administrator can put a JSON array in `roaming_peers.json` in the private
+state directory and restart the daemon. For example,
+
+```json
+[{"ssid":"example","bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK","SAE","FT/SAE"]}]
+```
+
+Use independently verified settings. Omit `freq` (primary MHz) for a peer
+without a fixed channel, or omit `akms` to leave fast roaming unchanged.
+Key types can have the names of `iw` (`PSK`, `FT/PSK`) or of hostapd
+(`WPA-PSK`, `FT-PSK`). An entry without an SSID or with unusable `akms` is
+skipped. An entry with a bad or missing BSSID or a bad frequency (6 GHz is
+not supported) still limits fast roaming but is not listed as a neighbour.
+The log says so for each, and the other entries count.
+Without this file only local radios are listed and no peer limits apply.
 
 ## 802.11r: Fast roaming with UniFi APs
 
@@ -1545,18 +1562,13 @@ can run:
 | `pmk_r1_push` | `1` |
 | `r0kh`, `r1kh` | The two wildcard entries with the controller's key, as UniFi firmware writes them. hostapd learns each UniFi BSS from the first exchange |
 
-**Only what the other APs offer.** A UniFi Express 7 gives fast roaming to
-WPA3 clients only (`PSK SAE FT-SAE` on air, whatever the controller's
-"WPA3 fast roaming" switch says), where OpenWrt would give it to WPA2
-clients too. A client that used FT-PSK here and then joined such an AP by a
-normal login can try a fast roam back with keys that are no longer good,
-and is refused once. So the daemon reads the key types of the WLAN's other
-APs from its scans (the BSSes it also uses for the 802.11k list) and leaves
-off the fast-roaming type that one of them lacks: `FT-PSK` if an AP offers
-`PSK` without it, `FT-SAE` if an AP offers `SAE` without it. What it saw is
-kept in `ft_peers.json` in the state directory for a week after the last
-sighting, so a scan that misses the neighbour does not change the Wi-Fi
-back and forth.
+**Mixed sites.** A UniFi AP may offer FT-SAE but omit FT-PSK on the same
+WLAN. A client that alternates between FT and a regular login may then
+try to reuse stale keys. For these sites, specify the peer's key types
+in `roaming_peers.json` as described above. The relay withholds FT-PSK
+or FT-SAE only if a configured peer lists the corresponding base type
+without its FT variant. The old scan-derived `ft_peers.json` is ignored.
+An upgrade may therefore restore controller-requested FT key types.
 
 `nasid` stays OpenWrt's default, the BSSID without colons, which is what
 UniFi APs use too. Without the relay, or with Fast Roaming off, these
@@ -1571,8 +1583,9 @@ WLAN's network (`ft_iface`, OpenWrt's default).
 
 - **Out:** A raw socket on the bridge sees hostapd's frames as they leave.
   The relay sends each again in UniFi's layout, from the bridge's own
-  address, to the Ethernet address of the UniFi AP if it knows it (learned
-  from that AP's frames), else to everyone. The originals leave too; UniFi
+  address, to everyone. The destination BSSID inside the UniFi payload
+  selects the intended AP. The relay does not learn Ethernet destinations
+  from unauthenticated key-exchange frames. The originals leave too; UniFi
   APs drop them.
 - **In:** A frame in UniFi's layout is rebuilt in upstream's, with the two
   BSSIDs as its Ethernet addresses, and written into one end of a veth pair
@@ -1615,13 +1628,34 @@ wrapped:      time in seconds (LE32) | client MAC (6) | 14 zero bytes
 ```
 
 The wlan id is the mobility domain, the key (RFC 3394 key wrap) the WLAN's
-`iapp_key`. The daemon sends one when hostapd authorizes a client (it
-follows `AP-STA-CONNECTED` in the system log, which does not touch
-hostapd), and on a UniFi AP's announcement it removes that client here
-(`del_client`, reason 8), unless the client joined here after the
-announcement's time. An announcement more than 60 s from the AP's clock is
-ignored, on both sides, so the clock matters (see the time row in
-[Mapping](#mapping)).
+`iapp_key`. The daemon listens for `AP-STA-CONNECTED` and
+`AP-STA-DISCONNECTED` directly on each served BSS's hostapd control socket.
+It checks the socket and directory ownership and uses a connected Unix
+datagram socket for each subscription. OpenWrt can renumber a BSS without
+renaming its control socket or changing the address on the air. The relay
+matches the live interface address against the BSSID from `GET_CONFIG`
+on the socket before subscribing and keeps the current interface name for
+station events. After subscribing it lists the clients that are already on
+the BSS (`STA-FIRST`, `STA-NEXT`) with their join time (`connected_time`)
+and records them. After a reload of its own the daemon subscribes when the
+Wi-Fi is up again, 20 seconds later or more. Clients that came back before
+that are known here but were not announced, so the AP they left may keep a
+stale entry until its own timers remove it.
+System log messages cannot trigger
+announcements. The relay tracks up to 2,048 associations and clears the
+BSS's entries on teardown. When hostapd replaces its control socket or
+the WLAN key changes, the next sync opens a fresh subscription. If
+several keys share a mobility domain, the relay tries each distinct key
+on that bridge at most once. A roam only removes an association on the
+same bridge, mobility domain and key if the wrapped timestamp is strictly
+newer than the local join. Announcements have one-second resolution.
+An ambiguous same-second move, a timestamp more than 30 seconds ahead or a
+message more than 60 seconds old leaves cleanup to hostapd. The 30 seconds
+are what the daemon tolerates between the AP's clock and the controller's
+(see the time row in [Mapping](#mapping)). Keep AP clocks synchronized.
+The announcement that last dropped a client cannot drop it again, so a copy
+of one stamped ahead does no harm to a client that came back.
+The sender field alone cannot establish the order of two associations.
 
 ### Tested
 

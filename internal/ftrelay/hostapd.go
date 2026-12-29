@@ -4,7 +4,9 @@ package ftrelay
 
 import (
 	"encoding/hex"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ParseHostapd reads hostapd's running configuration files (their text, one
@@ -55,26 +57,44 @@ func ParseHostapd(conf string) []BSS {
 	return out
 }
 
-// ParseEvent reads a hostapd log line. joined: a client was authorized on
-// iface; left: it disconnected.
-//
-//	... hostapd: phy1-ap0: AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft
-func ParseEvent(line string) (iface string, client MAC, joined, ok bool) {
-	for _, ev := range []string{"AP-STA-CONNECTED ", "AP-STA-DISCONNECTED "} {
-		i := strings.Index(line, ": "+ev)
-		if i < 0 {
-			continue
-		}
-		head := strings.Fields(line[:i])
-		rest := strings.Fields(line[i+2+len(ev):])
-		if len(head) == 0 || len(rest) == 0 {
-			return "", client, false, false
-		}
-		m, err := ParseMAC(rest[0])
-		if err != nil {
-			return "", client, false, false
-		}
-		return head[len(head)-1], m, ev == "AP-STA-CONNECTED ", true
+// parseEvent reads a single hostapd control datagram. The socket identifies
+// the BSS. Never take an interface name or an event from arbitrary log text.
+func parseEvent(line string) (client MAC, joined, ok bool) {
+	line = strings.TrimSuffix(line, "\n")
+	if len(line) < 4 || line[0] != '<' || line[1] < '0' || line[1] > '9' || line[2] != '>' || strings.ContainsAny(line, "\r\n\x00") {
+		return MAC{}, false, false
 	}
-	return "", client, false, false
+	event, rest, _ := strings.Cut(line[3:], " ")
+	if event != "AP-STA-CONNECTED" && event != "AP-STA-DISCONNECTED" {
+		return MAC{}, false, false
+	}
+	addr, _, _ := strings.Cut(rest, " ")
+	m, err := ParseMAC(addr)
+	if err != nil || m == (MAC{}) || m[0]&1 != 0 {
+		return MAC{}, false, false
+	}
+	return m, event == "AP-STA-CONNECTED", true
+}
+
+// parseStation reads a reply to STA-FIRST or STA-NEXT: The address on the
+// first line, then name=value lines. Without a usable connected_time the
+// client counts as joined now.
+func parseStation(reply string, now time.Time) (client MAC, since time.Time, authorized, ok bool) {
+	addr, rest, _ := strings.Cut(reply, "\n")
+	client, err := ParseMAC(addr)
+	if err != nil || client == (MAC{}) || client[0]&1 != 0 {
+		return MAC{}, time.Time{}, false, false
+	}
+	since = now
+	for _, line := range strings.Split(rest, "\n") {
+		switch k, v, _ := strings.Cut(line, "="); k {
+		case "flags":
+			authorized = strings.Contains(v, "[AUTHORIZED]")
+		case "connected_time":
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+				since = now.Add(-time.Duration(n) * time.Second)
+			}
+		}
+	}
+	return client, since, authorized, true
 }

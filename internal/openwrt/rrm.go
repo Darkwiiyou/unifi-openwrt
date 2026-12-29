@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -13,9 +15,8 @@ import (
 // 802.11k neighbour reports (docs/internals.md). A UAP lists its sibling APs
 // in the neighbour report it gives clients (with the UniFi's 802.11k on), so
 // they find the other AP before the link gets bad. OpenWrt's hostapd only
-// knows itself; the daemon adds the siblings its scans found (same SSID,
-// matched to a UniFi device on the LAN) with `ubus call hostapd.<if>
-// rrm_nr_set`. hostapd forgets the list when it restarts: Sync repeats it.
+// knows itself. Supply local radios and administrator-configured peers.
+// hostapd forgets the list when it restarts: Sync repeats it.
 
 // Neighbor is one sibling BSS.
 type Neighbor struct {
@@ -130,20 +131,104 @@ func sameNR(a, b [][]string) bool {
 	return true
 }
 
-// Siblings: BSSes on ssid that belong to another UniFi device on the LAN.
-func Siblings(results []ScanResult, ssid string, own map[string]bool, neigh map[string]string) []Neighbor {
-	var nb []Neighbor
+// RoamingPeers is local configuration. A BSSID inferred from a beacon or
+// matched to a LAN address is suitable for telemetry only.
+type RoamingPeers []RoamingPeer
+
+type RoamingPeer struct {
+	SSID  string
+	BSSID string
+	Freq  int
+	AKMs  []string
+}
+
+// ParseRoamingPeers reads the JSON array of roaming_peers.json. An entry
+// without an SSID or with unusable akms is skipped. One with a bad BSSID or
+// frequency still limits fast roaming but is no neighbour. notes tells both.
+func ParseRoamingPeers(b []byte) (peers RoamingPeers, notes []string, err error) {
+	var entries []json.RawMessage
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil, nil, err
+	}
+	for i, e := range entries {
+		var raw struct{ SSID, BSSID, Freq, AKMs json.RawMessage }
+		var p RoamingPeer
+		if json.Unmarshal(e, &raw) != nil || json.Unmarshal(raw.SSID, &p.SSID) != nil || p.SSID == "" {
+			notes = append(notes, fmt.Sprintf("Skipping entry %d: No ssid", i+1))
+			continue
+		}
+		if raw.AKMs != nil && json.Unmarshal(raw.AKMs, &p.AKMs) != nil {
+			notes = append(notes, fmt.Sprintf("Skipping entry %d: Bad akms %s", i+1, raw.AKMs))
+			continue
+		}
+		for j, a := range p.AKMs {
+			p.AKMs[j] = akmName(a)
+		}
+		if json.Unmarshal(raw.BSSID, &p.BSSID) != nil || !stationMAC(p.BSSID) {
+			notes = append(notes, fmt.Sprintf("Entry %d is no neighbour: Bad or missing bssid %s", i+1, raw.BSSID))
+			p.BSSID = ""
+		}
+		// Without a freq there is no neighbour entry either, by choice.
+		if raw.Freq != nil && (json.Unmarshal(raw.Freq, &p.Freq) != nil || p.Freq != 0 && !primaryFreq(p.Freq)) {
+			notes = append(notes, fmt.Sprintf("Entry %d is no neighbour: Bad freq %s", i+1, raw.Freq))
+			p.Freq = 0
+		}
+		peers = append(peers, p)
+	}
+	return peers, notes, nil
+}
+
+func stationMAC(s string) bool {
+	mac, err := net.ParseMAC(s)
+	return err == nil && len(mac) == 6 && mac[0]&1 == 0
+}
+
+// akmName accepts hostapd's names (WPA-PSK, FT-PSK, FT-SAE) next to iw's
+// (PSK, FT/PSK, FT/SAE). SAE is the same in both.
+func akmName(a string) string {
+	a = strings.ToUpper(strings.TrimSpace(a))
+	if a == "WPA-PSK" {
+		return "PSK"
+	}
+	if rest, ok := strings.CutPrefix(a, "FT-"); ok {
+		return "FT/" + rest
+	}
+	return a
+}
+
+// primaryFreq: MHz of a channel that a neighbour report can name.
+func primaryFreq(freq int) bool {
+	ch := freqChannel(freq)
+	return ch != 0 && channelFreq(ch, freq) == freq && opClass(freq, ch) != 0
+}
+
+func (peers RoamingPeers) Neighbors(s *Snapshot, ssid, iface string) []Neighbor {
+	nb := OwnOtherBands(s, ssid, iface)
 	seen := map[string]bool{}
-	for _, r := range results {
-		for _, b := range r.BSS {
-			if b.SSID != ssid || own[b.BSSID] || seen[b.BSSID] || parentDevice(b.BSSID, neigh) == "" {
-				continue
-			}
-			seen[b.BSSID] = true
-			nb = append(nb, Neighbor{BSSID: b.BSSID, SSID: b.SSID, Freq: b.Freq, Channel: b.Channel, Band: r.Band})
+	for _, radio := range s.Radios {
+		for _, v := range radio.VAPs {
+			seen[strings.ToLower(v.BSSID)] = true
 		}
 	}
-	sort.Slice(nb, func(i, j int) bool { return nb[i].BSSID < nb[j].BSSID })
+	for _, p := range peers {
+		if p.SSID != ssid || p.Freq == 0 {
+			continue
+		}
+		mac, err := net.ParseMAC(p.BSSID)
+		if err != nil || len(mac) != 6 || mac[0]&1 != 0 || seen[mac.String()] {
+			continue
+		}
+		ch := freqChannel(p.Freq)
+		if ch == 0 || channelFreq(ch, p.Freq) != p.Freq || opClass(p.Freq, ch) == 0 {
+			continue
+		}
+		seen[mac.String()] = true
+		band := "ng"
+		if p.Freq >= 5000 {
+			band = "na"
+		}
+		nb = append(nb, Neighbor{BSSID: mac.String(), SSID: ssid, Freq: p.Freq, Channel: ch, Band: band})
+	}
 	return nb
 }
 
@@ -174,35 +259,17 @@ func OwnOtherBands(s *Snapshot, ssid, iface string) []Neighbor {
 	return nb
 }
 
-// PeerFT tells which fast-roaming key types the other APs of a WLAN lack.
-type PeerFT struct {
-	LackPSK bool // an AP offers WPA2 (PSK) without FT-PSK
-	LackSAE bool // an AP offers WPA3 (SAE) without FT-SAE
-}
-
-// SiblingFT looks at the BSSes on ssid that belong to another device on the
-// LAN (as Siblings does) and reports what they do not offer. A client that
-// used a fast-roaming key type on this AP and then joined an AP without it
-// by a normal login can try a fast roam back with keys that are no longer
-// good, and is refused once. So this AP offers only what its siblings do.
-func SiblingFT(results []ScanResult, ssid string, own map[string]bool, neigh map[string]string) PeerFT {
-	var p PeerFT
-	for _, r := range results {
-		for _, b := range r.BSS {
-			if b.SSID != ssid || own[b.BSSID] || len(b.AKMs) == 0 || parentDevice(b.BSSID, neigh) == "" {
-				continue
-			}
-			has := map[string]bool{}
-			for _, a := range b.AKMs {
-				has[a] = true
-			}
-			if has["PSK"] && !has["FT/PSK"] {
-				p.LackPSK = true
-			}
-			if has["SAE"] && !has["FT/SAE"] {
-				p.LackSAE = true
-			}
+// FTLimits restricts mixed deployments only when a configured peer
+// explicitly lists a base key type without its fast transition variant.
+func (peers RoamingPeers) FTLimits() (noPSK, noSAE map[string]bool) {
+	noPSK, noSAE = map[string]bool{}, map[string]bool{}
+	for _, p := range peers {
+		if slices.Contains(p.AKMs, "PSK") && !slices.Contains(p.AKMs, "FT/PSK") {
+			noPSK[p.SSID] = true
+		}
+		if slices.Contains(p.AKMs, "SAE") && !slices.Contains(p.AKMs, "FT/SAE") {
+			noSAE[p.SSID] = true
 		}
 	}
-	return p
+	return
 }

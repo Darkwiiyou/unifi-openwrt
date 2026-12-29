@@ -4,6 +4,7 @@ package ftrelay
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"syscall"
 	"testing"
@@ -21,7 +22,7 @@ func mac(t *testing.T, s string) MAC {
 
 func testRelay(t *testing.T) (*Relay, *[]string) {
 	var logs []string
-	r := &Relay{peers: map[MAC]MAC{}, seen: map[MAC]arrival{}, Verbose: true}
+	r := &Relay{seen: map[MAC]arrival{}, Verbose: true}
 	r.Logf = func(f string, a ...any) { logs = append(logs, f) }
 	key := unhex(t, "00112233445566778899aabbccddeeff")
 	r.bss = []BSS{
@@ -54,19 +55,15 @@ func TestHandleRRB(t *testing.T) {
 			t.Errorf("in: inject=%v %s -> %s", o.inject, src, dst)
 		}
 	}
-	if r.peers[unifiBSS] != unifiEth {
-		t.Error("the UniFi AP's Ethernet address was not learned")
-	}
-
 	// out: hostapd answers the UniFi BSS: translated, from the bridge's
-	// address, to the AP's Ethernet address
+	// address, to everyone; the inner address still selects the UniFi BSS
 	up := outs[0].frame[14:]
 	outs = r.handle("br-lan", brMAC, Frame(unifiBSS, r.bss[0].BSSID, EtherRRB, up), true, now)
 	if len(outs) != 1 || outs[0].inject {
 		t.Fatalf("out: %+v", outs)
 	}
 	f := outs[0].frame
-	if !bytes.Equal(f[:6], unifiEth[:]) || !bytes.Equal(f[6:12], brMAC[:]) {
+	if !bytes.Equal(f[:6], Broadcast[:]) || !bytes.Equal(f[6:12], brMAC[:]) {
 		t.Errorf("out addresses: % x", f[:12])
 	}
 	_, isrc, idst, ok := FromUniFi(f[14:])
@@ -102,6 +99,28 @@ func TestHandleRRB(t *testing.T) {
 		if outs := r.handle("br-lan", brMAC, c.f, c.out, now); len(outs) != 0 {
 			t.Errorf("%s: %d frames", name, len(outs))
 		}
+	}
+}
+
+func TestLogOnceBounded(t *testing.T) {
+	r, logs := testRelay(t)
+	now := time.Unix(1700000100, 0)
+	for i := 0; i < logOnceMaxEntries+10; i++ {
+		r.logOnceAt(now, fmt.Sprintf("peer-%d", i), "unknown peer")
+	}
+	if got := len(r.once); got != logOnceMaxEntries {
+		t.Fatalf("log cache has %d entries, want %d", got, logOnceMaxEntries)
+	}
+	if got := len(*logs); got != logOnceMaxEntries {
+		t.Fatalf("wrote %d logs, want %d", got, logOnceMaxEntries)
+	}
+
+	r.logOnceAt(now.Add(logOnceInterval), "new-peer", "unknown peer")
+	if got := len(r.once); got != 1 {
+		t.Fatalf("log cache has %d entries after expiry, want 1", got)
+	}
+	if got := len(*logs); got != logOnceMaxEntries+1 {
+		t.Fatalf("wrote %d logs after expiry, want %d", got, logOnceMaxEntries+1)
 	}
 }
 
@@ -193,16 +212,22 @@ mobility_domain=c3d4
 }
 
 func TestParseEvent(t *testing.T) {
-	iface, c, joined, ok := ParseEvent("Sat Nov 21 01:05:31 2026 daemon.notice hostapd: phy1-ap0: AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft")
-	if !ok || !joined || iface != "phy1-ap0" || c.String() != "02:33:33:33:33:01" {
-		t.Errorf("connected: %v %v %s %s", ok, joined, iface, c)
+	c, joined, ok := parseEvent("<3>AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft")
+	if !ok || !joined || c.String() != "02:33:33:33:33:01" {
+		t.Errorf("connected: %v %v %s", ok, joined, c)
 	}
-	iface, _, joined, ok = ParseEvent("daemon.notice hostapd: phy0-ap0: AP-STA-DISCONNECTED 02:33:33:33:33:01")
-	if !ok || joined || iface != "phy0-ap0" {
-		t.Errorf("disconnected: %v %v %s", ok, joined, iface)
+	c, joined, ok = parseEvent("<3>AP-STA-DISCONNECTED 02:33:33:33:33:01\n")
+	if !ok || joined || c.String() != "02:33:33:33:33:01" {
+		t.Errorf("disconnected: %v %v %s", ok, joined, c)
 	}
-	for _, l := range []string{"", "hostapd: phy0-ap0: STA 02:33:33:33:33:01 IEEE 802.11: authenticated", "x: AP-STA-CONNECTED nonsense"} {
-		if _, _, _, ok := ParseEvent(l); ok {
+	for _, l := range []string{"", "hostapd: phy0-ap0: STA 02:33:33:33:33:01 IEEE 802.11: authenticated", "x: AP-STA-CONNECTED nonsense",
+		"daemon.notice hostapd: phy0-ap0: AP-STA-CONNECTED 02:33:33:33:33:01",
+		"<3>notice: AP-STA-CONNECTED 02:33:33:33:33:01",
+		"<3>AP-STA-CONNECTED 02:33:33:33:33:01 auth_alg=ft\nother",
+		"<3>AP-STA-CONNECTED invalid", "<3>AP-STA-CONNECTED ff:ff:ff:ff:ff:ff",
+		"<3>AP-STA-DISCONNECTED 00:00:00:00:00:00",
+	} {
+		if _, _, ok := parseEvent(l); ok {
 			t.Errorf("accepted %q", l)
 		}
 	}
@@ -275,5 +300,136 @@ func TestBridgeVLANBody(t *testing.T) {
 	}
 	if got := ne.Uint16(body[34:36]); got != 1 {
 		t.Errorf("vid = %d, want 1", got)
+	}
+}
+
+// Exercise ordering and scope entirely in memory, with the normal wire format.
+func TestRoamAssociationOrder(t *testing.T) {
+	now := time.Unix(1800000000, 750000000)
+	client := mac(t, "02:00:00:00:00:01")
+	peer := mac(t, "02:00:00:00:00:02")
+	for _, tc := range []struct {
+		name, iface string
+		join, move  time.Duration
+	}{
+		{"same second", "phy0-ap0", -500 * time.Millisecond, 0},
+		{"earlier", "phy0-ap0", 0, -time.Second},
+		// Further ahead than any clock the daemon accepts. A stamp only a
+		// little ahead is a genuine move from an AP whose clock is fast.
+		{"future", "phy0-ap0", -time.Second, 32 * time.Second},
+		{"ahead, same second as the join", "phy0-ap0", 5 * time.Second, 5 * time.Second},
+		{"different bridge", "phy0-ap1", -time.Second, 0},
+		{"different domain", "phy0-ap2", -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := testRelay(t)
+			b := r.bss[0]
+			r.bss = append(r.bss, BSS{Iface: "phy0-ap2", Bridge: b.Bridge, BSSID: MAC{2, 0, 0, 0, 0, 4}, WLAN: [2]byte{9, 9}, Key: b.Key})
+			r.joined(tc.iface, client, now.Add(tc.join))
+			p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now.Add(tc.move)}).Bytes(b.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.roamed(r.local(b.Bridge), p, now)
+			if r.seen[client].iface != tc.iface {
+				t.Fatal("local association removed")
+			}
+		})
+	}
+	r, _ := testRelay(t)
+	b := r.bss[0]
+	r.joined(b.Iface, client, now.Add(-time.Second))
+	p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now}).Bytes(b.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.roamed(r.local(b.Bridge), p, now)
+	if _, ok := r.seen[client]; ok {
+		t.Fatal("later move ignored")
+	}
+	r.joined(b.Iface, client, now.Add(-time.Second))
+	ahead, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now.Add(30 * time.Second)}).Bytes(b.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.roamed(r.local(b.Bridge), ahead, now)
+	if _, ok := r.seen[client]; ok {
+		t.Fatal("move from an AP whose clock is ahead within the tolerance ignored")
+	}
+	r.joined(b.Iface, client, now)
+	r.roamed(r.local(b.Bridge), p, now.Add(time.Second))
+	if r.seen[client].iface != b.Iface {
+		t.Fatal("duplicate removed new association")
+	}
+}
+
+// Two BSSes on a bridge can share a mobility domain while using different
+// keys. Each should accept moves only for its own clients regardless of
+// the order in which the relay visits the BSSes.
+func TestRoamSharedDomain(t *testing.T) {
+	r, _ := testRelay(t)
+	r.bss = r.bss[:2]
+	r.bss[1].Key = unhex(t, "ffeeddccbbaa99887766554433221100")
+	now := time.Unix(1800000000, 0)
+	peer := mac(t, "02:00:00:00:00:03")
+	for i, b := range r.bss {
+		client := MAC{2, 0, 0, 0, 0, byte(i + 1)}
+		r.joined(b.Iface, client, now.Add(-time.Second))
+		move := Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: now}
+		for _, from := range []BSS{r.bss[1-i], b} {
+			p, err := move.Bytes(from.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.roamed(r.local(b.Bridge), p, now)
+			_, here := r.seen[client]
+			if here != (from.Iface != b.Iface) {
+				t.Errorf("client on %s, key from %s: present=%t", b.Iface, from.Iface, here)
+			}
+		}
+	}
+}
+
+// A copy of an announcement stamped ahead does not drop a client that came
+// back, and a later genuine move still does.
+func TestRoamReplay(t *testing.T) {
+	r, _ := testRelay(t)
+	b := r.bss[0]
+	now := time.Unix(1800000000, 0)
+	client, peer := MAC{2, 0, 0, 0, 0, 1}, MAC{2, 0, 0, 0, 0, 2}
+	at := func(s int) time.Time { return now.Add(time.Duration(s) * time.Second) }
+	move := func(stamp, heard int) {
+		t.Helper()
+		p, err := (Roam{BSSID: peer, WLAN: b.WLAN, Client: client, Time: at(stamp)}).Bytes(b.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.roamed(r.local(b.Bridge), p, at(heard))
+	}
+	here := func() bool { _, ok := r.seen[client]; return ok }
+	r.joined(b.Iface, client, at(-10))
+	if move(20, 0); here() {
+		t.Fatal("move ignored")
+	}
+	r.joined(b.Iface, client, at(5))
+	if move(20, 6); !here() {
+		t.Fatal("a copy dropped the client")
+	}
+	if move(30, 10); here() {
+		t.Fatal("the next move was ignored")
+	}
+	// A move to an AP whose clock is behind that of the last one.
+	r.joined(b.Iface, client, at(11))
+	if move(15, 15); here() {
+		t.Fatal("a move with a lower stamp was ignored")
+	}
+	r.joined(b.Iface, client, at(100))
+	if move(101, 101); len(r.dropped) != 1 || r.dropped[client] != at(101).Unix() {
+		t.Errorf("remembered: %v", r.dropped)
+	}
+	r.joined(b.Iface, peer, at(190))
+	client = peer
+	if move(200, 200); len(r.dropped) != 1 {
+		t.Errorf("announcements past their age remembered: %v", r.dropped)
 	}
 }

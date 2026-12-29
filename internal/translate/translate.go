@@ -159,7 +159,7 @@ type Features struct {
 	FTRelay bool
 	// NoFTPSK, NoFTSAE: SSIDs on which another AP of the LAN offers WPA2
 	// (WPA3) without its fast-roaming key type. This AP then leaves that
-	// type off too (openwrt.SiblingFT says why). Used only with FTRelay:
+	// type off too (see openwrt.RoamingPeers). Used only with FTRelay:
 	// without it this AP is in a mobility domain of its own.
 	NoFTPSK, NoFTSAE map[string]bool
 	// SplitBSSOptions: The AP's Wi-Fi scripts cut a hostapd_bss_options

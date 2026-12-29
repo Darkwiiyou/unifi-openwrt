@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -25,30 +26,19 @@ func TestNeighborElement(t *testing.T) {
 	}
 }
 
-func TestSiblings(t *testing.T) {
-	res := []ScanResult{{Band: "na", BSS: []BSS{
-		{BSSID: "5a:11:22:33:44:04", SSID: "home", Freq: 5745, Channel: 149},
-		{BSSID: "aa:bb:cc:dd:ee:ff", SSID: "home", Freq: 5180, Channel: 36}, // not a LAN device
-		{BSSID: "5a:11:22:33:44:05", SSID: "other", Freq: 5745, Channel: 149},
-	}}}
-	nb := Siblings(res, "home", nil, map[string]string{"40:11:22:33:44:01": "192.168.1.1"})
-	if len(nb) != 1 || nb[0].BSSID != "5a:11:22:33:44:04" {
-		t.Errorf("siblings: %+v", nb)
+func TestConfiguredNeighbors(t *testing.T) {
+	s := &Snapshot{Radios: []Radio{{VAPs: []Radio{{BSSID: "02:00:00:00:00:01"}}}}}
+	peers := RoamingPeers{
+		{BSSID: "02:00:00:00:00:01", SSID: "home", Freq: 5180}, // own
+		{BSSID: "02:00:00:00:00:02", SSID: "home", Freq: 5745},
+		{BSSID: "02:00:00:00:00:02", SSID: "home", Freq: 5745}, // duplicate
+		{BSSID: "02:00:00:00:00:03", SSID: "other", Freq: 5180},
+		{BSSID: "invalid", SSID: "home", Freq: 5180},
+		{BSSID: "02:00:00:00:00:04", SSID: "home", Freq: 5181},
 	}
-}
-
-// A UAP-AC-Pro raises byte 3 of its MAC for its BSSIDs, a U7 Lite byte 5.
-func TestSiblingsGenuineUniFi(t *testing.T) {
-	res := []ScanResult{{Band: "na", BSS: []BSS{
-		{BSSID: "48:a1:01:14:27:5c", SSID: "home", Freq: 5500, Channel: 100}, // AC Pro 48:a1:01:13:27:5c
-		{BSSID: "76:e5:f6:47:9c:3b", SSID: "home", Freq: 5180, Channel: 36},  // U7 Lite 70:e5:f6:47:9c:3a
-		{BSSID: "0a:7a:6b:5c:4d:e3", SSID: "home", Freq: 5745, Channel: 149}, // own
-	}}}
-	own := map[string]bool{"0a:7a:6b:5c:4d:e3": true}
-	lan := map[string]string{"48:a1:01:13:27:5c": "", "70:e5:f6:47:9c:3a": "", "08:7a:6b:5c:4d:e1": ""}
-	nb := Siblings(res, "home", own, lan)
-	if len(nb) != 2 || nb[0].BSSID != "48:a1:01:14:27:5c" || nb[1].BSSID != "76:e5:f6:47:9c:3b" {
-		t.Errorf("siblings: %+v", nb)
+	nb := peers.Neighbors(s, "home", "phy0-ap0")
+	if len(nb) != 1 || nb[0].BSSID != "02:00:00:00:00:02" || nb[0].Channel != 149 {
+		t.Errorf("neighbors: %+v", nb)
 	}
 }
 
@@ -150,26 +140,57 @@ func TestMeshAccept(t *testing.T) {
 	}
 }
 
-func TestSiblingFT(t *testing.T) {
-	neigh := map[string]string{"02:11:11:11:11:00": "192.0.2.2"}
-	own := map[string]bool{"02:aa:aa:aa:aa:01": true}
-	bss := func(bssid, ssid string, akms ...string) BSS { return BSS{BSSID: bssid, SSID: ssid, AKMs: akms} }
-	for name, c := range map[string]struct {
-		b    []BSS
-		want PeerFT
+func TestConfiguredFTLimits(t *testing.T) {
+	peers := RoamingPeers{
+		{SSID: "one", AKMs: []string{"PSK", "SAE", "FT/SAE"}},
+		{SSID: "two", AKMs: []string{"PSK", "FT/PSK", "SAE"}},
+		{SSID: "both", AKMs: []string{"PSK", "FT/PSK", "SAE", "FT/SAE"}},
+		{SSID: "wpa3", AKMs: []string{"SAE", "FT/SAE"}},
+		{SSID: "unknown"},
+	}
+	psk, sae := peers.FTLimits()
+	if len(psk) != 1 || !psk["one"] || len(sae) != 1 || !sae["two"] {
+		t.Fatalf("PSK %v, SAE %v", psk, sae)
+	}
+}
+
+func TestParseRoamingPeers(t *testing.T) {
+	s := &Snapshot{Radios: []Radio{{VAPs: []Radio{{BSSID: "02:00:00:00:00:01"}}}}}
+	for _, c := range []struct {
+		name, entry         string
+		peers, notes        int
+		neighbour, psk, sae bool // listed, FT-PSK and FT-SAE withheld
 	}{
-		"sibling with FT for WPA3 only": {[]BSS{bss("02:11:11:11:11:05", "home", "PSK", "SAE", "FT/SAE")}, PeerFT{LackPSK: true}},
-		"sibling with FT for WPA2 only": {[]BSS{bss("02:11:11:11:11:05", "home", "PSK", "FT/PSK", "SAE")}, PeerFT{LackSAE: true}},
-		"sibling with both":             {[]BSS{bss("02:11:11:11:11:05", "home", "PSK", "FT/PSK", "SAE", "FT/SAE")}, PeerFT{}},
-		"WPA3-only sibling (6 GHz)":     {[]BSS{bss("02:11:11:11:11:06", "home", "SAE", "FT/SAE")}, PeerFT{}},
-		// a UAP-AC-Pro raises byte 3 of its MAC for its BSSIDs (bssidOfDevice)
-		"UAP-AC-Pro sibling, WPA2 without FT": {[]BSS{bss("06:11:11:12:11:00", "home", "PSK", "SAE", "FT/SAE")}, PeerFT{LackPSK: true}},
-		"own BSS, other SSID, a stranger's AP, no RSN": {[]BSS{
-			bss("02:aa:aa:aa:aa:01", "home", "PSK"), bss("02:11:11:11:11:05", "other", "PSK"),
-			bss("02:99:99:99:99:05", "home", "PSK"), bss("02:11:11:11:11:05", "home")}, PeerFT{}},
+		{"as in the docs", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK","SAE","FT/SAE"]}`, 1, 0, true, true, false},
+		{"hostapd names", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["WPA-PSK","FT-PSK","SAE","FT-SAE"]}`, 1, 0, true, false, false},
+		{"hostapd names, no FT", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":["WPA-PSK","sae"]}`, 1, 0, true, true, true},
+		{"no freq", `{"ssid":"x","bssid":"02:00:00:00:00:02","akms":["PSK"]}`, 1, 0, false, true, false},
+		{"no akms", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180}`, 1, 0, true, false, false},
+		{"bad freq", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5181,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"6 GHz", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5975,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"freq as text", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":"5180","akms":["PSK"]}`, 1, 1, false, true, false},
+		{"no bssid", `{"ssid":"x","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"bad bssid", `{"ssid":"x","bssid":"junk","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"multicast bssid", `{"ssid":"x","bssid":"03:00:00:00:00:02","freq":5180,"akms":["PSK"]}`, 1, 1, false, true, false},
+		{"no ssid", `{"bssid":"02:00:00:00:00:02","freq":5180,"akms":["PSK"]}`, 0, 1, false, false, false},
+		{"akms as text", `{"ssid":"x","bssid":"02:00:00:00:00:02","freq":5180,"akms":"PSK"}`, 0, 1, false, false, false},
+		{"null", `null`, 0, 1, false, false, false},
 	} {
-		if got := SiblingFT([]ScanResult{{BSS: c.b}}, "home", own, neigh); got != c.want {
-			t.Errorf("%s: %+v, want %+v", name, got, c.want)
+		// a good entry after it always counts
+		peers, notes, err := ParseRoamingPeers([]byte("[" + c.entry + `,{"ssid":"good","bssid":"02:00:00:00:00:09","akms":["PSK"]}]`))
+		if err != nil || len(peers) != c.peers+1 || len(notes) != c.notes {
+			t.Errorf("%s: %+v, notes %q, %v", c.name, peers, notes, err)
+			continue
 		}
+		psk, sae := peers.FTLimits()
+		if nb := peers.Neighbors(s, "x", "phy0-ap0"); (len(nb) == 1) != c.neighbour || psk["x"] != c.psk || sae["x"] != c.sae || !psk["good"] {
+			t.Errorf("%s: neighbours %+v, PSK %v, SAE %v", c.name, nb, psk, sae)
+		}
+		if strings.HasPrefix(c.name, "multicast") && peers[0].BSSID != "" {
+			t.Errorf("%s: kept %s", c.name, peers[0].BSSID)
+		}
+	}
+	if _, _, err := ParseRoamingPeers([]byte("[")); err == nil {
+		t.Error("broken JSON accepted")
 	}
 }

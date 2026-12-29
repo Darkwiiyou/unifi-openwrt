@@ -3,16 +3,14 @@
 package main
 
 import (
-	"bufio"
-	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/ftrelay"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
@@ -35,7 +33,7 @@ func startFT(ap *openwrt.Client, verbose bool) {
 		log.Printf("FT: no fast roaming to and from UniFi APs: %v", err)
 		return
 	}
-	ftRelay = &ftrelay.Relay{Logf: log.Printf, Verbose: verbose}
+	ftRelay = &ftrelay.Relay{Logf: log.Printf, Verbose: verbose, HostapdDir: "/var/run/hostapd"}
 	ftRelay.Kick = func(iface string, client ftrelay.MAC) {
 		if !ifaceName.MatchString(iface) {
 			return
@@ -46,7 +44,29 @@ func startFT(ap *openwrt.Client, verbose bool) {
 			log.Printf("ROAM: dropping %s from %s: %v", client, iface, err)
 		}
 	}
-	go watchHostapdLog()
+}
+
+// When netifd renumbers an existing BSS, the interface keeps its
+// address even if the generated hostapd file lists a new one. Relay
+// frames and subscriptions must use the address actually on the air.
+func liveFTBSS(config []ftrelay.BSS, interfaces []net.Interface) []ftrelay.BSS {
+	live := make(map[string]ftrelay.MAC)
+	for _, i := range interfaces {
+		if len(i.HardwareAddr) == 6 && i.Flags&net.FlagUp != 0 {
+			mac := ftrelay.MAC(i.HardwareAddr)
+			if mac != (ftrelay.MAC{}) && mac[0]&1 == 0 {
+				live[i.Name] = mac
+			}
+		}
+	}
+	var out []ftrelay.BSS
+	for _, b := range config {
+		if mac, ok := live[b.Iface]; ok {
+			b.BSSID = mac
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // syncFT points the relay at the BSSes hostapd runs right now. Called after
@@ -58,7 +78,12 @@ func syncFT(ap *openwrt.Client) {
 		return
 	}
 	out, _ := ap.Run("cat /var/run/hostapd-*.conf 2>/dev/null")
-	err := ftRelay.Sync(ftrelay.ParseHostapd(string(out)))
+	interfaces, err := net.Interfaces()
+	if err == nil {
+		err = ftRelay.Sync(liveFTBSS(ftrelay.ParseHostapd(string(out)), interfaces))
+	} else {
+		ftRelay.Sync(nil)
+	}
 	var names []string
 	for _, b := range ftRelay.Serving() {
 		names = append(names, fmt.Sprintf("%s (%s, on %s)", b.Iface, b.BSSID, b.Bridge))
@@ -90,115 +115,24 @@ func closeFT() {
 	}
 }
 
-// watchHostapdLog follows the system log for clients joining and leaving.
-// Reading the log does not touch hostapd; "logread -f" starts with new
-// lines only, so nothing old is announced.
-func watchHostapdLog() {
-	for {
-		c := exec.Command("logread", "-f", "-e", "AP-STA-")
-		out, err := c.StdoutPipe()
-		if err == nil {
-			err = c.Start()
-		}
-		if err != nil {
-			log.Printf("ROAM: cannot follow the system log (%v): no roam announcements", err)
-			return
-		}
-		sc := bufio.NewScanner(out)
-		for sc.Scan() {
-			iface, client, joined, ok := ftrelay.ParseEvent(sc.Text())
-			switch {
-			case !ok:
-			case joined:
-				ftRelay.Joined(iface, client, time.Now())
-			default:
-				ftRelay.Left(iface, client)
-			}
-		}
-		c.Wait()
-		time.Sleep(5 * time.Second)
+// Only an administrator can supply remote BSSes. Never import the old
+// ft_peers.json cache: its entries came from unauthenticated scan results.
+func loadRoamingPeers(dir string) openwrt.RoamingPeers {
+	b, err := os.ReadFile(filepath.Join(dir, "roaming_peers.json"))
+	if os.IsNotExist(err) {
+		return nil
 	}
-}
-
-// Which fast-roaming key types the other APs of each WLAN lack, from the
-// scans (openwrt.SiblingFT). Remembered in the state directory and kept for
-// a week after the last sighting: a scan that misses the neighbour must not
-// change the Wi-Fi configuration back and forth.
-type ftLack struct {
-	PSK time.Time `json:"psk,omitempty"` // last time a sibling without FT-PSK was seen
-	SAE time.Time `json:"sae,omitempty"`
-}
-
-const ftLackKeep = 7 * 24 * time.Hour
-
-var (
-	ftPeers     = map[string]ftLack{} // by SSID
-	ftPeersPath string
-	ftPeersSig  string
-)
-
-func loadFTPeers(path string) {
-	ftPeersPath = path
-	if b, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(b, &ftPeers)
+	var peers openwrt.RoamingPeers
+	var notes []string
+	if err == nil {
+		peers, notes, err = openwrt.ParseRoamingPeers(b)
 	}
-	ftPeersSig = ftLimitsSig()
-}
-
-// ftLimits is what the plan withholds right now.
-func ftLimits() (noPSK, noSAE map[string]bool) {
-	noPSK, noSAE = map[string]bool{}, map[string]bool{}
-	for ssid, l := range ftPeers {
-		if time.Since(l.PSK) < ftLackKeep {
-			noPSK[ssid] = true
-		}
-		if time.Since(l.SAE) < ftLackKeep {
-			noSAE[ssid] = true
-		}
+	if err != nil {
+		log.Printf("ignoring roaming_peers.json: %v", err)
+		return nil
 	}
-	return
-}
-
-func ftLimitsSig() string {
-	p, s := ftLimits()
-	var out []string
-	for ssid := range p {
-		out = append(out, "psk "+ssid)
+	for _, n := range notes {
+		log.Printf("roaming_peers.json: %s", n)
 	}
-	for ssid := range s {
-		out = append(out, "sae "+ssid)
-	}
-	sort.Strings(out)
-	return strings.Join(out, "\n")
-}
-
-// updateFTPeers takes in the latest scans. It returns true when what the
-// plan withholds has changed, so the caller plans again.
-func updateFTPeers(seen map[string]openwrt.PeerFT) bool {
-	if ftRelay == nil {
-		return false
-	}
-	now, dirty := time.Now(), false
-	for ssid, p := range seen {
-		l := ftPeers[ssid]
-		// one write an hour is enough to keep the week running
-		if p.LackPSK && now.Sub(l.PSK) > time.Hour {
-			l.PSK, dirty = now, true
-		}
-		if p.LackSAE && now.Sub(l.SAE) > time.Hour {
-			l.SAE, dirty = now, true
-		}
-		ftPeers[ssid] = l
-	}
-	if dirty && ftPeersPath != "" {
-		if b, err := json.Marshal(ftPeers); err == nil {
-			os.WriteFile(ftPeersPath, b, 0o600)
-		}
-	}
-	sig := ftLimitsSig()
-	if sig == ftPeersSig {
-		return false
-	}
-	ftPeersSig = sig
-	return true
+	return peers
 }

@@ -3,6 +3,7 @@
 package ftrelay
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -48,13 +49,21 @@ type Relay struct {
 	Verbose bool
 	// Kick removes a client that a UniFi AP announced as its own.
 	Kick func(iface string, client MAC)
+	// HostapdDir contains the per-BSS control sockets for station events.
+	HostapdDir string
 
-	mu    sync.Mutex
-	links map[string]*link // by bridge
-	bss   []BSS
-	peers map[MAC]MAC          // UniFi BSSID -> the Ethernet address its AP sends from
-	seen  map[MAC]arrival      // clients that joined here
-	once  map[string]time.Time // log lines said once in a while
+	syncing  sync.Mutex // one Sync or Close at a time, taken before mu
+	mu       sync.Mutex
+	links    map[string]*link // by bridge
+	bss      []BSS
+	seen     map[MAC]arrival // clients that joined here
+	monitors map[string]*stationMonitor
+	dropped  map[MAC]int64 // the announcement (its time) that last dropped a client
+
+	walkTime time.Duration // for tests, 0: walkTimeout
+
+	logMu sync.Mutex
+	once  map[string]time.Time // bounded cache of log lines said once in a while
 }
 
 type arrival struct {
@@ -77,8 +86,11 @@ type link struct {
 }
 
 const (
-	packetOutgoing = 4
-	ethPAll        = 0x0003
+	packetOutgoing    = 4
+	ethPAll           = 0x0003
+	logOnceInterval   = 10 * time.Minute
+	logOnceMaxEntries = 64
+	maxAssociations   = 2048
 )
 
 // vethNames are the names of the n-th pair.
@@ -107,13 +119,32 @@ func (r *Relay) logf(format string, a ...any) {
 
 // logOnce says a line at most once in ten minutes per key.
 func (r *Relay) logOnce(key, format string, a ...any) {
-	if t, ok := r.once[key]; ok && time.Since(t) < 10*time.Minute {
-		return
+	r.logOnceAt(time.Now(), key, format, a...)
+}
+
+func (r *Relay) logOnceAt(now time.Time, key, format string, a ...any) {
+	r.logMu.Lock()
+	if t, ok := r.once[key]; ok {
+		if now.Sub(t) < logOnceInterval {
+			r.logMu.Unlock()
+			return
+		}
+	} else if len(r.once) >= logOnceMaxEntries {
+		for k, t := range r.once {
+			if now.Sub(t) >= logOnceInterval {
+				delete(r.once, k)
+			}
+		}
+		if len(r.once) >= logOnceMaxEntries {
+			r.logMu.Unlock()
+			return
+		}
 	}
 	if r.once == nil {
 		r.once = map[string]time.Time{}
 	}
-	r.once[key] = time.Now()
+	r.once[key] = now
+	r.logMu.Unlock()
 	r.logf(format, a...)
 }
 
@@ -122,10 +153,18 @@ func (r *Relay) logOnce(key, format string, a ...any) {
 // reload removes foreign bridge ports), and closes what is no longer used.
 // Call it at start, after every Wi-Fi change, and every now and then.
 func (r *Relay) Sync(bss []BSS) error {
+	r.syncing.Lock()
+	defer r.syncing.Unlock()
+	err := r.syncLinks(bss)
+	r.syncMonitors()
+	return err
+}
+
+func (r *Relay) syncLinks(bss []BSS) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.links == nil {
-		r.links, r.peers, r.seen = map[string]*link{}, map[MAC]MAC{}, map[MAC]arrival{}
+		r.links, r.seen = map[string]*link{}, map[MAC]arrival{}
 	}
 	want := map[string]bool{}
 	for _, b := range bss {
@@ -175,6 +214,8 @@ func (r *Relay) Serving() []BSS {
 
 // Close takes everything down.
 func (r *Relay) Close() {
+	r.syncing.Lock()
+	defer r.syncing.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for name, l := range r.links {
@@ -182,6 +223,10 @@ func (r *Relay) Close() {
 		delete(r.links, name)
 	}
 	r.bss = nil
+	for _, m := range r.monitors {
+		r.stopMonitor(m)
+	}
+	clear(r.seen)
 }
 
 func (l *link) healthy() bool {
@@ -424,32 +469,22 @@ func (r *Relay) handle(bridge string, bridgeMAC MAC, f []byte, outgoing bool, no
 			if !ok {
 				return nil
 			}
-			to := Broadcast
-			if e, ok := r.peers[dst]; ok && dst != Broadcast {
-				to = e
-			}
 			if r.Verbose {
-				r.logf("FT: type %d %s -> %s: to the LAN (%s)", p[5], src, dst, to)
+				r.logf("FT: type %d %s -> %s: to the LAN (%s)", p[5], src, dst, Broadcast)
 			}
-			return []output{{frame: Frame(to, bridgeMAC, EtherRRB, u)}}
+			return []output{{frame: Frame(Broadcast, bridgeMAC, EtherRRB, u)}}
 		}
 		// UniFi AP -> hostapd
 		up, isrc, idst, ok := FromUniFi(p)
 		if !ok {
 			if _, mine := local[dst]; !mine && IsUpstream(p) && src != bridgeMAC {
-				if _, known := r.peers[src]; !known {
-					r.logOnce("upstream "+src.String(), "FT: %s sends key-exchange frames in upstream hostapd's layout (an OpenWrt AP without this relay): hostapd talks to it directly", src)
-				}
+				r.logOnce("upstream "+src.String(), "FT: %s sends key-exchange frames in upstream hostapd's layout (an OpenWrt AP without this relay): hostapd talks to it directly", src)
 			}
 			return nil
 		}
 		if _, mine := local[isrc]; mine {
 			return nil
 		}
-		if _, known := r.peers[isrc]; !known {
-			r.logf("FT: UniFi BSS %s (AP %s) found", isrc, src)
-		}
-		r.peers[isrc] = src
 		var outs []output
 		for bssid := range local {
 			if idst == Broadcast || idst == bssid {
@@ -479,42 +514,95 @@ func (r *Relay) roamed(local map[MAC]BSS, p []byte, now time.Time) {
 	if _, mine := local[sender]; mine {
 		return
 	}
+	// A mobility domain can span BSSes with different keys. Map order
+	// must not decide which of them can process a legitimate move.
+	tried := make(map[[16]byte]bool)
 	for _, b := range local {
 		if b.WLAN != wlan || len(b.Key) != 16 {
 			continue
 		}
+		key := [16]byte(b.Key)
+		if tried[key] {
+			continue
+		}
+		tried[key] = true
 		ro, err := ParseRoam(p, b.Key)
 		if err != nil {
-			r.logOnce("roamkey "+sender.String(), "ROAM: an announcement from %s for this WLAN does not decrypt with its 802.11r key", sender)
-			return
+			continue
 		}
-		if d := now.Sub(ro.Time); d > RoamMaxAge || d < -RoamMaxAge {
+		if d := now.Sub(ro.Time); d > RoamMaxAge || d < -RoamMaxAhead {
 			r.logOnce("roamclock", "ROAM: announcement from %s ignored: its time differs from this AP's clock by %s", sender, d.Round(time.Second))
 			return
 		}
+		// The announcement that last dropped a client cannot drop it again:
+		// A copy of one stamped ahead could otherwise drop a client that has
+		// come back since. A lower stamp counts, as clocks differ.
+		if t, ok := r.dropped[ro.Client]; ok && t == ro.Time.Unix() {
+			return
+		}
 		a, here := r.seen[ro.Client]
-		if !here || a.at.Unix() > ro.Time.Unix() {
-			return // not ours, or it came back after that announcement
+		// Only the wrapped client and whole-second timestamp establish
+		// ordering. A local join generates an announcement in that same
+		// second. Ambiguous ties must keep the local association.
+		if !here || ro.Time.Unix() <= a.at.Unix() {
+			return
+		}
+		// The outer WLAN and sender are hints. Require the association
+		// to belong to this bridge, mobility domain and key.
+		matched := false
+		for _, current := range local {
+			if current.Iface == a.iface && current.WLAN == b.WLAN && bytes.Equal(current.Key, b.Key) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return
 		}
 		delete(r.seen, ro.Client)
+		if r.dropped == nil {
+			r.dropped = map[MAC]int64{}
+		}
+		for mac, t := range r.dropped {
+			if now.Sub(time.Unix(t, 0)) > RoamMaxAge {
+				delete(r.dropped, mac) // the age check refuses it by now
+			}
+		}
+		r.dropped[ro.Client] = ro.Time.Unix()
 		r.logf("ROAM: %s moved to %s: dropped from %s", ro.Client, sender, a.iface)
 		if r.Kick != nil {
 			go r.Kick(a.iface, ro.Client)
 		}
 		return
 	}
+	if len(tried) != 0 {
+		r.logOnce("roamkey "+sender.String(), "ROAM: an announcement from %s for this WLAN does not decrypt with its 802.11r key", sender)
+	}
 }
 
-// Joined tells the relay that hostapd authorized a client on an interface.
-// On a served BSS, the UniFi APs are told, so the one it left drops it.
-func (r *Relay) Joined(iface string, client MAC, now time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// record bounds memory even when disconnect events go missing. Caller
+// holds r.mu.
+func (r *Relay) record(client MAC, a arrival) {
+	if _, known := r.seen[client]; !known && len(r.seen) >= maxAssociations {
+		var oldest MAC
+		for mac, a := range r.seen {
+			if oldest == (MAC{}) || a.at.Before(r.seen[oldest].at) {
+				oldest = mac
+			}
+		}
+		delete(r.seen, oldest)
+	}
+	r.seen[client] = a
+}
+
+// joined records a hostapd authorization and tells the UniFi APs so the one
+// the client left drops it. Caller holds r.mu.
+func (r *Relay) joined(iface string, client MAC, now time.Time) {
 	for _, b := range r.bss {
 		if b.Iface != iface {
 			continue
 		}
-		r.seen[client] = arrival{iface: iface, at: now}
+		r.record(client, arrival{iface: iface, at: now})
 		l := r.links[b.Bridge]
 		if l == nil || len(b.Key) != 16 {
 			return
@@ -533,14 +621,5 @@ func (r *Relay) Joined(iface string, client MAC, now time.Time) {
 			r.logf("ROAM: %s joined %s: announced", client, iface)
 		}
 		return
-	}
-}
-
-// Left forgets a client that disconnected.
-func (r *Relay) Left(iface string, client MAC) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if a, ok := r.seen[client]; ok && a.iface == iface {
-		delete(r.seen, client)
 	}
 }
