@@ -152,12 +152,31 @@ why() {
 	*) echo "wired uplink back" ;;
 	esac
 }
+# foreign NAME: It is a bridge, and not br-lan. No for a name that is empty.
+foreign() { [ "$1" != br-lan ] && [ -e "/sys/class/net/$1/bridge" ]; }
+# master PORT: The bridge it is in, empty when that cannot be read
+master() {
+	m=$(readlink /sys/class/net/$1/master 2>/dev/null)
+	echo "${m##*/}"
+}
+# apart PORT: It is in another bridge than br-lan (moved in the config), and the
+# wireless uplink is not in that one. last names the station (see drop). netifd is
+# asked only while that is not known.
+apart() {
+	foreign "$(master $1)" || return 1
+	[ -n "$last" ] || last=$(echo $(stas))
+	for i in $last; do
+		[ "$(master $i)" = "$(master $1)" ] && return 1
+	done
+	return 0
+}
 # hold: Every wired port leaves the bridge, with link or without, so that a
 # cable plugged in later is out already. Run on every pass, as a network
 # reload puts them back. Fails with 1 when a port did not leave, and with 2
 # when the bridge's ports are not known. release puts them back. A port that
 # does not go back stays in the list, unless it is gone from the AP or
-# somebody else has put it in a bridge.
+# somebody else has put it in a bridge. One that is apart is left where it is. It
+# stays in the list, as it may come back.
 held=
 stuck=0
 hold() {
@@ -167,6 +186,7 @@ hold() {
 	for p in $(cables $b $held); do
 		case " $held " in *" $p "*) ;; *) held="${held:+$held }$p"; echo "$held" > $H ;; esac
 		[ -e /sys/class/net/$p/master ] || continue
+		apart $p && continue
 		ip link set "$p" nomaster 2>/dev/null || return 1
 	done
 }

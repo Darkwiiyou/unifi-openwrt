@@ -969,6 +969,20 @@ in the config, every wired port of `br-lan` is held, which means taken out of
 the bridge, with link or without. A cable plugged in later is out already.
 The ports go back in only after the uplink is gone.
 
+A held port that is moved to another bridge in the config (for example to
+`br-other`) is left there after the network reload
+(`/sys/class/net/<port>/master`). While the watcher runs it stays in the list,
+so back in `br-lan` it is taken out again, and its link still counts as a
+cable. A watcher that ends while the port has no link forgets it. A held port
+that the watcher sees in the same bridge as the wireless uplink is taken out.
+A port whose bridge cannot be read counts as one of `br-lan`.
+
+**The limit: The wireless uplink assumes the network `lan` on `br-lan`.** The
+watcher holds the ports of `br-lan` only. With `lan` on another bridge, a cable
+of that bridge and the uplink can be bridged together with no limit. The same
+goes for a port that was moved there before the uplink was added, and for a
+watcher that does not know the station's name (netifd silent after a respawn).
+
 - A cable is the uplink when the gateway answers through it. Link alone
   does not say so: A client plugged into the AP has link, and so has a
   cable to a switch that lost its own uplink. An AP that never had a default
@@ -1080,7 +1094,8 @@ the test harness:
   ends.
 - After a service stop without a cable (below), a cable plugged in later is
   next to the uplink with no limit, until the service or the AP starts again.
-  As in 0.5.2.
+  As in 0.5.2. The same goes for a port with a cable that the config moves
+  back to `br-lan` after the stop.
 - At boot only if the early script could not write the config: Until the
   watcher starts (START=99) and has made its first pass.
 - After a service stop next to a cable, when the uplink could not be removed

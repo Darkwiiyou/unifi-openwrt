@@ -362,17 +362,125 @@ func TestMeshHeldPortGone(t *testing.T) {
 	a.until("the list gone", func() bool { return !a.heldFile() })
 }
 
-// Nor is one put into br-lan that somebody else has put in a bridge.
+// Nor is one that somebody else has put in another bridge. It stays there,
+// also while netifd still lists it as a port of br-lan.
 func TestMeshHeldPortMoved(t *testing.T) {
 	t.Parallel()
 	a := startMeshAP(t)
 	a.until("the cable held", a.uplinkAlone)
-	a.failCommand("jsonfilter", `case "$*" in *bridge-members*) echo phy0-ap0; exit 0;; esac`)
-	a.failCommand("ip", `case "$*" in *"lan1 nomaster") exit 0;; *"lan1 master br-lan") echo x >> $S/taken;; esac`)
+	a.failCommand("ip", `case "$*" in "link set lan1 "*) echo "$*" >> $S/taken;; esac`)
 	a.write("s/br.lan1", "elsewhere\n")
 	a.until("the list gone", func() bool { return !a.heldFile() })
-	if a.has("taken") {
-		t.Error("the port was taken from its new bridge")
+	a.seconds(8)
+	os.Remove(filepath.Join(a.dir, "mesh.conf"))
+	a.until("the uplink gone", func() bool { return !a.has("cfg") && !a.has("br.mesh0") })
+	a.seconds(8)
+	if got := a.read("br.lan1"); got != "elsewhere\n" || a.has("taken") {
+		t.Errorf("lan1 has state %q, touched by: %s", got, a.read("taken"))
+	}
+}
+
+// One of two held ports is moved to another bridge: It stays there, and the one
+// that the same network reload puts back into br-lan is taken out again.
+func TestMeshOneOfTwoMoved(t *testing.T) {
+	t.Parallel()
+	a := newMeshAP(t, meshScript, "gw", "icmp", "parent", "noecho")
+	if err := os.MkdirAll(filepath.Join(a.dir, "net/lan2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.write("net/lan2/carrier", "1\n")
+	a.write("s/br.lan2", "in\n")
+	a.start()
+	a.until("both held", func() bool { return a.has("br.mesh0") && !a.has("br.lan1") && !a.has("br.lan2") })
+	a.write("s/br.lan2", "in\n")
+	a.write("s/br.lan1", "elsewhere\n")
+	a.until("lan2 held again", func() bool { return !a.has("br.lan2") })
+	a.seconds(5)
+	if got := a.read("br.lan1"); got != "elsewhere\n" || !a.has("br.mesh0") {
+		t.Errorf("lan1 has state %q, uplink up: %t", got, a.has("br.mesh0"))
+	}
+}
+
+// lan and the held port move to one other bridge: The port next to the station
+// is taken out, also when netifd says nothing any more, and by a new watcher
+// that does not know the station yet.
+func TestMeshMovedNextToStation(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"known", "silent", "new watcher"} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			a := startMeshAP(t, "gw", "icmp", "parent", "noecho")
+			a.write("s/br.phy0-ap0", "in\n")
+			a.until("the uplink", a.uplinkAlone)
+			a.seconds(5)
+			if how == "new watcher" {
+				syscall.Kill(-a.cmd.Process.Pid, syscall.SIGKILL)
+				a.cmd.Wait()
+			}
+			if how == "silent" {
+				a.write("s/noubus", "")
+			}
+			a.write("s/lan", "br-other\n")
+			a.write("s/br.mesh0", "elsewhere\n")
+			a.write("s/br.lan1", "elsewhere\n")
+			if how == "new watcher" {
+				a.start()
+			}
+			a.until("the port out", func() bool { return !a.has("br.lan1") })
+			a.seconds(10)
+			if n := a.count("pair"); n > 2 || a.has("br.lan1") || !a.has("br.mesh0") {
+				t.Errorf("both bridged for %d s, port in a bridge: %t, uplink up: %t", n, a.has("br.lan1"), a.has("br.mesh0"))
+			}
+		})
+	}
+}
+
+// The same for "mesh.sh release", while the station takes 8 s to go.
+func TestMeshReleaseNextToStation(t *testing.T) {
+	t.Parallel()
+	a := newMeshAP(t, meshScript, "gw", "icmp", "parent", "noecho")
+	a.write("s/wifi", "1 8\n")
+	a.start()
+	a.until("the uplink", a.uplinkAlone)
+	a.seconds(5)
+	syscall.Kill(-a.cmd.Process.Pid, syscall.SIGKILL)
+	a.cmd.Wait()
+	a.remove("cfg")
+	a.write("s/setup", "8 0 0 0\n")
+	a.write("s/lan", "br-other\n")
+	a.write("s/br.mesh0", "elsewhere\n")
+	a.write("s/br.lan1", "elsewhere\n")
+	a.start("release")
+	a.until("the uplink gone", func() bool { return !a.has("br.mesh0") })
+	if n := a.count("pair"); n > 2 {
+		t.Errorf("both bridged for %d s", n)
+	}
+}
+
+// The master of a port cannot be read, of every one or only of the cable: The
+// port is held and put back as one of br-lan.
+// Regression guard: The script before this change passes it too.
+func TestMeshMasterUnreadable(t *testing.T) {
+	t.Parallel()
+	for _, which := range []string{"every", "lan1"} {
+		t.Run(which, func(t *testing.T) {
+			t.Parallel()
+			a := startMeshAP(t, "gw", "icmp", "parent", "noecho")
+			if which == "every" {
+				a.write("s/unread", "")
+			} else {
+				a.failCommand("readlink", `case "$1" in */br.lan1) exit 1;; esac`)
+			}
+			a.until("the uplink", a.uplinkAlone)
+			a.seconds(5)
+			a.reload()
+			a.until("the cable out again", a.uplinkAlone)
+			if n := a.count("pair"); n > 2 || !a.heldFile() {
+				t.Errorf("both bridged for %d s, list: %t", n, a.heldFile())
+			}
+			a.write("s/cable", "")
+			a.until("the cable alone", func() bool { return a.cableAlone() && !a.heldFile() })
+		})
 	}
 }
 

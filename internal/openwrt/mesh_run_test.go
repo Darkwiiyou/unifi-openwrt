@@ -24,18 +24,25 @@ import (
 //	cable2  the same for the second cable, lan2 (there once net/lan2 is)
 //	parent  a parent AP of that network is in range
 //	noecho  the network swallows the probe: It never comes back in
-//	vlans   br-lan filters VLANs
+//	vlans   br-lan filters VLANs, vlans.other: br-other does
 //	held    At the start: A killed watcher left lan1 in mesh.held
 //	cfg     the wireless uplink is in the config
 //	br.*    the bridge members, br.mesh0 while the station is up. "elsewhere"
-//	        in it: The port is in another bridge
+//	        in it: The port is in another bridge, br-other
+//	lan     the device of the network lan, which the station joins. Not there:
+//	        br-lan
+//	other   the name of br-other, when it is not that one
+//	ucilan  what the config says instead
+//	nolan   there is no bridge br-lan
+//	members the configured ports of br-lan. Not there: Each lan* there is
 //	wifi    "A B": A Wi-Fi reload takes A s when it adds the uplink and B s
 //	        when it removes it, one after the other. Not there: No time
 //	noroute no default route
 //	nomesh  the mesh does not lead to the gateway
 //	noubus  netifd does not answer
 //	full    uci cannot write
-//	stuck   lan1 does not leave the bridge
+//	stuck   lan1, or the port it names, does not leave the bridge
+//	unread  the master of a port cannot be read
 //	readd   "reload": Each Wi-Fi reload puts the wired ports back into the
 //	        bridge, as a network reload does. "up": At the moment the station
 //	        comes up
@@ -59,7 +66,7 @@ type meshAP struct {
 
 // meshStandIns are the commands of the AP that mesh.sh runs. It must never
 // reach the real ones of the machine that runs the tests.
-var meshStandIns = []string{"ubus", "jsonfilter", "uci", "wifi", "brif", "ip", "iw", "logger", "ping", "sleep"}
+var meshStandIns = []string{"ubus", "jsonfilter", "uci", "wifi", "brif", "ip", "iw", "logger", "ping", "readlink", "sleep"}
 
 // meshTools makes a directory with the only real commands the scripts and the
 // stand-ins may use.
@@ -95,23 +102,56 @@ func (a *meshAP) prelude() string {
 
 func startMeshAP(t *testing.T, state ...string) *meshAP {
 	t.Helper()
+	a := newMeshAP(t, meshScript, state...)
+	a.start()
+	return a
+}
+
+// newMeshAP makes the AP for this script and does not start it.
+func newMeshAP(t *testing.T, source string, state ...string) *meshAP {
+	t.Helper()
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skip("no sleep")
 	}
 	a := &meshAP{t: t, dir: t.TempDir(), parent: os.Getpid()}
 	meshTools(t, a.dir)
-	for _, d := range []string{"bin", "s", "net/lan1", "net/mesh0"} {
+	for _, d := range []string{"bin", "s", "net/lan1", "net/mesh0", "net/br-lan/bridge", "net/br-other/bridge"} {
 		if err := os.MkdirAll(filepath.Join(a.dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	for br, f := range map[string]string{"br-lan": "vlans", "br-other": "vlans.other"} {
+		if err := os.Symlink(filepath.Join(a.dir, "s", f), filepath.Join(a.dir, "net", br, "bridge/vlan_filtering")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	const linked = `[ -f $S/br.mesh0 ] && [ -f $S/parent ]`
-	// up PORT: in the bridge, with link
-	const up = `up() { [ -f $S/br.$1 ] && read c < $S/../net/$1/carrier && [ "$c" = 1 ]; }
+	// lanbr: The br.* word for the bridge of the network lan
+	// isin PORT WORD: The port is in that bridge
+	// up PORT: in one bridge with the station, whichever it is, with link
+	// name: Sets o, the name of the other bridge
+	const name = `name() { o=br-other; [ -f $S/other ] && read o < $S/other; }
 `
-	const loop = `{ { [ -f $S/cable ] && up lan1; } || { [ -f $S/cable2 ] && up lan2; }; } && ` + linked
-	const pair = `[ -f $S/br.mesh0 ] && { up lan1 || up lan2; }`
+	const up = name + `lanbr() { l=br-lan; [ -f $S/lan ] && read l < $S/lan; name; case "$l" in $o|$o.[0-9]*|br-other|br-other.[0-9]*) echo elsewhere;; *) echo in;; esac; }
+isin() { [ -f $S/br.$1 ] || return 1; w=; read w < $S/br.$1; [ "${w:-in}" = "$2" ]; }
+up() {
+{ isin $1 in && isin mesh0 in; } || { isin $1 elsewhere && isin mesh0 elsewhere; } || return 1
+read c < $S/../net/$1/carrier && [ "$c" = 1 ]
+}
+`
+	// good: A cable with link that leads to the gateway's network is in the
+	// bridge of the network lan
+	const good = `good() {
+b=$(lanbr)
+for i in "lan1 cable" "lan2 cable2" "lan3 cable3"; do
+[ -f $S/${i#* } ] && isin ${i% *} $b && read c < $S/../net/${i% *}/carrier && [ "$c" = 1 ] && return 0
+done
+return 1
+}
+`
+	const loop = `{ { [ -f $S/cable ] && up lan1; } || { [ -f $S/cable2 ] && up lan2; } || { [ -f $S/cable3 ] && up lan3; }; } && ` + linked
+	const pair = `{ up lan1 || up lan2 || up lan3; }`
 	// setup: The seconds left and the result (1 = a station) of the Wi-Fi
 	// reload that runs, and of the one after it
 	const turn = `turn() {
@@ -128,7 +168,8 @@ turn
 ` + pair + ` && echo x >> $S/pair
 [ -f $S/br.lan1 ] || echo x >> $S/out
 echo x >> $S/clock
-` + sleep + ` 0.002
+if [ -f $S/tick ]; then ( . $S/tick )
+else ` + sleep + ` 0.002; fi
 }
 `
 	for name, body := range map[string]string{
@@ -136,22 +177,30 @@ echo x >> $S/clock
 		// netifd lists the configured members, in the bridge or not
 		"jsonfilter": `[ -f $S/noubus ] && exit 0
 case "$*" in
-*bridge-members*) echo lan1; [ -d $S/../net/lan2 ] && echo lan2;;
+*bridge-members*) if [ -f $S/members ]; then cat $S/members; else for p in lan1 lan2 lan3; do [ -d $S/../net/$p ] && echo $p; done; fi;;
+*config.network*) [ -f $S/br.phy0-ap0 ] && echo phy0-ap0;;
 *pending*) read n s < $S/setup; [ $n = 0 ] && echo false || echo true;;
 *) if [ -f $S/wifi ]; then [ -f $S/br.mesh0 ]; else [ -f $S/cfg ]; fi && echo mesh0;;
 esac
 exit 0`,
-		"uci": `[ -f $S/full ] && case "$*" in *delete*|*commit*) exit 1;; esac
+		"uci": name + `[ -f $S/full ] && case "$*" in *delete*|*commit*) exit 1;; esac
 case "$*" in
+*"get network.lan.device") name
+if [ -f $S/ucilan ]; then l=$(cat $S/ucilan); elif [ -f $S/lan ]; then l=$(cat $S/lan); else l=br-lan; fi
+for l in $l; do case $l in br-other*) echo "$o${l#br-other}";; *) echo $l;; esac; done;;
 *get*) [ -f $S/cfg ] && echo wifi-iface;;
 *delete*) rm -f $S/cfg;;
 batch) cat > /dev/null; : > $S/cfg; echo x >> $S/joins;;
 esac
 exit 0`,
-		"brif": `cd $S && for i in br.*; do [ -f $i ] && read w < $i; [ "$w" != elsewhere ] && echo ${i#br.}; done; exit 0`,
-		"wifi": `back() {
+		"brif": name + `name; cd $S && for i in br.*; do [ -f $i ] && read w < $i; [ "$w" = elsewhere ] && b=$o || b=br-lan; [ -f $i ] && [ $b = $1 ] && echo ${i#br.}; done; exit 0`,
+		"wifi": up + `back() {
 [ -f $S/readd ] && read w < $S/readd && [ "$w" = $1 ] || return 0
-for p in lan1 lan2; do [ -d $S/../net/$p ] && echo in > $S/br.$p; done
+for p in lan1 lan2 lan3; do
+[ -d $S/../net/$p ] || continue
+h=br-lan; [ -f $S/conf.$p ] && read h < $S/conf.$p
+case $h in br-lan) echo in > $S/br.$p;; br-other) echo elsewhere > $S/br.$p;; esac
+done
 }
 c=0; [ -f $S/cfg ] && c=1
 [ "$1" = done ] || { echo x >> $S/reloads; back reload; }
@@ -162,19 +211,25 @@ elif [ -f $S/wifi ]; then
 	if [ $n = 0 ]; then echo "$a $c 0 0" > $S/setup; else echo "$n $s $a $c" > $S/setup; fi
 	exit 0
 fi
-if [ $c = 1 ]; then echo in > $S/br.mesh0; back up; else rm -f $S/br.mesh0; fi`,
+if [ $c = 1 ]; then lanbr > $S/br.mesh0; back up; else rm -f $S/br.mesh0; fi`,
 		"ip": up + `case "$*" in
 "route show default") [ -f $S/noroute ] || echo "default via 192.0.2.1 dev br-lan";;
-*"lan1 nomaster") [ -f $S/stuck ] && exit 1; rm -f $S/br.lan1;;
-*nomaster|*down) rm -f $S/br.$3;;
-"link set mesh0 up") echo in > $S/br.mesh0; ` + pair + ` && echo x >> $S/pair;;
-*"master br-lan") echo in > $S/br.$3; ` + pair + ` && echo x >> $S/pair;;
+*nomaster) if [ -f $S/stuck ]; then s=; read s < $S/stuck; [ $3 = "${s:-lan1}" ] && exit 1; fi; rm -f $S/br.$3;;
+*down) rm -f $S/br.$3;;
+"link set mesh0 up") lanbr > $S/br.mesh0; ` + pair + ` && echo x >> $S/pair;;
+*"master br-lan") [ -f $S/nolan ] && exit 1; echo in > $S/br.$3; ` + pair + ` && echo x >> $S/pair;;
+*"master $(name; echo $o)") echo elsewhere > $S/br.$3; ` + pair + ` && echo x >> $S/pair;;
+*" master "*) exit 1;;
 esac
 exit 0`,
+		// $1 is the br.* file, see the Replacer below
+		"readlink": name + `name; [ -f $S/unread ] && exit 1
+[ -f "$1" ] && read w < "$1" || exit 1
+if [ "$w" = elsewhere ]; then echo ../../../virtual/net/$o; else echo ../../../virtual/net/br-lan; fi`,
 		"iw":     linked + ` && echo "Connected to 02:00:00:00:00:01"`,
 		"logger": `echo "$*" >> $S/log`,
-		"ping": sec + `if [ -f $S/gw ] && [ -f $S/icmp ]; then
-[ -f $S/cable ] && [ -f $S/br.lan1 ] && exit 0
+		"ping": good + sec + `if [ -f $S/gw ] && [ -f $S/icmp ]; then
+good && exit 0
 ` + linked + ` && [ ! -f $S/nomesh ] && exit 0
 fi
 f=0x0
@@ -187,6 +242,7 @@ to=
 for p in "$@"; do case $p in
 lan1) [ -f $S/cable ] && to=1;;
 lan2) [ -f $S/cable2 ] && to=1;;
+lan3) [ -f $S/cable3 ] && to=1;;
 esac; done
 [ -n "$to" ] && [ -f $S/gw ] && exit 0
 sec
@@ -218,14 +274,16 @@ exit 1`,
 	}
 	script := strings.NewReplacer(
 		"#!/bin/sh\n", a.prelude(),
-		"ls /sys/class/net/br-lan/brif", "brif",
+		"ls /sys/class/net/$d/brif", "brif $d",
+		"ls /sys/class/net/br-lan/brif", "brif br-lan",
 		"/proc/net/arp", a.dir+"/s/arp",
 		"/etc/unifi-openwrt/mesh.conf", a.dir+"/mesh.conf",
 		"/var/run/unifi-openwrt", a.dir+"/run",
 		"/sys/class/net/$p/master", a.dir+"/s/br.$p",
+		"/sys/class/net/$1/master", a.dir+"/s/br.$1",
 		"/sys/class/net/br-lan/bridge/vlan_filtering", a.dir+"/s/vlans",
 		"/sys/class/net", a.dir+"/net",
-	).Replace(meshScript)
+	).Replace(source)
 	a.write("mesh.sh", script)
 	t.Cleanup(func() {
 		// a stand-in that still runs may write there once more
@@ -236,7 +294,6 @@ exit 1`,
 			time.Sleep(5 * time.Millisecond)
 		}
 	})
-	a.start()
 	return a
 }
 
@@ -285,7 +342,7 @@ func (a *meshAP) idle(n int) {
 // reload is a network reload: The wired ports are in the bridge again.
 func (a *meshAP) reload() {
 	a.t.Helper()
-	for _, p := range []string{"lan1", "lan2"} {
+	for _, p := range []string{"lan1", "lan2", "lan3"} {
 		if _, err := os.Stat(filepath.Join(a.dir, "net", p)); err == nil {
 			a.write("s/br."+p, "in\n")
 		}
@@ -303,9 +360,15 @@ func groupGone(pgid int) bool {
 	return false
 }
 
+// write replaces a file in one step: A stand-in never reads half of it.
 func (a *meshAP) write(name, body string) {
 	a.t.Helper()
-	if err := os.WriteFile(filepath.Join(a.dir, name), []byte(body), 0o755); err != nil {
+	tmp := filepath.Join(a.dir, ".new")
+	err := os.WriteFile(tmp, []byte(body), 0o755)
+	if err == nil {
+		err = os.Rename(tmp, filepath.Join(a.dir, name))
+	}
+	if err != nil {
 		a.t.Fatal(err)
 	}
 }
