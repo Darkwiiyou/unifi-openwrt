@@ -792,6 +792,13 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // reached (a daemon on the AP) and the console stays healthy.
 func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
+	// This read can be empty even if the retry probe just saw a radio.
+	// Leave the schedules, ACLs and interface-dependent services alone too.
+	r, err := plan(ap, cfgPath)
+	if r.NoRadios {
+		waitForRadios()
+		return
+	}
 	defer syncGuest(ap, cfgPath, apply)
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
@@ -799,7 +806,6 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if apply {
 		defer syncSNMP(ap, cfgPath)
 	}
-	r, err := plan(ap, cfgPath)
 	if err != nil {
 		log.Printf("plan: %v", err)
 		return
@@ -927,6 +933,10 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		syncACLs(ap, r, blocked)
 	}
 	if r2, err := plan(ap, cfgPath); err == nil {
+		if r2.NoRadios {
+			waitForRadios()
+			return
+		}
 		log.Printf("after apply: %d change(s) left", len(r2.Ops))
 		replanAfter(len(r2.Ops))
 	}
@@ -1004,6 +1014,10 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 		return translate.Result{}, fmt.Errorf("reading the AP's uci: %w", err)
 	}
 	f := ap.Features()
+	// After an empty list, a failed read is no evidence of recovery.
+	if waitingForRadios && f.Phys == nil {
+		return translate.Result{NoRadios: true}, nil
+	}
 	f.FTRelay = ftRelay != nil
 	f.NoFTPSK, f.NoFTSAE = ftLimits()
 	f.AutoChannel = acsPicks

@@ -1330,6 +1330,12 @@ once a read succeeds and shows a radio. It logs the cause when it starts waiting
 line when it is done. With PMF, an omitted management cipher means
 AES-128-CMAC, so a conflicting local override is cleared.
 
+During a netifd restart the AP can answer with an empty radio list.
+The daemon then skips the whole plan and retries at the same intervals.
+This keeps existing WLANs, RADIUS settings, schedules and MAC lists in
+place until the radios return. A radio reported as switched off counts
+as present.
+
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies
 one accounting server. Use IP addresses and explicit ports. Secrets with

@@ -57,7 +57,7 @@ aaa.1.radius.auth.1.secret=example-auth
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { enterpriseWait, enterpriseNext = 0, time.Time{} })
+	t.Cleanup(func() { enterpriseWait, enterpriseNext, waitingForRadios = 0, time.Time{}, false })
 	return command, state
 }
 
@@ -152,6 +152,57 @@ func TestEnterpriseRetry(t *testing.T) {
 	command("uci", "exit 1")
 	if checkEnterprise(ap, cfg) {
 		t.Error("planned again without the AP's uci")
+	}
+}
+
+// netifd can return an empty radio list on the first sync or between a
+// successful retry probe and the sync that follows it.
+func TestNoRadios(t *testing.T) {
+	command, state := enterpriseAP(t)
+	cfg := filepath.Join(state, "system_cfg.txt")
+	ap := openwrt.NewClient(openwrt.Target{Addr: "local"})
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	sync := func() {
+		out.Reset()
+		syncAP(ap, cfg, false, nil, unifiapi.Health{}, "", nil)
+	}
+	retry := func() bool {
+		enterpriseNext = time.Now()
+		return checkEnterprise(ap, cfg)
+	}
+
+	command("ubus", "echo '{}'")
+	sync()
+	if enterpriseWait != enterpriseWaitMin || strings.Contains(out.String(), "PLAN (") {
+		t.Errorf("did not defer the first sync:\n%s", out.String())
+	}
+	if retry() || enterpriseWait != 2*enterpriseWaitMin {
+		t.Error("empty retry did not back off")
+	}
+
+	command("ubus", ubusRadio)
+	if !retry() {
+		t.Fatal("no retry after the radio appeared")
+	}
+	command("ubus", "echo '{}'")
+	sync()
+	if enterpriseWait != 4*enterpriseWaitMin || strings.Contains(out.String(), "PLAN (") {
+		t.Errorf("lost the wait after a good probe:\n%s", out.String())
+	}
+
+	command("ubus", "exit 1")
+	if retry() {
+		t.Error("treated a failed read as the return of the radios")
+	}
+	command("ubus", ubusRadio)
+	if !retry() {
+		t.Fatal("no retry after the radio returned")
+	}
+	sync()
+	if enterpriseWait != 0 || !strings.Contains(out.String(), ".auth_server") {
+		t.Errorf("did not resume planning:\n%s", out.String())
 	}
 }
 
