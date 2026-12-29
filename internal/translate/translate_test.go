@@ -218,6 +218,18 @@ func TestPlanSystem(t *testing.T) {
 	}
 }
 
+func TestNoRadios(t *testing.T) {
+	check := func(c Cfg, u UCI) {
+		t.Helper()
+		r := Plan(c, u, Features{Phys: map[string]string{}, NoRadios: true})
+		if !r.NoRadios || len(r.Ops) != 0 {
+			t.Errorf("planned changes without radios: %v", r.Ops)
+		}
+	}
+	check(ParseCfg(cfg), ParseUCI(cur))
+	check(liveEnterprise())
+}
+
 func TestUnknownRadioIgnored(t *testing.T) {
 	c := cfg + "radio.3.phyname=wifi2\nradio.3.ieee_mode=11naht40\nradio.3.channel=auto\nwireless.9.ssid=x\nwireless.9.parent=wifi2\n"
 	r := Plan(ParseCfg(c), ParseUCI(cur), Features{Phys: map[string]string{"wifi0": "2g", "wifi1": "5g"}})

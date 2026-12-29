@@ -9,9 +9,9 @@ import (
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 )
 
-// An Enterprise WLAN whose plan had to wait because the AP's capabilities
-// could not be read is planned again once a read succeeds.
-
+// An empty radio list delays the whole plan. A failed capability probe
+// delays only Enterprise WLANs. Both use the same retry timer.
+//
 // The first retry comes after enterpriseWaitMin, each later one after twice
 // the time, up to enterpriseWaitMax.
 const enterpriseWaitMax = 5 * time.Minute
@@ -20,26 +20,45 @@ var (
 	enterpriseWaitMin = 30 * time.Second // a variable for the tests
 	enterpriseWait    time.Duration      // 0 = no WLAN is waiting
 	enterpriseNext    time.Time          // the next retry
+	waitingForRadios  bool
 )
+
+func startRetry() {
+	if enterpriseWait == 0 {
+		enterpriseWait = enterpriseWaitMin
+		enterpriseNext = time.Now().Add(enterpriseWait)
+	}
+}
+
+func waitForRadios() {
+	if !waitingForRadios {
+		log.Print("PLAN: The AP reported no radios, waiting to plan again")
+		waitingForRadios = true
+		startRetry()
+	}
+}
 
 // noteEnterprise takes over from a plan why an Enterprise WLAN is waiting
 // ("" = none is) and logs only when that starts or ends.
 func noteEnterprise(deferred string) {
+	if waitingForRadios {
+		log.Print("PLAN: The AP reports radios again")
+		waitingForRadios = false
+		enterpriseWait = 0
+	}
 	switch {
 	case deferred == "" && enterpriseWait > 0:
 		enterpriseWait = 0
 		log.Printf("ENTERPRISE: No WLAN is waiting for the AP's capabilities any more")
 	case deferred != "" && enterpriseWait == 0:
-		enterpriseWait = enterpriseWaitMin
-		enterpriseNext = time.Now().Add(enterpriseWait)
+		startRetry()
 		log.Printf("ENTERPRISE: The AP's capabilities could not be read (%s). Live Enterprise WLANs keep their settings and new ones stay off until a read succeeds", deferred)
 	}
 }
 
 // checkEnterprise reads the capabilities again when a retry is due. It
-// changes and logs nothing, and returns true when no WLAN has to wait any
-// more, so the caller plans again. A read without any radio (netifd is
-// restarting) does not count: Its plan would switch WLANs off.
+// changes and logs nothing. Once the radios return, the rest of the plan
+// can proceed even if Enterprise WLANs still have to wait.
 func checkEnterprise(ap *openwrt.Client, cfgPath string) bool {
 	if enterpriseWait == 0 || time.Now().Before(enterpriseNext) {
 		return false
@@ -47,5 +66,5 @@ func checkEnterprise(ap *openwrt.Client, cfgPath string) bool {
 	r, err := plan(ap, cfgPath)
 	enterpriseWait = min(2*enterpriseWait, enterpriseWaitMax)
 	enterpriseNext = time.Now().Add(enterpriseWait)
-	return err == nil && r.EnterpriseDeferred == "" && !r.NoRadios
+	return err == nil && !r.NoRadios && (waitingForRadios || r.EnterpriseDeferred == "")
 }
