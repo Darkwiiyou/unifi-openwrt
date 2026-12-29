@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -611,9 +612,9 @@ func TestHostapdCtrlStateUnixgramAndFallback(t *testing.T) {
 }
 
 func TestAPVLANProbe(t *testing.T) {
-	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' 'Wiphy wl1' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
+	c := exec.Command("sh", "-c", `iw() { printf '%s\n' 'Wiphy phy0' ' * AP' ' * AP/VLAN-other' ' Supported Ciphers:' ' * CCMP-128 (00-0f-ac:4)' 'Wiphy wl1' ' * CMAC (00-0f-ac:6)' ' * AP/VLAN' 'Wiphy phy2' ' * managed'; }
 `+apVLANProbe)
-	if out, err := c.CombinedOutput(); err != nil || string(out) != "ap-vlan:wl1\n" {
+	if out, err := c.CombinedOutput(); err != nil || string(out) != "ciphers:phy0\nccmp:phy0\ncmac:wl1\nap-vlan:wl1\n" {
 		t.Fatalf("%s %v", out, err)
 	}
 }
@@ -648,5 +649,60 @@ func TestNoSharedTempFiles(t *testing.T) {
 	}
 	if !strings.HasPrefix(sc, "set -e\n"+runDirScript+"\n") {
 		t.Error("the apply script does not make the runtime directory first")
+	}
+}
+
+func TestFeaturesFailedCollect(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cl := NewClient(Target{Addr: "local"})
+	f := cl.Features()
+	if !f.EnterpriseUnknown {
+		t.Fatal("missing ubus should leave Enterprise support unknown")
+	}
+	if !strings.Contains(f.ProbeError, "collecting radio features: ") {
+		t.Errorf("lost the cause: %q", f.ProbeError)
+	}
+}
+
+func TestProbeError(t *testing.T) {
+	a, b := errors.New("exit status 1: one\ntwo"), errors.New("no answer")
+	for want, got := range map[string]string{
+		"": probeError(nil, nil),
+		"reading hostapd features: exit status 1: one two":                                       probeError(a, nil),
+		"collecting radio features: no answer":                                                   probeError(nil, b),
+		"reading hostapd features: exit status 1: one two, collecting radio features: no answer": probeError(a, b),
+	} {
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestPartialFeatures(t *testing.T) {
+	f := radioFeatures([]byte("11k radius"), nil, false)
+	if !f.EnterpriseUnknown || !f.K || f.APVLAN != nil {
+		t.Fatal("lost hostapd features after failed collection")
+	}
+	snap := &Snapshot{Radios: []Radio{{Phy: "phy0", Band: "ng"}}}
+	f = radioFeatures([]byte("radius"), snap, true)
+	if !f.EnterpriseUnknown || f.RADIUS || f.APVLAN != nil || len(f.Phys) != 1 {
+		t.Fatal("used incomplete script output or lost radio mapping")
+	}
+	if radioFeatures(nil, snap, false).EnterpriseUnknown {
+		t.Fatal("successful probe without RADIUS is conclusive")
+	}
+}
+
+func TestRadioCipherList(t *testing.T) {
+	snap := &Snapshot{Radios: []Radio{{Phy: "phy0"}, {Phy: "phy1"}, {Phy: "phy2"}}}
+	f := radioFeatures([]byte("ciphers:phy1 ccmp:phy1 ciphers:phy2"), snap, false)
+	if _, ok := f.CCMP["wifi0"]; ok {
+		t.Error("stock iw omitted the cipher list")
+	}
+	if !f.CCMP["wifi1"] || f.CMAC["wifi1"] {
+		t.Error("expected only CCMP on phy1")
+	}
+	if v, ok := f.CCMP["wifi2"]; !ok || v {
+		t.Error("reported list without CCMP")
 	}
 }

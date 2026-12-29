@@ -205,7 +205,15 @@ func switchPortPlan(cfg Cfg, uplinkPort string, switchPorts map[int]string) swit
 // planVLAN creates or removes per-VLAN bridges/interfaces and, when switch port
 // VLANs are active, configures OpenWrt bridge-vlan (vlan_filtering=1) on br-lan.
 func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
-	_, wifiIDs := vlanNetworks(cfg, f)
+	_, ids := vlanNetworks(cfg, f)
+	ops, _ := planVLANs(cfg, cur, f, r, ids)
+	return ops
+}
+
+// Only a VLAN with a usable parent can be assigned to a station.
+// Include unchanged bridges as well as the ones created by this plan.
+func planVLANs(cfg Cfg, cur UCI, f Features, r *Result, wifiIDs []string) ([]Op, []string) {
+	var ready []string
 
 	// Locate br-lan device section and its current ports (sorted keys for deterministic selection).
 	brKey, brPorts := "", []string(nil)
@@ -514,6 +522,7 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 			parent = wifiPort + "." + id
 		}
 		dev, ifc := "network.uowvlan"+id, "network.uow"+id
+		ready = append(ready, id)
 		want[dev], want[ifc] = true, true
 		wantPorts := []string{parent}
 		if cur[dev] != "device" {
@@ -556,7 +565,7 @@ func planVLAN(cfg Cfg, cur UCI, f Features, r *Result) []Op {
 	for _, k := range stale {
 		ops = append(ops, Op{Del: true, Key: k, Old: cur[k]})
 	}
-	return ops
+	return ops, ready
 }
 
 func planBridgeVLAN(vid string, ports []string, cur UCI, want map[string]bool) []Op {

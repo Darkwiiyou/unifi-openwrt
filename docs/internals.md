@@ -1305,11 +1305,60 @@ port list.
   removed, `network.lan` back on `br-lan`, Wi-Fi bridges back on
   `<port>.<vid>`).
 
+### Enterprise WLANs
+
+With apply enabled, an upgrade can reload Wi-Fi and bring a previously
+skipped Enterprise WLAN on air. Check the controller's assignments first.
+
+The controller sends `aaa.N.wpa.key.1.mgmt=WPA-EAP` even for WPA3-only.
+For CCMP the daemon sets `encryption=wpa2`, or `wpa3` when
+`aaa.N.wpa3.support=enabled`, or `wpa3-mixed` when
+`aaa.N.wpa3.transition` is also enabled. WPA3-only needs mandatory PMF.
+The daemon checks hostapd and the active netifd script, and looks for
+CCMP and (with PMF) CMAC in `iw phy` on the radio serving the WLAN.
+Stock `iw` can omit the cipher list. In that case the cipher check is
+skipped. Install `iw-full` to get the list. If the AP snapshot or hostapd probe fails,
+planning continues for other WLANs. Existing Enterprise WLANs keep their
+settings and VLAN mappings. Their schedule and minimum data rate still
+count. New ones stay off. The daemon reads the capabilities again after
+30 seconds, then at growing intervals of up to 5 minutes, and plans again
+once a read succeeds and shows a radio. It logs the cause when it starts waiting and one
+line when it is done. With PMF, an omitted management cipher means
+AES-128-CMAC, so a conflicting local override is cleared.
+
+`aaa.N.radius.auth.1` supplies the address, port and shared secret of
+one authentication server. `aaa.N.radius.acct.1` optionally supplies
+one accounting server. Use IP addresses and explicit ports. Secrets with
+control characters, surrounding whitespace, single quotes or backslashes
+leave the WLAN off. Protect UCI backups as for PPSK. OpenWrt 25.12.7 can
+write the accounting settings twice for one UCI entry. Check delivery
+at the server.
+
+Only EAP key management selects Enterprise. RADIUS MAC authentication
+on an open or Personal WLAN does not. A WLAN with `wpa=2` and a RADIUS
+authentication server but no key management stays off. The `uow_radius` option on each
+wifi-iface lists the names of RADIUS options written by the daemon.
+Only those options are removed when the WLAN goes away or changes
+security. Unmarked settings, including those from earlier test builds,
+are treated as local. A conflicting local value leaves the WLAN off.
+
+With `aaa.N.dynamic_vlan=1` a client without a VLAN assignment uses the
+native network. With `2` the server must assign a VLAN. Both need an
+untagged WLAN and AP/VLAN support on that radio. Each tagged VLAN already
+planned for a WLAN or PPSK gets a `wifi-vlan` section on the Enterprise
+BSS. Only bridges with an uplink in the plan count. With no such VLANs
+the WLAN stays off. Check DHCP and isolation
+on each network, including what happens with an unmapped VLAN ID.
+
+The WLAN stays off for guest policies, Suite B 192, an integrated EAP
+server or local long-form RADIUS options that override the UCI aliases.
+Fast transition stays off for Enterprise WLANs.
+
 ### Not built
 
 - VLAN on the mesh uplink (`vwireap<N>.<vid>`).
 - VLAN on a secondary cable port (`eth1.<vid>`).
-- Per-client VLANs from RADIUS.
+- VLANs known only to the RADIUS server (see [Enterprise WLANs](#enterprise-wlans)).
 - Tagged VLAN 1 on downlink ports (kept untagged on `br-lan` with a note).
 - Older OpenWrt releases that use legacy `network.lan.ifname='br-lan'` or
   `swconfig` instead of DSA `bridge-vlan` (skipped with a note).

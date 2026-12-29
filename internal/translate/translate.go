@@ -8,6 +8,7 @@
 package translate
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -95,6 +96,11 @@ type Result struct {
 	// not (openwrt.LiveACL decides from it whether a plan can be applied
 	// without a Wi-Fi reload).
 	ACLs []ACL
+	// EnterpriseDeferred: an Enterprise WLAN was kept as it is or left off
+	// only because the AP's capabilities could not be read, and why. Empty
+	// when no WLAN is waiting for them.
+	EnterpriseDeferred string
+	NoRadios           bool // Features.NoRadios
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -166,14 +172,23 @@ type Features struct {
 	RequiresPSKFile bool
 
 	// APVLAN maps controller radio names to advertised AP/VLAN support.
-	// Nil when the radios could not be read: The check is then skipped.
+	// If the radios could not be read, PPSK skips the check. Dynamic
+	// RADIUS VLANs need confirmed AP/VLAN support.
 	APVLAN map[string]bool
+
+	// RADIUS and DynamicVLAN come from hostapd. EAPSHA256 also needs
+	// netifd to know the WPA3 Enterprise key management modes.
+	RADIUS, EAPSHA256, DynamicVLAN bool
+	EnterpriseUnknown              bool            // a failed probe says nothing about Enterprise support
+	ProbeError                     string          // why EnterpriseUnknown is set, for the log
+	NoRadios                       bool            // the AP was read but showed no radio, not even one switched off
+	CCMP, CMAC                     map[string]bool // per radio, like APVLAN
 }
 
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
 // the AP cannot honour are clamped (left off) and noted.
 func Plan(cfg Cfg, cur UCI, f Features) Result {
-	var r Result
+	r := Result{NoRadios: f.NoRadios}
 	radios := apRadios(cur) // band -> uci radio section
 	phyBand := map[string]string{}
 
@@ -270,8 +285,10 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	type iface struct{ ssid, device string }
 	wanted := map[iface]bool{}
 	reused := map[string]bool{}
-	keepPrivate := map[string]bool{}
-	vlanNet, _ := vlanNetworks(cfg, f) // VAP devname -> network of its VLAN (vlan.go)
+	keepSections := map[string]bool{}
+	vlanNet, requested := vlanNetworks(cfg, f)
+	var vlanPlan Result
+	vlanOps, vids := planVLANs(cfg, cur, f, &vlanPlan, requested)
 	radioRates := map[string][]wlanRate{}
 	for _, n := range indices(cfg, "wireless") {
 		w, a := "wireless."+n+".", "aaa."+n+"."
@@ -300,7 +317,43 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		wanted[iface{ssid, sec}] = true
 		ifs := findIface(cur, sec, ssid)
 		enc, note := encryption(cfg, a)
-		keys, problem := privateKeys(cfg, n, enc, vlanNet[cfg[w+"devname"]], f)
+		var radius map[string]string
+		network := vlanNet[cfg[w+"devname"]]
+		if enterpriseRequested(cfg, a) {
+			if f.EnterpriseUnknown && cfg[a+"wpa.key.1.mgmt"] == "WPA-EAP" && cfg[w+"status"] != "disabled" && cfg[a+"status"] != "disabled" {
+				r.EnterpriseDeferred = cmp.Or(f.ProbeError, "unknown cause")
+				if keepEnterprise(cur, ifs, keepSections) {
+					r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s: Enterprise capabilities unknown, leaving WLAN unchanged", n))
+					// The WLAN still counts for what is planned outside its
+					// section. A disabled one without uow_radius was left off
+					// by an earlier plan: A schedule must not turn it on.
+					if k := "wireless." + ifs; cur[k+".disabled"] != "1" || cur[k+".uow_radius"] != "" {
+						if sched := wlanSchedule(cfg, w, ifs); sched != nil {
+							r.Schedules = append(r.Schedules, *sched)
+						}
+						sup, basic := wlanRates(cfg, w, band)
+						radioRates[sec] = append(radioRates[sec], wlanRate{ssid, sup, basic, band})
+						r.ACLs = append(r.ACLs, ACLsFromUCI(cur, []string{ifs})...)
+					}
+					continue
+				}
+				enc, note = "", "Enterprise capabilities unknown, off until they are known"
+			} else {
+				enc, radius, note = enterprise(cfg, n, band, network, vids, f)
+				// A renamed WLAN may reuse the section for the same wireless.N.
+				target := ifs
+				if target == "" {
+					target = fmt.Sprintf("unifi_%s_%s", sec, n)
+				}
+				if radius != nil && network != "" && !slices.Contains(vids, strings.TrimPrefix(network, "uow")) {
+					enc, note = "", "Enterprise VLAN has no usable uplink"
+				}
+				if radius != nil && radiusConflict(cur, target, radius) {
+					enc, note = "", "local authentication settings conflict with external RADIUS"
+				}
+			}
+		}
+		keys, problem := privateKeys(cfg, n, enc, network, f)
 		if problem != "" {
 			enc, note = "", problem
 		}
@@ -308,6 +361,9 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			// Never broadcast a WLAN with a different security type than
 			// the one configured: leave it off (and do not create it).
 			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): %s: left off", n, ssid, sec, note))
+			if ifs != "" && cur["wireless."+ifs+".uow_radius"] != "" {
+				r.radiusOptions(cur, "wireless."+ifs+".", nil)
+			}
 			if ifs != "" && cur["wireless."+ifs+".disabled"] != "1" {
 				r.Ops = append(r.Ops, Op{Key: "wireless." + ifs + ".disabled", Value: "1", Old: cur["wireless."+ifs+".disabled"]})
 			}
@@ -333,8 +389,8 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			"isolate":  boolStr(cfg[w+"l2_isolation"] == "enabled"),
 			"uapsd":    boolStr(cfg[w+"uapsd"] == "enabled"), // OpenWrt default 1, UniFi default off
 		}
-		if n := vlanNet[cfg[w+"devname"]]; n != "" {
-			want["network"] = n
+		if network != "" {
+			want["network"] = network
 		}
 		if sched != nil && want["disabled"] == "0" {
 			// the AP's schedule script owns "disabled" for this WLAN
@@ -355,7 +411,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			opt, what string
 			on, ok    bool
 		}{
-			{"ieee80211r", "802.11r (fast roaming)", cfg[a+"ft.status"] == "enabled", f.R},
+			{"ieee80211r", "802.11r (fast roaming)", radius == nil && cfg[a+"ft.status"] == "enabled", f.R},
 			{"ieee80211k", "802.11k", cfg[a+"11k.status"] == "enabled" || f.Force11k, f.K},
 			{"bss_transition", "802.11v (BSS transition)", cfg[a+"bss_transition"] == "enabled", f.V},
 		} {
@@ -454,17 +510,36 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 				}
 			}
 		}
-		if len(keys) > 0 {
-			keepPrivate["wireless."+ifs] = true
+		if radius != nil || cur[k+"uow_radius"] != "" {
+			r.radiusOptions(cur, k, radius)
+		}
+		if radius != nil {
+			// For CCMP, netifd defaults to AES-128-CMAC unless a local
+			// ieee80211w_mgmt_cipher overrides it.
+			if opt := k + "ieee80211w_mgmt_cipher"; want["ieee80211w"] != "0" && cur[opt] != "" && cur[opt] != "AES-128-CMAC" {
+				r.Ops = append(r.Ops, Op{Key: opt, Del: true, Old: cur[opt]})
+			}
+			var vlans []string
+			if v := radius["dynamic_vlan"]; v != "" {
+				keepSections["wireless."+ifs] = true
+				r.Ops = append(r.Ops, diff(k, map[string]string{"dynamic_vlan": v}, cur, nil)...)
+				vlans = vids
+			} else if _, ok := cur[k+"dynamic_vlan"]; ok {
+				keepSections["wireless."+ifs] = true
+				r.Ops = append(r.Ops, Op{Key: k + "dynamic_vlan", Del: true})
+			}
+			r.planStations(cur, ifs, nil, vlans, keepSections)
+		} else if len(keys) > 0 {
+			keepSections["wireless."+ifs] = true
 			r.Ops = append(r.Ops, diff(k, map[string]string{"dynamic_vlan": "1"}, cur, nil)...)
-			r.planPrivateKeys(cur, ifs, keys, keepPrivate)
+			r.planStations(cur, ifs, keys, nil, keepSections)
 		} else if psk := cfg[a+"wpa.psk"]; psk != "" && enc != "none" {
 			if cur[k+"key"] != psk {
 				r.Ops = append(r.Ops, Op{Key: k + "key", Value: psk, Old: cur[k+"key"], Secret: true})
 			}
 		}
 	}
-	r.Ops = append(r.Ops, removePrivateKeys(cur, keepPrivate)...)
+	r.Ops = append(r.Ops, removePrivateKeys(cur, keepSections)...)
 	r.Ops = append(r.Ops, radioRateOps(radioRates, cur, &r)...)
 	r.Ops = append(r.Ops, planStamgr(cfg, cur, &r)...)
 	r.Ops = append(r.Ops, planOutdoor(cfg, cur, &r)...)
@@ -478,7 +553,13 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		if cur[key+".mode"] != "ap" || reused[s] {
 			continue
 		}
-		if !wanted[iface{cur[key+".ssid"], cur[key+".device"]}] && cur[key+".disabled"] != "1" {
+		if wanted[iface{cur[key+".ssid"], cur[key+".device"]}] {
+			continue
+		}
+		if cur[key+".uow_radius"] != "" {
+			r.radiusOptions(cur, key+".", nil)
+		}
+		if cur[key+".disabled"] != "1" {
 			r.Ops = append(r.Ops, Op{Key: key + ".disabled", Value: "1", Old: cur[key+".disabled"]})
 			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) is not in the controller's config: would be disabled", s, cur[key+".ssid"]))
 		}
@@ -486,7 +567,13 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 
 	r.Ops = append(r.Ops, planSystem(cfg, cur, &r)...)
 	r.Ops = append(r.Ops, planNetwork(cfg, cur, f.APAddr, &r)...)
-	r.Ops = append(r.Ops, planVLAN(cfg, cur, f, &r)...)
+	// A deferred Enterprise WLAN still needs its current VLAN bridges.
+	for _, op := range vlanOps {
+		if !op.Del || !keepSections[op.Key] {
+			r.Ops = append(r.Ops, op)
+		}
+	}
+	r.Notes = append(r.Notes, vlanPlan.Notes...)
 
 	seen := map[string]bool{}
 	for k := range cfg {
@@ -669,11 +756,13 @@ func encryption(cfg Cfg, a string) (string, string) {
 		return "sae", ""
 	case psk:
 		return "psk2+ccmp", "WPA2-only from the controller (no SAE): this interface would lose WPA3"
+	case len(mgmt) == 0 && cfg[a+"wpa"] == "2" && len(indices(cfg, a+"radius.auth")) > 0:
+		return "", "WPA with a RADIUS server but no key management"
 	case len(mgmt) == 0:
 		return "psk2+ccmp", "no key mgmt listed, assumed WPA2-PSK"
 	default:
-		// WPA-Enterprise (WPA-EAP), OWE and anything else not built here.
-		return "", fmt.Sprintf("key mgmt %v is not supported (only WPA2/WPA3 personal)", mgmt)
+		// Enterprise settings are validated separately by Plan.
+		return "", fmt.Sprintf("key mgmt %v is not supported", mgmt)
 	}
 }
 
