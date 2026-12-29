@@ -298,9 +298,13 @@ part of this repository.
   only after the wireless uplink is gone. On a bridge that filters VLANs they
   stay in, and a cable with link removes the uplink. Both can still be bridged
   in some cases, for example for up to 2 s after a network reload ([all the remaining cases](docs/internals.md#the-watcher)).
-  Disabling mesh in the controller stops future joins and preserves the current
-  uplink until a cable is the uplink again or the AP restarts. Switching
-  `mesh_uplink` off on the AP removes the uplink.
+  Disabling mesh in the controller stops future joins and keeps the current
+  uplink while no cable has link. The uplink goes, and is not added again, when
+  a cable is the uplink again, when the AP restarts, or when a device is plugged
+  into the AP and one of these happens: The gateway does not answer over the
+  mesh for 60 s, the uplink is not associated for 60 s, or the watcher stops or
+  restarts ([details](docs/internals.md#the-watcher)). Switching `mesh_uplink`
+  off on the AP removes the uplink.
 - **Never applies Ubiquiti firmware**. Remove never resets OpenWrt.
 - The AP never starts serving DHCP, DNS or router advertisements on its LAN:
   Guest DNS runs on a separate port for guest clients only, VLAN interfaces

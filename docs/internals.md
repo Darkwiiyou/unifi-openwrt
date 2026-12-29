@@ -1058,11 +1058,22 @@ passphrase, 5 GHz radio, accepted parents, path of the daemon's binary) and
 
 The daemon updates join policy after a successful plan or confirmation.
 Disabling mesh in the controller creates `mesh.disabled` and leaves any
-active station in place, also one that is not associated: It stays until a
-cable is the uplink again (the rules below), or until the AP restarts, as the
-early script (below) removes it and nothing adds it again. While disarmed the
-watcher does not ask for the gateway on a cable and takes no port out for a
-join. A missing or empty `mesh.conf` removes the uplink and prevents new joins.
+active station in place, also one that is not associated, as long as no cable
+has link. While disarmed the watcher does not ask for the gateway on a cable
+and takes no port out for a join. The uplink goes in these cases, and nothing
+adds it again while disarmed:
+
+- A cable is the uplink again, or nobody can ask whether it is (the rules
+  below).
+- The AP restarts: The early script (below) removes the uplink.
+- A cable has link, also that of a device plugged into the AP, and the gateway
+  does not answer through the wireless uplink for about 60 s.
+- A cable has link, and the uplink is not associated for 60 s.
+- A cable has link, and the watcher is stopped or restarted: A service stop or
+  restart, or a new `mesh.sh`.
+- A wired port cannot be taken out of the bridge.
+
+A missing or empty `mesh.conf` removes the uplink and prevents new joins.
 An incomplete controller update leaves the previous policy in place.
 Reconciliation never commits wireless settings or reloads Wi-Fi. The
 root-only configuration stays in place because a watcher drops the
