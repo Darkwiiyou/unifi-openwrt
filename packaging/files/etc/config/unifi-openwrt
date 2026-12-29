@@ -43,8 +43,9 @@ config unifi 'main'
 	# with discovery: the only addresses or networks that may adopt the
 	# announced AP, e.g. '192.168.1.1' (empty = the AP's own subnet)
 	option discovery_from ''
-	# extra source IP allowed to adopt over SSH; the controller in inform_url is
-	# always allowed, so this is only needed when another host does the SSH
+	# extra source IP allowed to log in on the adoption port (ssh_port) and adopt
+	# over SSH. Not set = no extra host. The controller in inform_url is always
+	# allowed, so this is only needed when its SSH comes from another address
 	#option console '192.168.1.1'
 	# fast roaming (802.11r) between this AP and UniFi APs, when the WLAN has
 	# Fast Roaming on: needs the package kmod-veth. 0 = off (clients then do a

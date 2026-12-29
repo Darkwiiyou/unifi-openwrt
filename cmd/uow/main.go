@@ -66,7 +66,7 @@ func main() {
 		debug.SetGCPercent(25)
 	}
 	informURL := flag.String("url", "http://192.168.1.1:8080/inform", "controller inform URL (IP literal host)")
-	console := flag.String("console", "192.168.1.1", "console host for read-only health checks")
+	console := flag.String("console", "192.168.1.1", "console host for read-only health checks. When given, it may also log in on the adoption port (-ssh-listen)")
 	macStr := flag.String("mac", "02:6f:77:72:74:01", "device MAC: made-up (02:...) without -ap; with -ap it must equal the AP's br-lan MAC")
 	apAddr := flag.String("ap", "", "real OpenWrt AP to report (ssh host:port); empty = made-up device")
 	apUser := flag.String("ap-user", "root", "ssh user on the AP")
@@ -321,15 +321,11 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Sscan(port, &x.SSHPort)
-		allow := []string{*console}
-		// the console that adopts is the one behind the inform URL, whatever
-		// -console (health checks) says
-		if u, err := url.Parse(*informURL); err == nil && u.Hostname() != "" && u.Hostname() != *console {
-			allow = append(allow, u.Hostname())
-		}
+		apIP := ""
 		if snap != nil {
-			allow = append(allow, snap.IP) // console SSH forwarded through the AP
+			apIP = snap.IP
 		}
+		allow := adoptAllow(flagGiven(flag.CommandLine, "console"), *console, *informURL, apIP)
 		// set-adopt and mgmt_cfg move the inform URL at runtime (and the
 		// state keeps it): the session's current inform host is allowed too,
 		// a name looked up as for inform_ip (liveInformURL is kept current
@@ -752,6 +748,32 @@ func sameAddr(a, b string) bool {
 	x, err1 := netip.ParseAddr(a)
 	y, err2 := netip.ParseAddr(b)
 	return err1 == nil && err2 == nil && x.Unmap() == y.Unmap()
+}
+
+// flagGiven reports whether a flag was set on the command line, also to its
+// default value.
+func flagGiven(fs *flag.FlagSet, name string) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == name })
+	return given
+}
+
+// adoptAllow lists the hosts that may always log in on the adoption port. The
+// console that adopts is the one behind the inform URL. -console counts only
+// when it was given: Its default is a guess, and on another network that
+// address can be any device. apIP is "" without an AP.
+func adoptAllow(consoleSet bool, console, informURL, apIP string) []string {
+	var allow []string
+	if consoleSet {
+		allow = append(allow, console)
+	}
+	if u, err := url.Parse(informURL); err == nil && u.Hostname() != "" && !slices.Contains(allow, u.Hostname()) {
+		allow = append(allow, u.Hostname())
+	}
+	if apIP != "" {
+		allow = append(allow, apIP) // console SSH forwarded through the AP
+	}
+	return allow
 }
 
 func localIPToward(informURL string) (string, error) {

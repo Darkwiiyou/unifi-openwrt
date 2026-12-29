@@ -114,9 +114,10 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
 7. Every listener is named here with who may reach it. The adoption
    responder (TCP 2222 by default): The controller's addresses (the inform
    host, `option console`), the AP's own address, and with discovery the
-   AP's subnet for its 15 minutes. Two commands, no shell. `snmpd` (UDP
-   161) runs only when the controller switches SNMP on, with its
-   community. The portal callback (TCP 8882) accepts only IPv4 traffic
+   AP's subnet for its 15 minutes. `option console` counts only when it is
+   set: The default of `-console` lets nobody in. Two commands, no shell.
+   `snmpd` (UDP 161) runs only when the controller switches SNMP on, with
+   its community. The portal callback (TCP 8882) accepts only IPv4 traffic
    marked by the guest redirect rules while the portal is active. Grants
    require a valid cookie and the current guest association. Every refused
    cookie gets the same answer, and refused tries are limited per guest and
@@ -139,7 +140,7 @@ Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestGuestRulesBeforeApply`, `TestGuestRulesInSyncAP`, `TestGuestKeptOff`,
 `TestGuestKeptOffRetry`, `TestGuestNeverOpen`, `TestGuestSequences`, `TestUncovered`,
 `TestGuestIfnamesAfter`, `TestGuestFollowsReload`,
-`TestGuestClosedWhenUnreadable`, `TestGuestLoadRetry`. Rule 7 `TestPortalFilter`,
+`TestGuestClosedWhenUnreadable`, `TestGuestLoadRetry`. Rule 7 `TestAdoptAllow`, `TestPortalFilter`,
 `TestPortalFairCallback`, `TestPortalSameAnswer`, `TestPortalClient`,
 `TestPortalLockout`, `TestPortalLimit`, `TestPortalLimitRestart`,
 `TestPortalCookieStrict`, `TestStrictObjectRandom`. A
@@ -235,7 +236,10 @@ Network 10.6 uses two paths. Handle both.
    connections only from the controller: The host of the configured inform
    URL, the host the device informs to now (the controller can move the
    inform URL at runtime, and a host name is looked up), the address in
-   `option console` and the AP's own address. Any other source is refused.
+   `option console` if it is set, and the AP's own address. Any other source
+   is refused. A controller whose SSH arrives from another address than its
+   inform host (one of its other addresses, or a router that rewrites the
+   source) needs that address in `option console`.
 2. **Inform reply.** A `setparam` whose `mgmt_cfg` holds `authkey=` and
    `use_aes_gcm=true`. Accept a new key from `mgmt_cfg` only while still on
    the factory key (otherwise a device can get stuck re-adopting).
