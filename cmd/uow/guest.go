@@ -146,7 +146,9 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 	}
 	if r.loaded && st != nil && st.NoRadios() {
 		ifs = r.guests // netifd restarts and says nothing about the names
-	} else if !r.calm() {
+	} else if !r.calm() || waitingForRadios {
+		// While a plan is owed, the WLANs on the air can still be those of
+		// the settings before, also when the radios are back.
 		ifs = union(ifs, r.guests)
 	}
 	if r.waiting {

@@ -45,6 +45,9 @@ type simAP struct {
 	blind               bool            // the interfaces cannot be read
 	noBridge            bool            // no kmod-nft-bridge
 	noRadios            bool            // netifd lists no radio, whatever is on the air
+	noPlan              bool            // the same after a reload, only for a plan
+	planWait, planAt    int             // the plan's retry
+	weak                bool            // rules were loaded that do not block the LAN
 	grants              string          // the last ones set
 	guest               map[string]bool // SSIDs with F
 	backup              []simSection
@@ -294,6 +297,14 @@ func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 		s.cleared()
 	}
 	switch {
+	case strings.HasPrefix(cmd, "t=$(nft list tables bridge)"):
+		if s.broken {
+			return nil, errors.New("nft: busy")
+		}
+		if !s.table {
+			return nil, nil
+		}
+		return []byte("table\n" + strings.Join(s.ifs, "\n") + "\n"), nil
 	case strings.Contains(cmd, "random/boot_id"):
 		return []byte(s.stations()), nil
 	case strings.HasPrefix(stdin, "flush set bridge unifi_guest authorized"):
@@ -308,6 +319,9 @@ func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 	case strings.HasPrefix(cmd, "uci show wireless"):
 		return []byte(uci), nil
 	case strings.Contains(cmd, "=== devphy"):
+		if s.noPlan && s.reloads > 0 {
+			return []byte("=== board\n{}\n=== wstatus\n{}\n"), nil
+		}
 		return []byte("=== board\n{}\n=== wstatus\n" + s.status() + "\n=== devphy\nradio0 phy0\nradio1 phy1\n"), nil
 	case strings.Contains(cmd, `echo "=== hostapd"`):
 		return []byte(s.status()), nil
@@ -339,6 +353,7 @@ func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 		_, m, _ := strings.Cut(s.rules, "chain guest_policy_") // the closed rules have none
 		m, _, _ = strings.Cut(m, " ")
 		s.table, s.ifs, s.marker = true, quoted(l), "guest_policy_"+m
+		s.weak = s.weak || m != "" && !strings.Contains(s.rules, "192.168.0.0/16")
 	case cmd == "nft -f -" && strings.Contains(stdin, "guest_ifs"):
 		if !s.table || s.broken {
 			return nil, errors.New("no table")
@@ -461,6 +476,7 @@ func newSim(t *testing.T, seed int64) *simAP {
 // disconnect.
 func (s *simAP) restart() {
 	clear(s.unbound)
+	resetWait()
 	s.run = &guestRuntime{ap: openwrt.NewFuncClient(s.command), session: s.run.session, apply: true}
 }
 
@@ -488,6 +504,31 @@ func (s *simAP) idle(seconds int) {
 		if i%10 == 0 && s.run.due() {
 			s.sync()
 		}
+		if i%10 == 0 {
+			s.retry()
+		}
+	}
+}
+
+// retry plans again after a read without radios, as the main loop does. That
+// timer is on the real clock, so this one follows it here.
+func (s *simAP) retry() {
+	if enterpriseWait == 0 {
+		s.planWait = 0
+		return
+	}
+	if s.planWait == 0 {
+		s.planWait = int(enterpriseWaitMin / time.Second)
+		s.planAt = s.t + s.planWait
+	}
+	if s.t < s.planAt && !enterpriseNext.IsZero() {
+		return
+	}
+	enterpriseNext = time.Time{}
+	s.planWait = min(2*s.planWait, int(enterpriseWaitMax/time.Second))
+	s.planAt = s.t + s.planWait
+	if checkEnterprise(openwrt.NewFuncClient(s.command), s.path) {
+		s.sync()
 	}
 }
 
@@ -653,6 +694,9 @@ func testGuestNoRadios(t *testing.T, byHand bool) {
 	s.noRadios = true
 	s.sync()
 	same("empty read")
+	if s.run.failing {
+		t.Error("the names are not followed while the plan waits")
+	}
 	for range 30 {
 		s.idle(20)
 		same("while waiting")
@@ -686,15 +730,108 @@ func TestGuestNoRadiosAtStart(t *testing.T) {
 		s.noRadios, s.open = true, 0
 		s.restart()
 		s.sync()
+		if want := now().Add(guestRetry); !s.run.nextLook.Equal(want) {
+			t.Errorf("reboot %v: the next try is at %v, want %v", reboot, s.run.nextLook, want)
+		}
 		s.idle(100)
 		if s.table == reboot || !slices.Equal(s.ifs, ifs) || !reboot && s.open > 0 {
 			t.Errorf("reboot %v: rules on %v, open for %d s", reboot, s.ifs, s.open)
 		}
 		s.noRadios, s.open = false, 0
-		s.idle(120) // no plan
+		s.idle(120)
 		if !slices.Equal(s.ifs, []string{"phy0-ap0"}) || s.open > int(guestRetry/time.Second)+2 || !reboot && s.open > 0 {
 			t.Errorf("reboot %v: The radios are back: Rules on %v, open for %d s", reboot, s.ifs, s.open)
 		}
+	}
+}
+
+// An open guest WLAN becomes an ordinary one with a password while the AP
+// reports no radios. The open one is on the air until the plan has run, so it
+// keeps the guest rules until then, not only until the radios are back.
+func TestGuestNoRadiosOrdinary(t *testing.T) {
+	for _, empty := range []int{5, 60, 600} {
+		for _, confirmed := range []bool{false, true} {
+			s := newSim(t, 1)
+			s.guest["F1"] = true
+			s.wlans = []simWLAN{simOn("F1", 0), simOn("O2", 1)}
+			open := strings.ReplaceAll(s.config(), "aaa.1.wpa=0\n", "")
+			os.WriteFile(s.path, []byte(open), 0o600)
+			s.sync()
+			s.idle(100)
+			s.noRadios = true
+			os.WriteFile(s.path, []byte(strings.NewReplacer("aaa.1.is_guest=true", "aaa.1.is_guest=false\naaa.1.wpa=2\naaa.1.wpa.key.1.mgmt=WPA-PSK\naaa.1.wpa.psk=password-one", "wireless.1.security=none\n", "").Replace(open)), 0o600)
+			s.guest["F1"] = false
+			s.sync()
+			if confirmed { // the controller sends the settings once more
+				s.run.sync()
+			}
+			exposed := 0
+			for i := range empty + 700 {
+				s.noRadios = i < empty
+				if s.step(); i%2 == 0 {
+					s.run.tick()
+				}
+				if i%10 == 0 {
+					s.retry()
+				}
+				for _, b := range s.radios["radio0"].air {
+					if b.ssid == "F1" && s.find(b.sec).opt["encryption"] == "none" && !(s.table && slices.Contains(s.ifs, b.name)) {
+						exposed++
+					}
+				}
+			}
+			if exposed > 0 {
+				t.Errorf("empty for %d s, confirmed %v: the open WLAN has no rules for %d s", empty, confirmed, exposed)
+			}
+			if e := s.find("unifi_radio0_1").opt["encryption"]; e == "none" || s.wrong() != nil || len(s.ifs) > 0 {
+				t.Errorf("empty for %d s, confirmed %v: in the end %s, wrong %v, rules on %v", empty, confirmed, e, s.wrong(), s.ifs)
+			}
+		}
+	}
+}
+
+// The read after an apply shows no radios: The plan is tried again.
+func TestGuestNoRadiosAfterApply(t *testing.T) {
+	s := newSim(t, 1)
+	s.noPlan = true
+	s.send(simOn("G1", 0))
+	if s.reloads == 0 || !waitingForRadios {
+		t.Errorf("%d reloads, waiting %v", s.reloads, waitingForRadios)
+	}
+}
+
+// Radios that are all switched off are a good read.
+func TestGuestRadiosOff(t *testing.T) {
+	s := newSim(t, 1)
+	s.find("radio0").opt["disabled"], s.find("radio1").opt["disabled"] = "1", "1"
+	if err := s.run.readRadios(); err != nil {
+		t.Error(err)
+	}
+}
+
+// netifd restarts between the two reads of a sync. Without rules yet, the names
+// come from UCI.
+func TestGuestNoRadiosForeseen(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	s.run.loaded, s.run.guests, s.noRadios = false, nil, true
+	cfg, _, err := s.run.config()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ifs, _, err := s.run.names(cfg); err != nil || !slices.Equal(ifs, []string{"phy0-ap0"}) {
+		t.Errorf("%v, %v", ifs, err)
+	}
+}
+
+// In log-only mode nothing is tried again while the plan waits.
+func TestGuestNoRadiosLogOnly(t *testing.T) {
+	s := newSim(t, 1)
+	waitForRadios()
+	s.run.apply = false
+	if s.run.synced(); s.run.failing {
+		t.Error("a retry is due")
 	}
 }
 
