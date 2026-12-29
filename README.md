@@ -426,8 +426,9 @@ Contributors:
   flaws fixed in 0.5.2 (GHSA-crjg-cg6v-j653), and reviewed and tested the
   fixes. Found the bridge loops in the mesh watcher, tested the fix on
   hardware, and found a held port being moved to the wrong bridge.
-  Reviewed WPA-Enterprise and wrote regression tests for it. Tested on
-  Linksys MX8500.
+  Reviewed WPA-Enterprise and wrote regression tests for it. Found and
+  fixed every WLAN being switched off after a read of the AP that showed
+  no radios. Tested on Linksys MX8500.
 - [@bi119aTe5hXk](https://github.com/bi119aTe5hXk): Built WPA2 private
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Built

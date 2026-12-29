@@ -91,7 +91,8 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
      next look, up to 10 seconds: Its schedule gives it the name of an
      ordinary WLAN, or an ordinary WLAN's schedule moves it to a new one.
    - A schedule or a change by hand renames a guest interface while the AP
-     reports no radios: That WLAN has no rules until the radios are back.
+     reports no radios: That WLAN has no rules until the radios are back,
+     and after a restart of the daemon until the plan that follows.
    - The controller makes an ordinary WLAN a guest WLAN while the AP reports no
      radios: It has no guest rules until the radios are back.
    - An interface name that could not be worked out has no rules for a second
