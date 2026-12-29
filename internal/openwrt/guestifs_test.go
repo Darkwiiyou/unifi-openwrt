@@ -203,7 +203,7 @@ func (u *unreadable) Run(cmd string) ([]byte, error) {
 // When the AP cannot be asked for its addresses the guests are cut off.
 func TestSetGuestReadFails(t *testing.T) {
 	u := &unreadable{}
-	err := setGuest(u, []string{"phy0-ap1"}, translate.Guest{})
+	_, err := setGuest(u, []string{"phy0-ap1"}, translate.Guest{})
 	if err == nil || !strings.Contains(err.Error(), "guests are cut off") || !strings.Contains(u.rules, "iifname @guest_ifs drop") || !strings.Contains(u.rules, `"phy0-ap1"`) {
 		t.Errorf("%v\n%s", err, u.rules)
 	}

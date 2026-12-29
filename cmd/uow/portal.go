@@ -360,7 +360,8 @@ type guestAP interface {
 	SetGuestIfs(ifs []string, forget bool) error
 	GuestBridge() bool
 	CloseGuest([]string) error
-	SetGuest([]string, translate.Guest) error
+	SetGuest([]string, translate.Guest) (cleared bool, err error)
+	KickGuests(bss map[string]string) (int, error)
 	GuestGateway([]string) error
 	GuestStations() (map[string]openwrt.GuestStation, []string, error)
 	SetGuestGrants(map[string]openwrt.GuestGrant) error
@@ -377,15 +378,20 @@ type guestRuntime struct {
 	policy         translate.Guest   // the settings of the rules
 	loaded         bool              // the AP has the rules of policy
 	sections, phys map[string]string // of the radios (translate.GuestVAPs, openwrt.WifiState)
-	failing        bool              // the last sync failed
-	nextLook       time.Time         // for changed names, or to sync again
-	known          []translate.VAP   // guest WLANs, see wifi
-	settleBy       time.Time         // see reloading
-	undoBy         time.Time         // see reloading
-	unsettled      time.Time         // since when netifd lags behind UCI, zero = it does not
-	waiting        bool              // guest WLANs are kept off until the rules load
-	nextDue        time.Time         // see due
-	keptOff        []string          // their sections, for the log
+	cleared        bool              // the bindings were cleared, and the rules do not let guests in again yet
+
+	onAir     map[string]translate.VAP    // the guest WLAN of each interface at the last reading
+	starting  []translate.VAP             // guest WLANs that are on and had no interface name then
+	rejoin    map[translate.VAP]time.Time // guest WLANs to disconnect once, and until when
+	failing   bool                        // the last sync failed
+	nextLook  time.Time                   // for changed names, or to sync again
+	known     []translate.VAP             // guest WLANs, see wifi
+	settleBy  time.Time                   // see reloading
+	undoBy    time.Time                   // see reloading
+	unsettled time.Time                   // since when netifd lags behind UCI, zero = it does not
+	waiting   bool                        // guest WLANs are kept off until the rules load
+	nextDue   time.Time                   // see due
+	keptOff   []string                    // their sections, for the log
 
 	gatewayRetry  time.Time       // zero = the guests' gateway is known
 	gatewayWait   time.Duration   // until the next look for it

@@ -1146,8 +1146,9 @@ port list.
 ## Guest WLANs and the guest portal
 
 Code: `internal/translate/guest.go`, `internal/openwrt/guest.go`,
-`internal/openwrt/guestifs.go`, `internal/device/portal.go`,
-`cmd/uow/guest.go`, `cmd/uow/portal.go`.
+`internal/openwrt/guest_arp.go`, `internal/openwrt/guestifs.go`,
+`internal/openwrt/guestkick.go`, `internal/device/portal.go`,
+`cmd/uow/guest.go`, `cmd/uow/guest_binding.go`, `cmd/uow/portal.go`.
 
 ### Isolation
 
@@ -1202,8 +1203,8 @@ server. A reply without an address (DHCPINFORM) binds nothing.
 Behind a DHCP relay a client sends its first renewal straight to the server.
 If that server is outside the subnet the request is dropped. The client then
 asks by broadcast late in its lease (after 7/8 of it by default), the relay
-answers and the binding is renewed. With a lease of more than 8 days the
-binding ends before that, and the guest is cut off until then.
+answers and the binding is renewed. With a lease of more than about 4.5 days
+the binding ends before that, and the guest is cut off until then.
 The AP drops DHCP server replies that a guest sends, so its guests cannot
 serve DHCP to the guests of another AP either. A client request and
 matching ACK establish the MAC and IPv4 pair. The ACK must start its
@@ -1212,19 +1213,19 @@ options with the DHCP message type.
 A binding ends after 24 hours in which nothing renewed it. An IPv4 packet with
 the bound MAC and address starts the 24 hours again, unless it is a DHCP
 request: There the server's ACK does. ARP alone does not. At the latest a
-binding ends 7 days after the last matching ACK, whatever the guest sends.
-Only an ACK starts the 7 days again. The rules keep two sets for this,
-`guest_leases` (24 hours) and `guest_lease_caps` (7 days), and a binding
+binding ends 4 days after the last matching ACK, whatever the guest sends.
+Only an ACK starts the 4 days again. The rules keep two sets for this,
+`guest_leases` (24 hours) and `guest_lease_caps` (4 days), and a binding
 counts only while it is in both.
 
 The server's lease time plays no part, as the rules cannot read it reliably.
 An active binding can outlive the original lease: A guest that keeps sending
-can keep an address after its lease has ended, up to 7 days after the last
+can keep an address after its lease has ended, up to 4 days after the last
 ACK, even if the server has given the address to another client by then. It
 can never use an address that no server gave it.
 
 A release does not end a binding either. A guest can take an address, release
-it and keep the binding for up to 7 days by sending from it. Meanwhile it can
+it and keep the binding for up to 4 days by sending from it. Meanwhile it can
 answer ARP requests for that address from the gateway, the AP and the servers
 named below, so their traffic for a later holder of the address can reach the
 guest instead. The later holder can be an ordinary LAN client, as the guests
@@ -1232,28 +1233,70 @@ share the address pool with the LAN. With the earlier fixed limit this window
 was 24 hours.
 
 The other way round, a guest that is silent for 24 hours, or that gets no ACK
-for 7 days, loses access until its next DHCP exchange, even if its lease still
+for 4 days, loses access until its next DHCP exchange, even if its lease still
 runs. A client that renews at half the lease meets the second limit with
-leases of more than 14 days.
+leases of more than 8 days.
 
 Each set holds 4096 bindings. A guest can fill them: It can collect many
 addresses with one MAC address by request and release, or keep changing its
 MAC address. New guests then get a lease but no access until entries expire.
-Entries in the cap set stay for 7 days, also after that guest has left.
-Existing bindings still renew. A restart of the AP or any change of the guest
-rules clears both sets.
+Entries in the cap set stay for 4 days, also after that guest has left.
+Existing bindings still renew. A restart of the AP clears both sets, as do
+the changes below.
 
-A DHCP server that has answered a guest stays known for 7 days after its last
+A DHCP server that has answered a guest stays known for 4 days after its last
 ACK, as long as the binding can last. The guest needs its MAC address to renew.
 
-An identical sync retains bindings, also when only the names of the guest
-interfaces differ. When a guest interface was there without rules, the
-bindings, their caps, the learned servers and the VLAN hosts are emptied: Its
-guests could have put something in them. A policy change, an AP reboot or roaming
-to this AP requires a new DHCP exchange. Bindings are local to each AP, and
-many clients do not repeat DHCP when they roam within one SSID. Such a
-guest has no access on the new AP until it does. Static IPv4 guests on this
-bridge cannot use this path.
+A sync retains bindings when only the restricted ranges, the pre-allowed
+ranges or the names of the guest interfaces changed. No rule that learns or
+checks a binding reads these ranges. Any other change of the rules clears the
+bindings, their caps, the learned servers and the VLAN hosts: The gateway's
+address, MAC address or port, the subnet, the AP's addresses, the VLAN
+bridges, the portal, or the rules of another version. The list of DNS servers
+and the portal host count too, as no guest may hold the address of a server.
+They are also cleared when a guest interface was there without rules: Its
+guests could have put something in them.
+
+A client that stays associated keeps using its lease and would have no access
+until it renews it. After the sets were cleared, or the first rules loaded,
+the daemon disconnects the stations of the guest WLANs on `br-lan` once
+(`del_client`, reason 3, no ban), so that they rejoin and ask for a lease.
+While the gateway is not known it waits, as there is no DHCP either. It checks
+the SSID in hostapd first, so an ordinary WLAN that has the name of a guest
+interface is left alone. A failure is logged and not tried again. A guest WLAN
+that is on but has no interface name yet has its turn when netifd reports one.
+After 2 minutes, or when it is off or gone, that is dropped.
+
+The daemon forgets the portal login of a disconnected guest. On hardware the
+controller sent it again when the guest rejoined: The AP reports the guest in
+`sta_table` with `authorized` false, and `authorize-guest` brings the login
+back. If a controller does not send it, the guest logs in again.
+
+While the AP knows the gateway's MAC address, guest frames from that address
+are dropped, so an ordinary frame cannot move the gateway to a guest port in
+the bridge's table. A table that closes the guest network because the AP's
+settings could not be read has no such rule.
+
+Known limits:
+
+- The bridge learns from a frame to `01:80:c2:00:00:0e` (LLDP) before any
+  rule sees it. With such frames a guest that uses the gateway's MAC address
+  can still move the gateway to its own port (seen on kernel 6.12, the other
+  `01:80:c2:00:00:0x` addresses were stopped). If the rules are loaded at such
+  a moment the guests on `br-lan` are cut off until the gateway is found
+  again, which can be up to 10 minutes after the frames stop, and are then
+  disconnected once.
+- Two restricted or pre-allowed ranges of which one lies inside the other
+  (`192.168.0.0/16` and `192.168.5.0/24`) are refused by nft. The guest
+  network then stays closed until the list is changed.
+- With a lease of more than 8 days a client that renews at half time loses
+  access 4 days after its last ACK until it renews. The daemon does not
+  disconnect it then.
+
+An AP reboot or roaming to this AP requires a new DHCP exchange. Bindings are
+local to each AP, and many clients do not repeat DHCP when they roam within
+one SSID. Such a guest has no access on the new AP until it does. Static IPv4
+guests on this bridge cannot use this path.
 
 Shared-LAN guest ARP is limited to the AP, the gateway, the LAN's DNS
 servers as the AP knows them, the portal host and the DHCP servers that
@@ -1285,7 +1328,7 @@ private sender address, it opens port 53 of that address behind the router
 to the guests of this AP, until an hour after the last use. The router must
 block what guests may not reach.
 
-A changed ruleset starts without the learned hosts. DNS to a private server
+When the bindings are cleared the learned hosts are too. DNS to a private server
 on the guest VLAN then fails until the router's next ARP. In a test it came
 back by itself after about 30 seconds.
 

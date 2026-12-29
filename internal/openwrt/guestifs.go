@@ -191,6 +191,25 @@ func (w *WifiState) GuestIfnames(guests []translate.VAP, phys map[string]string)
 	return uniq(live), uniq(foreseen), settled
 }
 
+// GuestBSS returns the guest WLAN (SSID and Device only) of each interface that
+// one has now, as netifd reports it, and those that are on in UCI and have no
+// interface name yet (starting). Unlike GuestIfnames it leaves out an interface
+// that still has an ordinary WLAN's SSID.
+func (w *WifiState) GuestBSS(guests []translate.VAP) (bss map[string]translate.VAP, starting []translate.VAP) {
+	bss = map[string]translate.VAP{}
+	for _, up := range w.up {
+		if up.name != "" && slices.ContainsFunc(guests, func(g translate.VAP) bool { return g.SSID == up.ssid && g.Device == up.device }) {
+			bss[up.name] = translate.VAP{SSID: up.ssid, Device: up.device}
+		}
+	}
+	for _, sec := range w.order {
+		if g := w.guest(guests, sec); g != nil && w.on(sec) && w.up[sec].name == "" {
+			starting = append(starting, translate.VAP{SSID: g.SSID, Device: g.Device})
+		}
+	}
+	return bss, starting
+}
+
 // after is the state with ops in UCI and nothing on the air.
 func (w *WifiState) after(ops []translate.Op) *WifiState {
 	next := &WifiState{uci: maps.Clone(w.uci), order: slices.Clone(w.order)}

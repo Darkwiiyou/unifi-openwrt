@@ -116,8 +116,8 @@ func guestRuleset(ifnames []string, g translate.Guest, dns []string, lan guestLA
 	if g.Portal && !slices.Contains(dns, g.PortalHost) {
 		servers = append(servers, g.PortalHost)
 	}
-	ifs := nftElements(strings.Join(q, ", "))
-	rs := fmt.Sprintf(`table bridge unifi_guest
+	render := func(ifs, restricted, pre string) string {
+		return fmt.Sprintf(`table bridge unifi_guest
 delete table bridge unifi_guest
 table bridge unifi_guest {
 	set guest_ifs { type ifname;%[1]s }
@@ -151,12 +151,13 @@ table bridge unifi_guest {
 		oifname @guest_ifs jump guest_out
 	}
 	chain input_hook { type filter hook input priority 0; policy accept;
-		iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 accept
+%[9]s		iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 accept
 		iifname @guest_ifs jump guest_in
 	}
 }
-`, ifs, nftElements(restricted), nftElements(pre), nftElements(dnsl), redirect, lan.arpRules(servers), portalAllow, portalTail)
-	return lan.retainLeases(rs, ifs), nil
+`, nftElements(ifs), nftElements(restricted), nftElements(pre), nftElements(dnsl), redirect, lan.arpRules(servers), portalAllow, portalTail, gatewayDrop(lan.gatewayMAC))
+	}
+	return lan.retainLeases(render(strings.Join(q, ", "), restricted, pre), render("", "", "")), nil
 }
 
 // GuestDNSPort is where the AP's guest DNS forwarder listens. It is not
@@ -171,7 +172,9 @@ nft list table ip unifi_guest_nat >/dev/null 2>&1 && nft delete table ip unifi_g
 // the guest DNS forwarder. Runtime only: call again after an AP reboot.
 // ErrGuestGateway means that the rules are in place and still closed for
 // guests on br-lan, ErrGuestPortalVLAN the same for guests on VLAN bridges.
-func (cl *Client) SetGuest(ifnames []string, g translate.Guest) error {
+// cleared: The rules start without the bindings there were, or are the first
+// ones. Guests that are associated then need KickGuests.
+func (cl *Client) SetGuest(ifnames []string, g translate.Guest) (cleared bool, err error) {
 	return setGuest(cl, ifnames, g)
 }
 
@@ -199,16 +202,16 @@ func readGuestLAN(cl guestRunner, ifnames []string) (guestLAN, []string, error) 
 	return lan, dns, nil
 }
 
-func setGuest(cl guestRunner, ifnames []string, g translate.Guest) error {
+func setGuest(cl guestRunner, ifnames []string, g translate.Guest) (cleared bool, err error) {
 	if len(ifnames) == 0 {
 		_, err := cl.Run(`nft list table bridge unifi_guest >/dev/null 2>&1 && nft delete table bridge unifi_guest; ` + guestDNSStop + "\n" + portalStop)
-		return err
+		return false, err
 	}
 	// the LAN's DNS servers and gateway as the AP learnt them; the bridge
 	// MAC and address (for the DNS redirect)
 	lan, dns, err := readGuestLAN(cl, ifnames)
 	if err != nil {
-		return closeAfter(cl, ifnames, err)
+		return false, closeAfter(cl, ifnames, "", err)
 	}
 	// forwarder: DNS only (no dhcp-range = no DHCP), on the AP's address,
 	// side port, upstream = the LAN's DNS
@@ -233,12 +236,13 @@ NAT
 		err = loadGuestRules(cl, "set -e\n"+fwd, rs)
 	}
 	if err == nil {
+		cleared = strings.Contains(rs, "\ndelete table bridge unifi_guest\n")
 		if g.Portal && lan.tagged {
-			return errors.Join(lan.pending(), ErrGuestPortalVLAN)
+			return cleared, errors.Join(lan.pending(), ErrGuestPortalVLAN)
 		}
-		return lan.pending()
+		return cleared, lan.pending()
 	}
-	return closeAfter(cl, ifnames, err)
+	return false, closeAfter(cl, ifnames, lan.gatewayMAC, err)
 }
 
 // ErrGuestOpen: Neither the guest rules nor the closed ones could be loaded.
@@ -253,19 +257,20 @@ func (cl *Client) GuestBridge() bool {
 
 // closeAfter cuts the guests off because err kept their settings from being
 // applied. The guest WLAN is on the air all the same: Without rules its
-// clients would be ordinary clients of the LAN.
-func closeAfter(cl guestRunner, ifnames []string, err error) error {
-	if cerr := closeGuest(cl, ifnames); cerr != nil {
+// clients would be ordinary clients of the LAN. gatewayMAC is empty when it is
+// not known.
+func closeAfter(cl guestRunner, ifnames []string, gatewayMAC string, err error) error {
+	if cerr := closeGuest(cl, ifnames, gatewayMAC); cerr != nil {
 		return fmt.Errorf("%v; %w: %v", err, ErrGuestOpen, cerr)
 	}
 	return fmt.Errorf("%v: guests are cut off until the guest settings can be applied", err)
 }
 
 // CloseGuest cuts the guest interfaces off (guestClosed).
-func (cl *Client) CloseGuest(ifnames []string) error { return closeGuest(cl, ifnames) }
+func (cl *Client) CloseGuest(ifnames []string) error { return closeGuest(cl, ifnames, "") }
 
-func closeGuest(cl guestRunner, ifnames []string) error {
-	rs, err := guestClosed(ifnames)
+func closeGuest(cl guestRunner, ifnames []string, gatewayMAC string) error {
+	rs, err := guestClosed(ifnames, gatewayMAC)
 	if err != nil {
 		return err
 	}
@@ -287,7 +292,7 @@ func loadGuestRules(cl guestRunner, pre, rs string) error {
 // guestClosed is the ruleset for guest interfaces whose settings could not
 // be applied: Nothing of theirs is forwarded or reaches the AP. The sets the
 // rest of the daemon adds to are kept, empty.
-func guestClosed(ifnames []string) (string, error) {
+func guestClosed(ifnames []string, gatewayMAC string) (string, error) {
 	q := make([]string, len(ifnames))
 	for i, n := range ifnames {
 		if !ifnameOK.MatchString(n) {
@@ -298,18 +303,20 @@ func guestClosed(ifnames []string) (string, error) {
 	return fmt.Sprintf(`table bridge unifi_guest
 delete table bridge unifi_guest
 table bridge unifi_guest {
-	set guest_ifs { type ifname; elements = { %s }; }
+	set guest_ifs { type ifname; elements = { %[1]s }; }
 	set authorized { type ifname . ether_addr . ipv4_addr; flags timeout; }
+	chain guest_arp_pre { type filter hook prerouting priority -310; policy accept;
+%[2]s	}
 	chain forward_hook { type filter hook forward priority 0; policy accept;
 		iifname @guest_ifs drop
 		oifname @guest_ifs drop
 	}
 	chain input_hook { type filter hook input priority 0; policy accept;
-		iifname @guest_ifs ether type 0x888e accept
+%[2]s		iifname @guest_ifs ether type 0x888e accept
 		iifname @guest_ifs drop
 	}
 }
-`, strings.Join(q, ", ")), nil
+`, strings.Join(q, ", "), gatewayDrop(gatewayMAC)), nil
 }
 
 func guestNAT() string {

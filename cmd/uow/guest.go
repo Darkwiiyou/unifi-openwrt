@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"errors"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -20,6 +21,8 @@ import (
 // guestSoon while netifd has not caught up with UCI, for guestWatch at most.
 // guestRetry: The wait after a failure. guestSettle: How long after a reload
 // names in the rules are kept. guestUndo: An apply can be rolled back so long.
+// guestRejoin: How long after a clearing a guest WLAN can still get its
+// interface name and have its guests disconnected.
 const (
 	guestEvery  = 10 * time.Second
 	guestSoon   = 2 * time.Second
@@ -27,6 +30,7 @@ const (
 	guestRetry  = 30 * time.Second
 	guestSettle = 30 * time.Second
 	guestUndo   = 6 * time.Minute
+	guestRejoin = 2 * time.Minute
 )
 
 // guestProbe is no interface. While guest WLANs are kept off it is in the
@@ -109,7 +113,9 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 	}
 	var live, foreseen []string
 	settled := true
+	r.onAir, r.starting = nil, nil
 	if st != nil {
+		r.onAir, r.starting = st.GuestBSS(vaps)
 		live, foreseen, settled = st.GuestIfnames(vaps, r.phys)
 	}
 	ifs = union(live, foreseen)
@@ -138,12 +144,53 @@ func (r *guestRuntime) every() time.Duration {
 // load installs the rules. On an error SetGuest has tried to cut ifs off.
 // When that failed too, the AP has what it had before.
 func (r *guestRuntime) load(ifs []string, g translate.Guest) error {
-	err := r.ap.SetGuest(ifs, g)
+	cleared, err := r.ap.SetGuest(ifs, g)
+	r.cleared = r.cleared || cleared
 	r.loaded = err == nil || errors.Is(err, openwrt.ErrGuestGateway) || errors.Is(err, openwrt.ErrGuestPortalVLAN)
 	if r.loaded || len(ifs) > 0 && !errors.Is(err, openwrt.ErrGuestOpen) {
 		r.guests, r.policy = ifs, g
 	}
+	// Without the gateway no guest gets a lease yet. The load that finds it
+	// clears the table again.
+	if r.cleared && r.loaded && !errors.Is(err, openwrt.ErrGuestGateway) {
+		r.cleared, r.rejoin = false, map[translate.VAP]time.Time{}
+		for _, v := range r.starting {
+			r.rejoin[v] = now().Add(guestRejoin)
+		}
+		for _, v := range r.onAir {
+			r.rejoin[v] = now().Add(guestRejoin)
+		}
+	}
+	r.disconnect()
 	return err
+}
+
+// disconnect makes the guests rejoin once, after their DHCP bindings were
+// cleared. They keep using their lease and would have no access until they
+// renew it. A guest WLAN without an interface name has its turn when it gets
+// one. It is forgotten after guestRejoin, or when it is off or gone.
+func (r *guestRuntime) disconnect() {
+	if r.cleared || !r.loaded {
+		return // the next load that works starts over
+	}
+	bss := map[string]string{}
+	for i, v := range r.onAir {
+		if now().Before(r.rejoin[v]) {
+			bss[i] = v.SSID
+		}
+	}
+	maps.DeleteFunc(r.rejoin, func(v translate.VAP, end time.Time) bool {
+		return !now().Before(end) || !slices.Contains(r.starting, v) || slices.Contains(slices.Collect(maps.Values(r.onAir)), v)
+	})
+	if len(bss) == 0 {
+		return
+	}
+	n, err := r.ap.KickGuests(bss)
+	if err != nil {
+		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again, not all could be: %v", n, err)
+	} else if n > 0 {
+		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again", n)
+	}
 }
 
 // before loads the rules ahead of an apply of p: For the guest interfaces
@@ -171,6 +218,7 @@ func (r *guestRuntime) before(p *translate.Result) (kept bool) {
 	if st == nil {
 		return false
 	}
+	r.onAir, r.starting = st.GuestBSS(vaps)
 	live, foreseen, _ := st.GuestIfnames(vaps, r.phys)
 	ifs := union(r.guests, union(live, union(foreseen, st.GuestIfnamesAfter(p.Ops, vaps, r.phys))))
 	if len(ifs) == 0 || r.current(g) && slices.Equal(ifs, r.guests) {
@@ -250,7 +298,9 @@ func (r *guestRuntime) track() (changed bool) {
 	if err != nil {
 		return false // the names in force stay
 	}
-	return r.rename(ifs, g, fresh)
+	changed = r.rename(ifs, g, fresh)
+	r.disconnect()
+	return changed
 }
 
 func (r *guestRuntime) rename(ifs []string, g translate.Guest, fresh bool) bool {
@@ -265,6 +315,7 @@ func (r *guestRuntime) rename(ifs []string, g translate.Guest, fresh bool) bool 
 				return true
 			}
 			// the learned sets are empty: load adds the known servers again
+			r.cleared = true
 		} else {
 			r.failed(true, "GUEST FAILED: %v", err)
 		}

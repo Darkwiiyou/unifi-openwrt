@@ -50,6 +50,9 @@ type fakeGuestAP struct {
 	noDevice      bool     // the radio's wifi-device is not known
 	calls         []string // changes of the rules, see guest_test.go
 	reads         int      // of the names
+	clears        bool     // SetGuest clears the bindings
+	kicks         []string // the last change of the rules and the interfaces, by KickGuests
+	kickErr       error
 }
 
 func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
@@ -59,10 +62,14 @@ func (a *fakeGuestAP) Collect() (*openwrt.Snapshot, error) {
 	}
 	return &openwrt.Snapshot{Radios: []openwrt.Radio{{Section: section, Phy: "phy0", VAPs: []openwrt.Radio{{SSID: "Guests", Iface: "phy0-ap0"}}}}}, a.collectErr
 }
-func (a *fakeGuestAP) SetGuest(ifs []string, _ translate.Guest) error {
+func (a *fakeGuestAP) SetGuest(ifs []string, _ translate.Guest) (bool, error) {
 	a.rules++
 	a.calls = append(a.calls, "load "+strings.Join(ifs, " "))
-	return cmp.Or(a.setErr, a.guestErr)
+	return a.clears, cmp.Or(a.setErr, a.guestErr)
+}
+func (a *fakeGuestAP) KickGuests(bss map[string]string) (int, error) {
+	a.kicks = append(a.kicks, fmt.Sprint(a.calls[len(a.calls)-1], ": ", bss))
+	return len(bss), a.kickErr
 }
 func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; return a.grantErr }
 

@@ -145,7 +145,7 @@ func TestGuestLeaseCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	const set = " { typeof @th,288,48 . @th,192,32; flags dynamic,timeout; timeout "
-	for _, want := range []string{"\tset guest_leases" + set + "24h; size 4096; }\n", "\tset guest_lease_caps" + set + "7d; size 4096; }\n"} {
+	for _, want := range []string{"\tset guest_leases" + set + "24h; size 4096; }\n", "\tset guest_lease_caps" + set + "4d; size 4096; }\n"} {
 		if strings.Count(rs, want) != 1 {
 			t.Errorf("missing %q", want)
 		}
@@ -294,7 +294,7 @@ func TestGuestDHCPServer(t *testing.T) {
 		}
 	}
 	const asked = "oifname . @th,288,48 . @th,96,32 @dhcp_requests "
-	if !strings.Contains(dhcp, "@th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 "+asked+"update @guest_lease_caps { @th,288,48 . @th,192,32 } update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 7d }") ||
+	if !strings.Contains(dhcp, "@th,64,24 0x020106 @th,1952,56 0x63825363350105 @th,192,32 != 0 "+asked+"update @guest_lease_caps { @th,288,48 . @th,192,32 } update @guest_leases { @th,288,48 . @th,192,32 } update @guest_servers { @nh,96,32 timeout 4d }") ||
 		strings.Count(dhcp, asked) != 2 || strings.Count(dhcp, "accept") != 1 || !strings.Contains(dhcp, asked+"accept") {
 		t.Errorf("a DHCP reply is not tied to a request:\n%s", dhcp)
 	}
@@ -462,7 +462,7 @@ func TestSetGuestGateway(t *testing.T) {
 		"spoofed": {strings.Replace(nativeGuestLAN, "020000000001 3 0", "020000000001 4 0", 1), ErrGuestGateway},
 	} {
 		f := &fakeRunner{lan: tc.lan}
-		if err := setGuest(f, guestAP2, translate.Guest{}); err != tc.want {
+		if _, err := setGuest(f, guestAP2, translate.Guest{}); err != tc.want {
 			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 		if open := strings.Contains(f.rules, "@guest_leases "); open != (tc.want == nil) || f.rules == "" {
@@ -488,7 +488,7 @@ func TestGuestServersOnce(t *testing.T) {
 func TestGuestTwoSubnets(t *testing.T) {
 	out := strings.Replace(nativeGuestLAN, "ip 192.0.2.2\nnet 192.0.2.2/24\nnet 198.51.100.2/24\n", "ip 198.51.100.2\nnet 198.51.100.2/24\nnet 192.0.2.2/24\n", 1)
 	f := &fakeRunner{lan: out}
-	if err := setGuest(f, guestAP2, translate.Guest{}); err != nil {
+	if _, err := setGuest(f, guestAP2, translate.Guest{}); err != nil {
 		t.Fatal(err)
 	}
 	for chain, want := range map[string]string{
@@ -528,7 +528,7 @@ func TestGuestSubnetChoice(t *testing.T) {
 func TestGuestVLANDNS(t *testing.T) {
 	f := &fakeRunner{lan: nativeGuestLAN}
 	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}}
-	if err := setGuest(f, []string{"phy0-ap2", "phy0-ap3"}, g); err != nil {
+	if _, err := setGuest(f, []string{"phy0-ap2", "phy0-ap3"}, g); err != nil {
 		t.Fatal(err)
 	}
 	if pre := chainOf(t, f.rules, "prerouting_hook"); strings.Count(pre, "\n") != 1 || !strings.Contains(pre, `iifname @guest_ifs meta ibrname "br-lan" meta l4proto { tcp, udp } th dport 53 meta mark set 0x40000000`) {
@@ -565,7 +565,7 @@ func TestGuestPortalVLAN(t *testing.T) {
 		{noGateway, []string{"phy0-ap2", "phy0-ap3"}, true, true},
 	} {
 		f := &fakeRunner{lan: tc.lan}
-		err := setGuest(f, tc.ifs, g)
+		_, err := setGuest(f, tc.ifs, g)
 		if errors.Is(err, ErrGuestGateway) != tc.gateway || errors.Is(err, ErrGuestPortalVLAN) != tc.portal || (err != nil) != (tc.gateway || tc.portal) {
 			t.Errorf("%v: %v", tc.ifs, err)
 		}
@@ -583,7 +583,7 @@ func TestGuestPortalVLAN(t *testing.T) {
 	}
 	// Without the portal the VLAN bridge is open again
 	f := &fakeRunner{lan: nativeGuestLAN}
-	if err := setGuest(f, []string{"phy0-ap3"}, translate.Guest{}); err != nil || !strings.Contains(chainOf(t, f.rules, "guest_source"), `meta ibrname "br-uow77" return`) {
+	if _, err := setGuest(f, []string{"phy0-ap3"}, translate.Guest{}); err != nil || !strings.Contains(chainOf(t, f.rules, "guest_source"), `meta ibrname "br-uow77" return`) {
 		t.Errorf("guest VLAN without a portal: %v\n%s", err, f.rules)
 	}
 }

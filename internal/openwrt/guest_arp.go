@@ -26,7 +26,7 @@ var ErrGuestPortalVLAN = errors.New("The guest portal is not supported on a gues
 // guestLeaseCap after the last DHCP ACK.
 const (
 	guestLeaseIdle = "24h"
-	guestLeaseCap  = "7d"
+	guestLeaseCap  = "4d"
 )
 
 // Only the native LAN shares the management gateway. Under bridge VLAN
@@ -167,6 +167,19 @@ func (lan guestLAN) gatewayKnown() bool {
 	return lan.gatewayMAC != "" && lan.gateway != "" && lan.uplink != "" && lan.subnet.IsValid()
 }
 
+// gatewayDrop is a rule against guests that send from the gateway's MAC. The
+// bridge learns the port of an ordinary frame after prerouting, so there it
+// cannot move the gateway to a guest port, which hides the uplink and makes
+// the next sync clear all bindings. It does not depend on the uplink, as it is
+// needed most when the gateway is on a guest port already. A frame to
+// 01:80:c2:00:00:0e is learned before any hook and can still move it.
+func gatewayDrop(mac string) string {
+	if mac == "" {
+		return ""
+	}
+	return fmt.Sprintf("\t\tiifname @guest_ifs meta ibrname \"br-lan\" ether saddr %s drop\n", mac)
+}
+
 // ipHex writes an IPv4 address as the number that a raw nft match takes.
 func ipHex(s string) string {
 	a, _ := netip.ParseAddr(s)
@@ -182,13 +195,16 @@ func (lan guestLAN) pending() error {
 	return nil
 }
 
-// Keep DHCP bindings across an identical sync. A changed gateway, bridge or
-// policy replaces the entire table, as on first install. The interfaces (ifs
-// as they stand in rules) do not count: A binding names none, and a Wi-Fi
-// reload can rename them. But when one was there without rules, its guests
-// could have put something in the learned sets.
-func (lan guestLAN) retainLeases(rules, ifs string) string {
-	marker := fmt.Sprintf("guest_policy_%x", sha256.Sum256([]byte(strings.Replace(rules, ifs, "", 1))))
+// Keep what was learned while the rules it depends on stay the same. A changed
+// gateway, bridge, server or rule replaces the entire table, as on first
+// install. base is rules without the parts that do not count: The interfaces,
+// as a binding names none and a Wi-Fi reload can rename them, and the
+// restricted and pre-allowed ranges, as no rule that learns or checks a binding
+// reads them. The servers count: No guest may hold the address of one. When a
+// guest interface was there without rules, its guests could have put something
+// in the learned sets.
+func (lan guestLAN) retainLeases(rules, base string) string {
+	marker := fmt.Sprintf("guest_policy_%x", sha256.Sum256([]byte(base)))
 	if marker == lan.marker && !lan.uncovered {
 		var reset strings.Builder
 		reset.WriteString("flush table bridge unifi_guest\n")
@@ -224,6 +240,7 @@ func (lan guestLAN) arpRules(servers []string) string {
 		fmt.Fprintf(&src, "\t\tmeta ibrname %q return\n", br)
 		fmt.Fprintf(&dst, "\t\tmeta obrname %q return\n", br)
 	}
+	pre.WriteString(gatewayDrop(lan.gatewayMAC))
 	if lan.gatewayKnown() {
 		// The gateway and the AP are never servers in the rules below. They
 		// have rules of their own, bound to their MAC.

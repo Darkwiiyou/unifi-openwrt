@@ -118,7 +118,7 @@ func TestGuestHostileSettings(t *testing.T) {
 
 // When the guest settings cannot be applied the guests are cut off.
 func TestGuestClosed(t *testing.T) {
-	rs, err := guestClosed([]string{"phy0-ap2", "phy1-ap2"})
+	rs, err := guestClosed([]string{"phy0-ap2", "phy1-ap2"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,10 +128,10 @@ func TestGuestClosed(t *testing.T) {
 		}
 	}
 	// both directions of forwarding and the way to the AP itself
-	if strings.Count(rs, "iifname @guest_ifs drop") != 2 || strings.Contains(rs, "jump") || strings.Count(rs, "accept;") != 2 {
+	if strings.Count(rs, "iifname @guest_ifs drop") != 2 || strings.Contains(rs, "jump") || strings.Count(rs, "accept;") != 3 {
 		t.Errorf("the closed ruleset lets something through:\n%s", rs)
 	}
-	if _, err := guestClosed([]string{"x; flush ruleset"}); err == nil {
+	if _, err := guestClosed([]string{"x; flush ruleset"}, ""); err == nil {
 		t.Error("a bad interface name was taken")
 	}
 }
