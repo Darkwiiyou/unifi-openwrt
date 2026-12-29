@@ -1,11 +1,11 @@
 # Internals
 
 How unifi-openwrt works, for contributors. Everything here was worked out against
-UniFi Network 10.6 and UAP firmware 6.8.2; other versions may differ.
+UniFi Network 10.6 and UAP firmware 6.8.2. Other versions may differ.
 
 - [Security model](#security-model)
 - [Protocol: Inform, adoption, keys](#protocol-inform-adoption-keys)
-- [Config translation: System_cfg to UCI](#config-translation-systemcfg-to-uci)
+- [Config translation: System_cfg to UCI](#config-translation-system_cfg-to-uci)
 - [Stats in the inform](#stats-in-the-inform)
 - [UniFi AP "satisfaction" / WiFi Experience score: How it is computed](#unifi-ap-satisfaction--wifi-experience-score-how-it-is-computed)
 - [Models and capability profiles](#models-and-capability-profiles)
@@ -14,6 +14,7 @@ UniFi Network 10.6 and UAP firmware 6.8.2; other versions may differ.
 - [VLANs](#vlans)
 - [Guest WLANs and the guest portal](#guest-wlans-and-the-guest-portal)
 - [RF scan and 802.11k neighbour list](#rf-scan-and-80211k-neighbour-list)
+- [802.11r: Fast roaming with UniFi APs](#80211r-fast-roaming-with-unifi-aps)
 
 ## Security model
 
@@ -70,7 +71,7 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
    directory `/etc/unifi-openwrt` (mode 700).
 5. Secrets (keys, passphrases, password hashes) travel on stdin and are
    stored mode 600. They are never part of a command line, and a log line
-   shows `<secret>` in their place, nothing worked out from them.
+   shows `<secret>` or `<hidden>` in their place, nothing worked out from them.
 6. When a security setting cannot be applied as the controller asked, the
    WLAN or the feature stays off. It is never opened with weaker settings.
    A guest WLAN whose rules cannot be built or loaded is cut off: Its
@@ -107,13 +108,13 @@ How unifi-openwrt talks to a UniFi controller as a UniFi AP. Code:
 SSH adoption, syslog). Sources: The open-unifi `docs/PROTOCOL*.md`, unifi-emu
 `docs/PROTOCOL.md`, and what UniFi Network 10.6 did on the wire. Class names
 like `gliBtHTTrWRd` are obfuscated names in the controller's
-`lib/internal/internal-dependencies.jar` (Network 10.6.109); they change
+`lib/internal/internal-dependencies.jar` (Network 10.6.109). They change
 between releases.
 
 ### Inform packet
 
 The device POSTs a binary frame to `http://<controller>:8080/inform` every
-few seconds; the controller answers with a frame of the same format.
+few seconds. The controller answers with a frame of the same format.
 
 ```
 off size field
@@ -137,7 +138,7 @@ off size field
   (`0x0001` or `0x0009`) with a fresh IV and the same key.
 - Plain-text informs are rejected; bodies over 10 MB too.
 - HTTP 404 to a pending device is normal: Keep informing.
-- `inform_url` must have an IP literal as host; the controller answers
+- `inform_url` must have an IP literal as host. The controller answers
   `invalid inform_ip` to a host name.
 
 `internal/inform/interop_test.go` checks the codec against open-unifi's
@@ -148,23 +149,23 @@ controller-side decoder and unifi-emu's device-side decoder (set
 
 JSON, one object. Sent on every inform, pending or adopted:
 
-| field | value |
+| Field | Value |
 |---|---|
-| `mac` | the AP's MAC, lowercase, colon hex |
+| `mac` | The AP's MAC, lowercase, colon hex |
 | `serial` | MAC in upper hex without colons |
-| `model`, `model_display`, `version` | from the chosen model (default `U7PG2`, `UniFi AP-AC-Pro`, `6.8.2.15592`) |
-| `ip`, `hostname`, `netmask`, `gateway_ip` | the AP's |
-| `inform_url`, `inform_ip` | the controller URL and its address (looked up when the URL carries a name: IPv4 first, IPv6 when the name has no IPv4 address). A link-local IPv6 address is reported without its interface: The controller answers HTTP 400 to `fe80::1%br-lan` |
-| `uptime`, `time` | seconds since boot, Unix seconds |
-| `cfgversion` | `"0"` while pending, then the controller's; a mismatch makes the controller re-provision |
+| `model`, `model_display`, `version` | From the chosen model (default `U7PG2`, `UniFi AP-AC-Pro`, `6.8.2.15592`) |
+| `ip`, `hostname`, `netmask`, `gateway_ip` | The AP's |
+| `inform_url`, `inform_ip` | The controller URL and its address (looked up when the URL carries a name: IPv4 first, IPv6 when the name has no IPv4 address). A link-local IPv6 address is reported without its interface: The controller answers HTTP 400 to `fe80::1%br-lan` |
+| `uptime`, `time` | Seconds since boot, Unix seconds |
+| `cfgversion` | `"0"` while pending, then the controller's. A mismatch makes the controller re-provision |
 | `default`, `_default_key` | `true` until adopted |
 | `state` | 1 pending, 4 adopted (not read by the controller) |
-| `fw_caps` | `3` (nothing) while pending; the model profile's value once adopted. Send it as an unsigned 32-bit number |
-| `sshd_port` | where the controller SSHes to adopt (see below) |
+| `fw_caps` | `3` (nothing), or the model profile's value with `-profile-caps`, pending or adopted. Send it as an unsigned 32-bit number |
+| `sshd_port` | Where the controller SSHes to adopt (see below) |
 | `inform_min_interval` | `1`: The device supports live updates (see [Live updates](#live-updates)) |
 
 Do not send `udapi_caps` without `udapi_version` (the controller then drops all
-capabilities); a U7PG2 sends neither. Send no `_type` for a normal inform.
+capabilities). A U7PG2 sends neither. Send no `_type` for a normal inform.
 
 Once adopted the inform also carries `radio_table`, `vap_table` (with
 `sta_table` per VAP), `if_table`, `port_table`, `sys_stats`, `system-stats`,
@@ -175,19 +176,19 @@ these fields with sample values. See [Stats in the inform](#stats-in-the-inform)
 
 ### Adoption
 
-Network 10.6 uses two paths; handle both.
+Network 10.6 uses two paths. Handle both.
 
 1. **SSH.** After the user clicks Adopt, the controller SSHes to the
    device's `ip` at `sshd_port` (read from the inform), logs in as `ubnt`
    and runs `syswrapper.sh set-adopt http://<controller>:8080/inform <authkey>`.
    Its SSH client offers only RSA host-key algorithms (`rsa-sha2-512`,
    `rsa-sha2-256`, `ssh-rsa`). unifi-openwrt runs a minimal SSH responder
-   (`internal/device/sshadopt.go`, default port 2222) that accepts this one
-   command and nothing else. If the login fails the device lands in
+   (`internal/device/sshadopt.go`, default port 2222) that accepts `set-adopt`
+   and `set-inform` and nothing else. If the login fails the device lands in
    "adoption failed" and only Remove helps. The responder accepts
    connections only from the controller: The host of the configured inform
    URL, the host the device informs to now (the controller can move the
-   inform URL at runtime; a host name is looked up), the address in
+   inform URL at runtime, and a host name is looked up), the address in
    `option console` and the AP's own address. Any other source is refused.
 2. **Inform reply.** A `setparam` whose `mgmt_cfg` holds `authkey=` and
    `use_aes_gcm=true`. Accept a new key from `mgmt_cfg` only while still on
@@ -210,7 +211,7 @@ Network 10.6 uses two paths; handle both.
 
 After the key: A `setparam` with `mgmt_cfg` (cfgversion, LED, STUN and
 management URLs) and then the full `system_cfg` (several KB of
-`section.N.key=value` lines; it contains WLAN passphrases, so it is stored
+`section.N.key=value` lines, with WLAN passphrases in them, so it is stored
 mode 600 and never logged). The device echoes the new `cfgversion` and the
 controller shows it as connected.
 
@@ -283,7 +284,7 @@ each time, so a DHCP lease that comes late or changes is followed.
   From `mgmt_cfg` the daemon takes `cfgversion`, `authkey` (only while on the
   factory key), `use_aes_gcm`, `led_enabled` and `inform_url` ("Override
   inform host": The controller repeats the setparam until the device reports
-  that address). The AP looks an inform host name up itself; while the name
+  that address). The AP looks an inform host name up itself. While the name
   does not resolve there (OpenWrt's dnsmasq drops answers with private
   addresses), `inform_ip`, the POST and the reachability check after an
   apply use the controller address learned when the URL moved to that name:
@@ -302,7 +303,7 @@ each time, so a DHCP lease that comes late or changes is followed.
     packs logs and settings into a `tar.gz` and posts it to `upload_url` as
     a multipart form (`file`), with `Authorization: Bearer <token>` and the
     server's key pinned, expecting 204. The bundle is for Ubiquiti's
-    support; for a report to this project there is `uow -dump`.
+    support. For a report to this project there is `uow -dump`.
   - `build-ssh-session` (`uuid`, `stun`, `turn`, `username`, `password`,
     `ttl`), `ssh-sdp-answer`, `close-ssh-session`: The debug terminal. A
     UniFi AP offers a WebRTC data channel through the given STUN/TURN
@@ -324,7 +325,7 @@ version: At most 100 entries, a new one written at once and logged
 handled `system_cfg` section single keys are not tracked.
 
 **`upgrade` is never applied.** Ubiquiti firmware would brick an OpenWrt
-device. The daemon downloads nothing; it reports the requested version and
+device. The daemon downloads nothing. It reports the requested version and
 resets its uptime (a faked reboot, as unifi-emu does), so the controller
 does not loop on the upgrade.
 
@@ -357,23 +358,23 @@ logd's `log_ip` / `log_port` instead.
 
 The controller provisions a UniFi AP with `system_cfg`: Flat
 `section.N.key=value` lines (several KB). `internal/translate` turns it into
-OpenWrt UCI changes; `internal/openwrt` applies them and runs the parts that
+OpenWrt UCI changes. `internal/openwrt` applies them and runs the parts that
 are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
 
 ### How a change is applied
 
 1. **Plan.** `translate.Plan(system_cfg, current UCI, features)` returns a
    list of UCI operations plus notes (clamps, skipped sections). Secrets
-   (passphrases, password hashes) are compared by hash and never printed.
-2. **Log-only by default.** Without `-apply` (UCI `option apply '0'`) the
-   daemon only logs the plan.
+   (passphrases, 802.11r keys) are never printed.
+2. **Log-only without `-apply`** (UCI `option apply '0'`): The daemon only
+   logs the plan. The packaged config has `apply '1'`.
 3. **Apply with rollback.** Operations go to `uci batch` on stdin (never in
    a command line), then `uci commit` and a reload of the touched service
-   (`wifi reload`, network reload detached — followed by `wifi reload` once
-   `netifd` settles when `vlan_filtering` or `network.lan.device` changes so
-   AP interfaces re-attach to rebuilt bridges such as `br-lan` / `br-lan.1` —
-   and system reload). Before that the daemon backs up the touched packages
-   and starts an on-AP timer that restores them after 5 minutes unless
+   (`wifi reload`, system reload, and a detached network reload). When
+   `vlan_filtering` or `network.lan.device` changes, `wifi reload` runs after
+   `netifd` settles, so AP interfaces re-attach to rebuilt bridges such as
+   `br-lan` / `br-lan.1`. Before the commit the daemon backs up the touched
+   packages and starts an on-AP timer that restores them after 5 minutes unless
    confirmed. The timer's script and the confirmation marker are in
    `/var/run/unifi-openwrt` (mode 700), like every file the daemon writes
    and then runs or trusts: In `/tmp` any local user could put a file of the
@@ -392,7 +393,7 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    answer for must be an AP on a channel in `iw dev`, unless another AP BSS on
    the same radio is in `ACS`/`HT_SCAN`/`COUNTRY_UPDATE` or `DFS` (sibling
    BSSes are marked still starting so the retry loop rides out a 60 s CAC and
-   judges them once on the air; if only DFS-waiting siblings remain when the
+   judges them once on the air. If only DFS-waiting siblings remain when the
    tries run out on a 10-minute weather-radar channel, DFS alone is accepted). A
    daemon on the AP must still get a TCP connection to the controller's
    inform port (the radios say nothing about the wired side: A controller
@@ -442,33 +443,33 @@ most twice in a row.
 `openwrt.Client.Features` checks the AP's hostapd for what it can do:
 802.11r (`hostapd -v11r`), and 802.11k/v from the binary's config keys
 (`rrm_neighbor_report`, `bss_transition`; `-v11k` / `-v11v` are not real
-probes). OpenWrt's `wpad-basic-*` lacks 802.11k/v; install the full `wpad-*`.
+probes). OpenWrt's `wpad-basic-*` lacks 802.11k/v. Install the full `wpad-*`.
 A requested feature the AP lacks is left off and noted ("clamped").
 
 ### Mapping
 
 | system_cfg | OpenWrt |
 |---|---|
-| `radio.N.channel`, `ieee_mode` (`11nght20`, `11naht40`, `11acvht80`, ...), `txpower_mode` (`auto`/`high`/`medium`/`low`/`custom`), `txpower` (`auto` or dBm, used only with `custom` or when no mode is sent), `countrycode` | `wifi-device` `channel`, `htmode`, `txpower` (deleted for `auto`/`high` = the country's maximum; `medium` = maximum - 6 dB, `low` = maximum - 12 dB, never below the radio's minimum or 1; Ubiquiti does not publish its exact values, so these are an approximation within the range genuine APs use; with an unknown maximum the radio stays at maximum and a note is logged), `country`. With `channel` `auto` on 2.4 GHz the `wifi-device` also gets `channels` `1 6 11`, as a UniFi AP chooses (hostapd left alone also takes 12 and 13 where the country allows them); a channel from the controller removes the list. Each reported radio maps to its own `wifi-device` (from `ubus call network.wireless status`), so two radios of one band (5 GHz low and high) stay apart; without that status a band maps to its first `wifi-device`. Never by phy number (phys can renumber after a reboot) |
+| `radio.N.channel`, `ieee_mode` (`11nght20`, `11naht40`, `11acvht80`, ...), `txpower_mode` (`auto`/`high`/`medium`/`low`/`custom`), `txpower` (`auto` or dBm, used only with `custom` or when no mode is sent), `countrycode` | `wifi-device` `channel`, `htmode`, `txpower` (deleted for `auto`/`high` = the country's maximum; `medium` = maximum - 6 dB, `low` = maximum - 12 dB, never below the radio's minimum or 1. Ubiquiti does not publish its exact values, so these are an approximation within the range genuine APs use. With an unknown maximum the radio stays at maximum and a note is logged), `country`. With `channel` `auto` on 2.4 GHz the `wifi-device` also gets `channels` `1 6 11`, as a UniFi AP chooses (hostapd left alone also takes 12 and 13 where the country allows them). A channel from the controller removes the list. Each reported radio maps to its own `wifi-device` (from `ubus call network.wireless status`), so two radios of one band (5 GHz low and high) stay apart. Without that status a band maps to its first `wifi-device`. Never by phy number (phys can renumber after a reboot) |
 | `radio.outdoor=enabled` | `country3 0x4f` + `ieee80211d 1` (the Country IE environment byte; channel rules stay the country's) |
-| `wireless.N` + `aaa.N` (one per radio x WLAN) | a `wifi-iface` per radio: `ssid`, `hidden`, `isolate` (`l2_isolation`), `uapsd`, `dtim_period`, `disabled`, `network`. Matched to an existing interface by SSID and radio, else created as `unifi_<radio>_<N>` |
+| `wireless.N` + `aaa.N` (one per radio x WLAN) | A `wifi-iface` per radio: `ssid`, `hidden`, `isolate` (`l2_isolation`), `uapsd`, `dtim_period`, `disabled`, `network`. Matched to an existing interface by SSID and radio, else created as `unifi_<radio>_<N>` |
 | `aaa.N.wpa`, `wpa.key.N.mgmt`, `wpa3.support`, `wpa3.transition`, `pmf.*` | `encryption` (`psk2+ccmp`, `sae`, `sae-mixed`, ...), `ieee80211w`, `key`. A WPA2/WPA3 WLAN arrives as `mgmt=SAE` plus `wpa3.transition=enabled` |
-| key management | `hostapd_bss_options wpa_key_mgmt=SAE WPA-PSK` (+ `FT-SAE FT-PSK` with 802.11r). OpenWrt adds `WPA-PSK-SHA256` whenever PMF is optional; a UAP does not, and some older Apple clients skip a BSS that offers it. The shell Wi-Fi scripts (OpenWrt up to 24.10) cut such an entry at every space, and hostapd then refuses the radio's config: There an entry of more than one word is not written, and OpenWrt's own list stays |
+| Key management | `hostapd_bss_options wpa_key_mgmt=SAE WPA-PSK` (+ `FT-SAE FT-PSK` with 802.11r). OpenWrt adds `WPA-PSK-SHA256` whenever PMF is optional. A UAP does not, and some older Apple clients skip a BSS that offers it. The shell Wi-Fi scripts (OpenWrt up to 24.10) cut such an entry at every space, and hostapd then refuses the radio's config: There an entry of more than one word is not written, and OpenWrt's own list stays |
 | `aaa.N.ft.status`, `11k.status`, `bss_transition` | `ieee80211r`, `ieee80211k`, `bss_transition` (if the probe allows). `11k.status` follows the WLAN's `rrm_enabled`, which the controller's UI does not offer: `-force-11k` (UCI `force_11k`) sets `ieee80211k 1` on every WLAN anyway |
-| `macacl.N.*` (keyed by VAP devname) | `macfilter allow/deny` + `maclist`; no filter = options deleted (OpenWrt rejects `macfilter disable`). A plan with nothing but MAC filter changes is applied in the running hostapd (`deny_acl`/`accept_acl`, and the `/var/run/hostapd-<if>.maclist` file) without a Wi-Fi reload: only clients the change denies are disconnected, and blocked clients stay on the deny list. A switch to or from allow, a plan with other changes, a missing `hostapd_cli`, or a list that does not read back as wanted reloads as before. After a live change UCI is committed but netifd's memory is not, and netifd restarts a BSS on a reload only if its config differs from what it last loaded. So after every apply that is not live, after a rollback, and once at start, the daemon also brings hostapd's lists in line with UCI the same way (no restart). Otherwise a later reload could leave a BSS running with older lists. |
-| `wireless.N.minrate_data`, `beacon_rate`, `mgmt_rate`, `minrate_cck_rates` | radio `supported_rates` / `basic_rate`, only when every WLAN on the radio raised its minimum (OpenWrt applies rates per radio; per-BSS beacon rates need driver support). A 2.4 GHz radio with a WLAN on the default rates gets `legacy_rates 1`: the controller's default has the 802.11b rates and OpenWrt's leaves them out |
-| `wireless.N.schedule_*` | AP-side cron script `/etc/unifi-openwrt/schedule.sh` that flips the interface; the controller does not toggle scheduled WLANs itself |
-| `stamgr.N.minrssi.*` | radio `rssi_reject_assoc_rssi`; the daemon also kicks clients below the minimum for 30 s. `minrssi.rssi` may arrive as RSSI above noise (value - 95 = dBm) |
+| `macacl.N.*` (keyed by VAP devname) | `macfilter allow/deny` + `maclist`; no filter = options deleted (OpenWrt rejects `macfilter disable`). A plan with nothing but MAC filter changes is applied in the running hostapd (`deny_acl`/`accept_acl`, and the `/var/run/hostapd-<if>.maclist` file) without a Wi-Fi reload: Only clients the change denies are disconnected, and blocked clients stay on the deny list. A switch to or from allow, a plan with other changes, a missing `hostapd_cli`, or a list that does not read back as wanted reloads as before. After a live change UCI is committed but netifd's memory is not, and netifd restarts a BSS on a reload only if its config differs from what it last loaded. So after every apply that is not live, after a rollback, and once at start, the daemon also brings hostapd's lists in line with UCI the same way (no restart). Otherwise a later reload could leave a BSS running with older lists. |
+| `wireless.N.minrate_data`, `beacon_rate`, `mgmt_rate`, `minrate_cck_rates` | Radio `supported_rates` / `basic_rate`, only when every WLAN on the radio raised its minimum (OpenWrt applies rates per radio, and per-BSS beacon rates need driver support). A 2.4 GHz radio with a WLAN on the default rates gets `legacy_rates 1`: The controller's default has the 802.11b rates and OpenWrt's leaves them out |
+| `wireless.N.schedule_*` | AP-side cron script `/etc/unifi-openwrt/schedule.sh` that flips the interface. The controller does not toggle scheduled WLANs itself |
+| `stamgr.N.minrssi.*` | Radio `rssi_reject_assoc_rssi`. The daemon also kicks clients below the minimum for 30 s. `minrssi.rssi` may arrive as RSSI above noise (value - 95 = dBm) |
 | `stamgr.N.loadbalance.*` | `maxassoc` on the radio's UniFi interfaces |
-| `wireless.N.btm_disassoc.*` (Roaming Assistant, sent for 5 GHz VAPs) | no UCI option: a client of that SSID and radio below `threshold` on every reading for 30 s gets an 802.11v BSS transition request from the daemon (`bss_transition_request`: disassociation imminent; candidates: the other APs of the SSID in the interface's 802.11k neighbour list, never this AP's own BSSes (the list holds its other band), abridged; with none left, no list and not abridged, so the client scans and picks the best AP itself), again at most once a minute while it stays below. Only clients that announced BSS transition (extended capabilities bit 19). Never a disconnect: no disassociation timer (hostapd disassociates when one runs out); minimum RSSI stays the hard limit. `threshold` may arrive as RSSI above noise (value - 95 = dBm) |
-| `bandsteering.*` | usteer in local mode (`prefer_5g`, `equal`), stopped when off |
-| `qos.vap.N.*` (user-group rate limits, kbps) | per-client tc HTB shaping on the VAP (download) and an IFB (upload); nftables policing if tc is missing |
-| `aaa.N.is_guest`, `ebtables`, `iptables`, `ipset`, `redirector` | nftables bridge table for guest isolation, guest DNS forwarder, portal redirect. See [Guest WLANs](#guest-wlans-and-the-guest-portal) |
-| `vlan.N`, `bridge.N` | per-VLAN bridge on the cable port. See [VLANs](#vlans) |
-| `mesh.*`, the `vwire` VAP | mesh-uplink watcher. See [Mesh](#mesh-wireless-uplink) |
-| `system.timezone`, `ntpclient.N.server` | `system.@system[0].timezone`, `system.ntp.server`. The daemon also compares the AP's clock with the controller's once a minute (`server_time_in_utc` in every reply). More than 30 s apart: It restarts `sysntpd`, and if the clock is still off two minutes later it sets the controller's time. Reason: On an AP with a DHCP address, OpenWrt can start the jailed `ntpd` before the lease arrives; the jail keeps the empty `resolv.conf` of that moment, so `ntpd` never resolves its servers and the clock stays wrong after every boot |
+| `wireless.N.btm_disassoc.*` (Roaming Assistant, sent for 5 GHz VAPs) | No UCI option: A client of that SSID and radio below `threshold` on every reading for 30 s gets an 802.11v BSS transition request from the daemon (`bss_transition_request`: Disassociation imminent. Candidates: The other APs of the SSID in the interface's 802.11k neighbour list, never this AP's own BSSes (the list holds its other band), abridged; with none left, no list and not abridged, so the client scans and picks the best AP itself), again at most once a minute while it stays below. Only clients that announced BSS transition (extended capabilities bit 19). Never a disconnect: No disassociation timer (hostapd disassociates when one runs out). Minimum RSSI stays the hard limit. `threshold` may arrive as RSSI above noise (value - 95 = dBm) |
+| `bandsteering.*` | Usteer in local mode (`prefer_5g`, `equal`), stopped when off |
+| `qos.vap.N.*` (user-group rate limits, kbps) | Per-client tc HTB shaping on the VAP (download) and an IFB (upload); nftables policing if tc is missing |
+| `aaa.N.is_guest`, `ebtables`, `iptables`, `ipset`, `redirector` | Nftables bridge table for guest isolation, guest DNS forwarder, portal redirect. See [Guest WLANs](#guest-wlans-and-the-guest-portal) |
+| `vlan.N`, `bridge.N` | Per-VLAN bridge on the cable port. See [VLANs](#vlans) |
+| `mesh.*`, the `vwire` VAP | Mesh-uplink watcher. See [Mesh](#mesh-wireless-uplink) |
+| `system.timezone`, `ntpclient.N.server` | `system.@system[0].timezone`, `system.ntp.server`. The daemon also compares the AP's clock with the controller's once a minute (`server_time_in_utc` in every reply). More than 30 s apart: It restarts `sysntpd`, and if the clock is still off two minutes later it sets the controller's time. Reason: On an AP with a DHCP address, OpenWrt can start the jailed `ntpd` before the lease arrives. The jail keeps the empty `resolv.conf` of that moment, so `ntpd` never resolves its servers and the clock stays wrong after every boot |
 | `netconf`, `dhcpc`, `route`, `resolv` (management IP) | `network.lan` `proto dhcp` or `static` (`ipaddr`, `netmask`, `gateway`, `dns`). An explicit `proto none` leaves the LAN unnumbered so a separate management interface can own the default route. A static address other than the one the daemon reaches the AP on is refused |
-| `users.N` (site Device SSH Authentication, sha512-crypt) | extra uid-0 logins in `/etc/passwd` / `/etc/shadow`; only accounts listed in `/etc/unifi-openwrt/users` are touched, never root or system accounts |
+| `users.N` (site Device SSH Authentication, sha512-crypt) | Extra uid-0 logins in `/etc/passwd` / `/etc/shadow`. Only accounts listed in `/etc/unifi-openwrt/users` are touched, never root or system accounts |
 | `syslog.remote.*` | Plain: `logd` with `log_ip` / `log_port` / `log_proto`; encrypted: The daemon forwards itself ([Encrypted remote syslog](#encrypted-remote-syslog)) |
 | `snmp.*` (`version`, `community`, `user.N`) | `/etc/unifi-openwrt/snmpd.conf` (mode 600) and an snmpd procd instance while it exists. OpenWrt's own `snmpd` service is stopped and disabled then, because it would hold port 161 with its default config. OpenWrt's `snmpd` package is `snmpd-nossl`, so SNMPv3 auth/priv is not available |
 | `ledbar.*` | LED colour and brightness ([Status LED](#status-led)) |
@@ -485,7 +486,7 @@ right before the first adoption).
   hostapd_cli: A 90 s `del_client` ban, refreshed.
 - **Reconnect** (`kick-sta`): `del_client` with ban time 0.
 - **Disable device**: The controller sends a config without WLANs and LED
-  off; the translator disables the AP interfaces.
+  off. The translator disables the AP interfaces.
 
 ## Stats in the inform
 
@@ -500,7 +501,7 @@ then `info`, `assoclist`, `txpowerlist` and hostapd's `get_clients` per
 interface, `iw survey dump`, antenna masks, `/sys/class/net/*/statistics`,
 `/proc/net/arp`, `/proc/stat`.
 One reading takes about 0.2 s on a dual-core ARM AP. Interfaces are
-discovered each time (phy numbers can change after a reboot); the daemon's
+discovered each time (phy numbers can change after a reboot). The daemon's
 own scan interface `uowscan*` is skipped.
 
 While netifd sets a radio up, `network.wireless status` lists the radio's
@@ -512,12 +513,13 @@ no frequency and so taken for 2.4 GHz, and the names the daemon reports
 (`wifi0`, `wifi1`) moved for that moment. A plan made then put the
 controller's 5 GHz settings on the 2.4 GHz device and switched the 5 GHz
 WLANs off. Seen on a Linksys E4200 v2 at every boot on a cable with the
-wireless uplink still in its config: The watcher removes the uplink and
-reloads the Wi-Fi as the daemon starts.
+wireless uplink still in its config: The watcher removed the uplink and
+reloaded the Wi-Fi as the daemon started. The early script (see
+[The watcher](#the-watcher)) now removes it before the network starts.
 
 ### Radios: `radio_table`
 
-One row per phy, named `wifi0`, `wifi1`, ... (`ng` = 2.4 GHz, `na` = 5 GHz,
+One row per radio (`wifi-device`), named `wifi0`, `wifi1`, ... (`ng` = 2.4 GHz, `na` = 5 GHz,
 `6e` = 6 GHz). Fields: `name`, `radio`, `channel`, `ht`, `tx_power`,
 `min_txpower` / `max_txpower`, `nss`, `radio_caps`, `is_11ac`, `has_dfs`, ...
 from the model profile and the hardware.
@@ -556,7 +558,7 @@ merges those stations by MAC into the parent on the same phy. This keeps
 the WLAN ID and avoids advertising a synthetic VAP for the VLAN.
 
 Clients are only in `vap_table[].sta_table[]` (never top level): `mac`,
-`signal`, `rssi` (signal + 95), `noise`, `tx_rate`, `rx_rate`, `uptime`,
+`signal`, `rssi` (signal - noise), `noise`, `tx_rate`, `rx_rate`, `uptime`,
 `tx_bytes`, `rx_bytes`, `tx_retries`, `ip` (from the ARP table),
 **`chwidth`** (an index: 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz; the larger of the rx and tx widths),
 `satisfaction`, `anomalies`, `authorized` (guests).
@@ -571,9 +573,9 @@ the client; left out until known), from which the UI shows Wi-Fi 4/5 and
 HT, `ng` with); `wifi_tx_attempts` (tx packets + retries),
 `wifi_tx_dropped` (tx failed) and the movement since the previous inform,
 `wifi_tx_attempts_mov`, `tx_retries_mov`, `wifi_tx_dropped_mov` (0 on the
-first reading and when the counters restart): the controller computes the
+first reading and when the counters restart): The controller computes the
 retry percentage from the `_mov` fields; `tx_retry_burst_count` 0;
-`tx_power` (the radio's, in half dB: 34 at 17 dBm). No `ccq`: a UAP's is not
+`tx_power` (the radio's, in half dB: 34 at 17 dBm). No `ccq`: A UAP's is not
 a retry ratio (877 for a client with 912 retries on 985 packets).
 
 The controller hides its own element-adopt and mesh VAPs in its device
@@ -602,7 +604,7 @@ as on an AP without a switch, is a port.
 
 On legacy swconfig boards the collector reads the switch port roles and
 physical indexes from `/etc/board.json` and the live link and MIB data from
-`swconfig`. Only external LAN/WAN jacks are reported; CPU/internal ports
+`swconfig`. Only external LAN/WAN jacks are reported. CPU/internal ports
 are hidden. If board metadata or live port readings are incomplete, the
 original Linux interface collection remains in use. The hardware ARL
 table supplies learned addresses and can identify the gateway's jack.
@@ -649,7 +651,7 @@ uplink port outright and skips both.
 The in-wall models report the jack on the back after their front ports:
 Port 5 on the U6-IW, U6-IW-EA, U6-Enterprise-IW and AP-HD-In Wall (four
 front ports), port 3 on the AC-IW (two), the port counts in the
-controller's model table. The front ports are numbered from 1; an AP with
+controller's model table. The front ports are numbered from 1. An AP with
 more ports than the model numbers the rest after the rear jack (`PoE In +
 Data`). `port_table`, `lldp_table` and the switch-port translation share
 one numbering. With a fixed uplink jack (`-uplink-port`, or a port named
@@ -663,14 +665,14 @@ Every non-uplink br-lan port carries a `mac_table` (`mac`, `age`, `vlan`,
 when the model has the `ACCESS_POINT_SWITCH` feature (`XCfthFC.isSwitch`):
 The in-wall models (U6-IW, U6-Enterprise-IW, AC-IW, ...) do, the AC Pro
 does not. For those it walks each non-uplink port (`lTGxQKc`) and lists the
-MACs as wired clients on that port; a network matches a row by `vlan`
+MACs as wired clients on that port. A network matches a row by `vlan`
 (default 1). The `brforward` FDB carries no VLAN, so each row carries the
 port's native VLAN from `switch.port.<idx>.pvid` when `switch.status=enabled`
 and `switch.vlan.status=enabled`, or `1` otherwise.
 
 On DSA switches, per-port `rx_bytes`/`tx_bytes` are read from
 `/sys/class/net/<port>/statistics/`, which only counts frames that cross the
-CPU port; traffic forwarded directly between switch ports in hardware
+CPU port. Traffic forwarded directly between switch ports in hardware
 (including `bridge-vlan` ports) is only counted in the switch's hardware MIB
 counters (`ethtool -S`).
 
@@ -695,7 +697,7 @@ lldpd 1.0.22 and a UniFi switch: The controller stores the AP's
   free - buffers - cache) / total). Without `system-stats` the CPU and memory
   graphs stay empty.
 - `satisfaction` at the top level, per VAP and in `athstats.satisfaction`:
-  See `docs/satisfaction-formula.md` for how UAP firmware computes it.
+  See [the formula](#a-the-formula) for how UAP firmware computes it.
 - `hash_id` (encrypted syslog), `guest_token` and `guest_kicks` (portal).
 
 ### Live updates
@@ -715,9 +717,9 @@ Static analysis of public files only: Nothing from them was executed.
 
 - The score is computed **on the AP**, in `libubnt.so` (`calc_sta_satisfaction` and friends), and serialized by `mcad`. The controller (Network 10.6.109) only reads, averages and thresholds it.
 - Per client it is the **minimum of a set of 0-100 sub-scores**, not a weighted sum. Each sub-score is averaged over up to 5 samples, the minimum is taken, and the reported `satisfaction` is that value **clamped to 60..100** (or -1).
-- **Signal strength is not an input** in firmware 6.8.2. The wireless inputs are effective TX PHY rate (5 GHz only), TX retry share, TX drop share and TCP latency; the rest are connectivity checks (DHCP/ARP/DNS/ICMP/disconnects).
+- **Signal strength is not an input** in firmware 6.8.2. The wireless inputs are effective TX PHY rate (5 GHz only), TX retry share, TX drop share and TCP latency. The rest are connectivity checks (DHCP/ARP/DNS/ICMP/disconnects).
 - VAP = mean of its clients; radio and AP = client-count-weighted mean of VAPs.
-- `cu_*` come straight from the Wi-Fi driver through a private ioctl; userland only range-checks them.
+- `cu_*` come straight from the Wi-Fi driver through a private ioctl. Userland only range-checks them.
 
 ### Sources analysed
 
@@ -739,7 +741,7 @@ All 16 sub-score slots start at -1 (not computed). A helper (0x26858) records ea
 
 Bit order (from `anomalies_bar_chart_keys`, matches the controller's bit map in `com/ubnt/service/devmgr/fjCmwuxWyFDHeILC`): 1 weak_signal, 2 low_phy_rate, 4 high_tcp_packet_loss, 8 high_tcp_latency, 16 high_wifi_retries, 32 poor_stream_eff, 64 sleepy_client, 128 high_wifi_latency, 256 sta_ip_timeout, 512 sta_arp_timeout, 1024 sta_dns_timeout, 2048 high_dns_latency, 4096 high_icmp_rtt, 8192 high_disconnect_count, 16384 no_dhcp_response, 32768 high_wifi_drops.
 
-Sub-scores actually computed in 6.8.2 (bits 1, 4, 32, 64, 128 are never set; there are exactly 20 calls to the helper and none uses those bits):
+Sub-scores actually computed in 6.8.2 (bits 1, 4, 32, 64, 128 are never set. There are exactly 20 calls to the helper and none uses those bits):
 
 | Bit | Sub-score | Formula |
 |---|---|---|
@@ -790,13 +792,13 @@ Two searches found no Ubiquiti page or community write-up with the formula. The 
 
 - A signal-based estimate does not match: Signal is not an input in 6.8.2, and the reported value never goes below 60. `internal/openwrt/satisfaction.go` implements the PHY-rate and retry sub-scores, the 5-cycle smoothing and the clamp.
 - A faithful version on OpenWrt: Compute the PHY-rate, retry and (optionally) TCP-latency sub-scores as above, take the minimum, average each sub-score over the last 5 cycles, report `satisfaction = clamp(min, 60, 100)`, and send `satisfaction_real` / `satisfaction_now` unclamped. Set `anomalies` bits for sub-scores <= 79.
-- Whether the retry and drop sub-scores apply on a real U7PG2 is open (chip-type gate, see (d)); leaving them at 100 is the safe reading for the other chip types.
+- Whether the retry and drop sub-scores apply on a real U7PG2 is open (chip-type gate, see (d)). Leaving them at 100 is the safe reading for the other chip types.
 
 ### (c) cu_total / cu_self_rx / cu_self_tx / cu_interf
 
-- VERIFIED: Userland does not compute them. `get_athstat` (libubnt 0x2ef74) does `ioctl(sock, 0x89F9, ifreq{radio name, ptr})` into a 104-byte struct; `cu_total`, `cu_self_rx`, `cu_self_tx`, `cu_interf` are at offsets 48/52/56/60, `noise_floor` at 64. mcad writes them to `athstats` unchanged and logs "invalid stat cu_...: %d" if a value is > 100 (mcad 0x34b28-0x34c44).
+- VERIFIED: Userland does not compute them. `get_athstat` (libubnt 0x2ef74) does `ioctl(sock, 0x89F9, ifreq{radio name, ptr})` into a 104-byte struct. `cu_total`, `cu_self_rx`, `cu_self_tx`, `cu_interf` are at offsets 48/52/56/60, `noise_floor` at 64. mcad writes them to `athstats` unchanged and logs "invalid stat cu_...: %d" if a value is > 100 (mcad 0x34b28-0x34c44).
 - VERIFIED: The only userland use is `avail = min(100, 100 + cu_self_rx + cu_self_tx - cu_total)` in the PHY-rate sub-score (libubnt 0x2a198-0x2a1bc).
-- INFERRED (strings in U7PG2 kernel modules only, code not read): The driver derives them from the MAC cycle counters. `ath_hal.ko` has `ar9300_get_mib_cycle_counts_pct` and "BB busy times: Rx_clear=%d%%, rx_frame=%d%%, tx_frame=%d%%"; `umac.ko` has `chanutil_total`, `chanutil_selfrx`, `chanutil_selftx` and "rxclear_pct:%d,rxframe_pct:%d,txframe_pct:%d". Likely mapping: Total = rx_clear %, self_tx = tx_frame %, self_rx = rx_frame %, interf = the remainder. On OpenWrt the equivalents are the survey counters (busy / tx / rx time over active time).
+- INFERRED (strings in U7PG2 kernel modules only, code not read): The driver derives them from the MAC cycle counters. `ath_hal.ko` has `ar9300_get_mib_cycle_counts_pct` and "BB busy times: Rx_clear=%d%%, rx_frame=%d%%, tx_frame=%d%%". `umac.ko` has `chanutil_total`, `chanutil_selfrx`, `chanutil_selftx` and "rxclear_pct:%d,rxframe_pct:%d,txframe_pct:%d". Likely mapping: Total = rx_clear %, self_tx = tx_frame %, self_rx = rx_frame %, interf = the remainder. On OpenWrt the equivalents are the survey counters (busy / tx / rx time over active time).
 
 ### (d) Not determined
 
@@ -804,7 +806,7 @@ Two searches found no Ubiquiti page or community write-up with the formula. The 
 - How often a sample is taken and when the 4-slot history is rotated (the interval behind the "mov" averaging).
 - The exact semantics of the DHCP/ARP/IP flag fields (+1216, +1220, +1244..+1250) and the TCP-stat field names.
 - The `satisfaction_exp` variant (second score block, uses `sat_xretry_metric_ranges`, whose range bounds are zero in the file and presumably set at runtime): Not followed further.
-- Whether earlier 6.x builds (or the 4.x/5.x firmware that introduced the score) used signal, CCQ or other inputs; only 6.8.2 was read. The unused bit names (weak_signal, sleepy_client, poor_stream_eff, high_wifi_latency, high_tcp_packet_loss) suggest older or other-platform versions did.
+- Whether earlier 6.x builds (or the 4.x/5.x firmware that introduced the score) used signal, CCQ or other inputs. Only 6.8.2 was read. The unused bit names (weak_signal, sleepy_client, poor_stream_eff, high_wifi_latency, high_tcp_packet_loss) suggest older or other-platform versions did.
 - The driver-side cu_* arithmetic (kernel modules not disassembled).
 
 ## Models and capability profiles
@@ -827,11 +829,11 @@ python3 -I tools/gen-models.py <path to a unifi-emu checkout>
 
 `gen-models.py` derives the generation from the display name, gives
 codename-only models generation 0 (selectable, never suggested) and applies
-measured corrections (the UAP-AC-Pro has 3x3 radios; the source says 2).
+measured corrections (the UAP-AC-Pro has 3x3 radios, the source says 2).
 
 `uow -models` lists the catalogue. `uow -ap local -suggest` ranks it for the
 AP it runs on: Same set of bands first, then the same Wi-Fi generation, then
-the same stream count; `U7PG2` wins ties because its capability words are
+the same stream count. `U7PG2` wins ties because its capability words are
 measured. 6 GHz radios are band `6e` (frequency above 5925 MHz; UCI band
 `6g`).
 
@@ -865,11 +867,11 @@ The controller decides what to push from capability words in the inform:
 
 With nothing claimed (`fw_caps 3`, no `wifi_caps`) the controller pushes a
 U7PG2 WPA2 only and 40 MHz on 5 GHz. Changing capability words alone does not
-trigger a new provisioning; the next settings change does.
+trigger a new provisioning. The next settings change does.
 
 The only full set of words is the UAP-AC-Pro one
 (`internal/inform/profile.go`, from a real U7PG2 on 6.8.2.15592 as recorded
-by open-unifi). `-profile-caps` (UCI `profile_caps`) claims it; the
+by open-unifi). `-profile-caps` (UCI `profile_caps`) claims it. The
 translator then clamps what the hardware or the AP's hostapd cannot do. For
 any other model, `models.Profile` takes identity, firmware version and radios
 from the catalogue and the capability words from the AC-Pro profile.
@@ -889,7 +891,8 @@ from the catalogue and the capability words from the AC-Pro profile.
 
 Whether a given model is accepted depends on the controller version: Network
 10.4 no longer lists the first-generation UAP-AC (`U7E`) and AC Outdoor
-(`U7O`), for example. Only `U7PG2` on Network 10.6 has been tested.
+(`U7O`), for example. The models and versions tried so far are in the README's
+[Tested devices](../README.md#tested-devices).
 
 ## Status LED
 
@@ -899,12 +902,12 @@ Code: `internal/openwrt/led.go` (states and renderer), `internal/openwrt/actions
 
 | State | LED |
 |---|---|
-| starting, controller not answering yet | flashing white |
-| factory default / waiting for adoption | steady white |
-| busy (upgrading) | alternating white and blue |
-| adopted and running | steady blue |
-| Locate | fast blue flashing (also while the LED is set to off) |
-| LED off | dark |
+| Starting, controller not answering yet | Flashing white |
+| Factory default / waiting for adoption | Steady white |
+| Busy (upgrading) | Alternating white and blue |
+| Adopted and running | Steady blue |
+| Locate | Fast blue flashing (also while the LED is set to off) |
+| LED off | Dark |
 
 ### What the controller sends
 
@@ -958,7 +961,8 @@ not create that VAP: Serving mesh children is not built.
 ### The watcher
 
 The daemon writes `/etc/unifi-openwrt/mesh.conf` (mode 600: SSID,
-passphrase, 5 GHz radio, accepted parents) and `mesh.sh`. procd runs
+passphrase, 5 GHz radio, accepted parents, path of the daemon's binary) and
+`mesh.sh`. procd runs
 `mesh.sh` as its own instance, so it keeps working if the daemon stops.
 
 **The rule: The watcher never puts a cable with link and the wireless uplink
@@ -1171,11 +1175,11 @@ earlier version of this watcher that did not hold the cable:
 
 | Event | What happened |
 |---|---|
-| Port off | Uplink added after 20 s; the AP answered again 29 s after it stopped |
+| Port off | Uplink added after 20 s. The AP answered again 29 s after it stopped |
 | Port on | Uplink removed 4 s after the link came up; 2 s without an answer |
-| Port in an empty VLAN (link, no gateway) | Uplink added after 30 s without the gateway; the AP answered again 46 s after it stopped. Before this rule it stayed off the network for as long as the port was in that VLAN |
+| Port in an empty VLAN (link, no gateway) | Uplink added after 30 s without the gateway. The AP answered again 46 s after it stopped. Before this rule it stayed off the network for as long as the port was in that VLAN |
 | Port back in the LAN | Uplink removed 40 s later, of which about 30 s are the switch's spanning tree before the port forwards |
-| Boot on a cable with the uplink still in the config | Uplink removed as the watcher starts; the plan had 0 changes |
+| Boot on a cable with the uplink still in the config | Uplink removed as the watcher starts. The plan had 0 changes |
 
 Why not the bridge's forwarding table: In that version, with both in the
 bridge, every broadcast of the gateway arrived twice, and the entry kept the port of the
@@ -1185,7 +1189,7 @@ and 131 s in another.
 
 A UniFi parent accepts a 4-address client that is not Ubiquiti firmware.
 On a single-channel driver (ath10k) the AP's own 5 GHz service moves to the
-parent's channel while meshed; 5 GHz clients drop once at the join and once
+parent's channel while meshed. 5 GHz clients drop once at the join and once
 when the cable returns.
 
 ### How the controller learns the wireless uplink
@@ -1223,7 +1227,7 @@ Reported on `mwl8k` (Marvell 88W8366, which has separate station and AP
 firmware): A 4-address client alone on the radio associates and completes
 the WPA handshake, but received frames never reach the interface. With an AP
 interface on the same radio the driver keeps the AP firmware and the link
-passes traffic. A WLAN on 5 GHz next to the uplink gives exactly that; a
+passes traffic. A WLAN on 5 GHz next to the uplink gives exactly that. A
 site with no 5 GHz WLAN on such an AP would have a dead mesh link.
 
 Reported on `ath12k` (TP-Link Archer BE800, OpenWrt snapshot): The uplink
@@ -1236,7 +1240,7 @@ like a limit of the driver's 4-address station mode.
 The device's `mesh_uplink_1` / `mesh_uplink_2` arrive as `mesh.serial1/2`.
 The watcher sets `bssid_whitelist` (wpa_supplicant `bssid_accept`)
 `00:<bytes 2-5 of the parent MAC>:00/00:ff:ff:ff:ff:00` per parent, so the
-AP joins only that parent's BSSIDs; empty = Auto. Built and unit-tested,
+AP joins only that parent's BSSIDs. Empty = Auto. Built and unit-tested,
 **not tested live** (the UniFi offers Mesh Parent only for a meshed AP).
 
 ### Not built
@@ -1291,7 +1295,7 @@ port list.
   ports in one hardware bridge rather than splitting ports across separate
   non-VLAN-filtering bridges. Per-VLAN `network.uowbv<vid>` (`bridge-vlan`)
   sections configure `<uplink>:u*` on VLAN 1, `<uplink>:t` on tagged VLANs,
-  and `<ifname>:u*` / `<ifname>:t` on downlink ports; Wi-Fi VLAN bridges
+  and `<ifname>:u*` / `<ifname>:t` on downlink ports. Wi-Fi VLAN bridges
   (`br-uow<vid>`) attach to `br-lan.<vid>` while wired-only VLANs are
   hardware-switched inside `br-lan`. If `br-lan` already has non-`uow`
   `bridge-vlan` sections or another UCI section uses `br-lan` directly,
@@ -1392,7 +1396,7 @@ re-applied after each sync and reboot, removed when no WLAN is a guest WLAN.
 ### Portal
 
 With the site's guest portal on, unauthorized guests may only reach DHCP,
-DNS and the controller's portal ports (8880, 8843, 8881, 8882); their port 80
+DNS and the controller's portal ports (8880, 8843, 8881, 8882). Their port 80
 is redirected to a small redirector on the AP that sends them to
 `redirector.url?id=<mac>&ap=<ap mac>&t=<unix>&url=<orig>&ssid=<ssid>`.
 
@@ -1407,7 +1411,7 @@ The cookie: The guest context as JSON plus `\n` (`mac`, `ap`, `url`, `ssid`,
 `t`, `expire` in Unix seconds, `kicks`, ...), AES-128-CBC with PKCS#5
 padding, key = IV = the hex-decoded **`guest_token`**, base64url without
 padding. The AP makes up the token (32 upper-case hex digits, kept in its
-state as a secret) and reports it with `guest_kicks` in every inform; the
+state as a secret) and reports it with `guest_kicks` in every inform. The
 controller copies both to the device record. Without the token the login
 can never reach the AP.
 
@@ -1417,7 +1421,7 @@ time as timeout, and redirects to `url`. A forged cookie gets 403.
 
 ## RF scan and 802.11k neighbour list
 
-Code: `internal/openwrt/scan.go`, `internal/openwrt/rrm.go`, `cmd/m2/scan.go`.
+Code: `internal/openwrt/scan.go`, `internal/openwrt/rrm.go`, `cmd/uow/scan.go`.
 
 ### What the controller reads
 
@@ -1427,15 +1431,15 @@ From the decompiled controller (`UQKIrjV`, `DRUVu`, `gliBtHTTrWRd`):
   `center_freq`, `rssi` (signal + 95), `signal`, `security` (`open`, `wep`,
   `wpapsk`, `wpaeap`), `age` (seconds), `band`, `is_unifi`, `serialno`.
   Old rows are dropped. Non-UniFi rows younger than 30 s feed the rogue AP
-  list (`stat/rogueap`); **a non-UniFi row whose ESSID is one of the site's
+  list (`stat/rogueap`). **A non-UniFi row whose ESSID is one of the site's
   WLANs raises a rogue-AP alarm**. `is_unifi` + `serialno` (device MAC)
   mark a sibling. So the daemon leaves out its own BSSIDs and site-SSID rows
   it cannot match to a LAN device. A BSSID belongs to a device when its
   second and third bytes are the device MAC's and of the last three bytes
-  at most one differs, higher by 1-15; the first byte does not count
+  at most one differs, higher by 1-15. The first byte does not count
   (UAP-AC-Pro `48:a1:01:13:27:5c` has `52:a1:01:14:27:5c`, U7 Lite
   `70:e5:f6:47:9c:3a` has `76:e5:f6:47:9c:3b`). The LAN devices are the
-  MACs in the ARP table and the br-lan FDB: the ARP table holds only the
+  MACs in the ARP table and the br-lan FDB: The ARP table holds only the
   hosts the AP talks to itself, so it rarely has the other APs.
 - `radio_table[i].spectrum_table`: `[{channel, width, center_freq,
   utilization, interference}]`, with `spectrum_table_time` = age in
@@ -1454,7 +1458,7 @@ drops BSS entries after about 30 s).
 - `cmd scan` / `spectrum-scan` from the controller scan every radio.
 - A background scan every 15 minutes runs only on radios with no clients and
   no mesh uplink: Going off-channel, even briefly, makes clients leave.
-- A **spare radio** (a phy with no interfaces in UCI) is used first: The
+- A **spare radio** (a phy with no network interface) is used first: The
   daemon adds a listen-only interface `uowscan0` there, with no UCI change
   and no Wi-Fi reload, and the collector hides it from the controller.
   Every Wi-Fi reload of an apply deletes it first: The radio may be about
@@ -1463,7 +1467,7 @@ drops BSS entries after about 30 s).
 - An RF scan on a radio with clients disconnects them, as on a real UAP.
 
 ath10k limits seen: A full-band scan from an AP-mode 5 GHz interface may only
-find the own channel (hence the small steps); the 2.4 GHz radio reported
+find the own channel (hence the small steps). The 2.4 GHz radio reported
 survey data only for channel 1 and the channel in use.
 
 ### 802.11k neighbour list
@@ -1472,7 +1476,8 @@ UniFi has no central steering: Each AP applies what system_cfg says. With a
 WLAN's 802.11k on (`aaa.N.11k.status=enabled` or `-force-11k` -> `ieee80211k 1`), hostapd's
 neighbour list still holds only itself. The daemon adds sibling BSSes from
 its scans (same SSID, matched to a LAN device as above, remembered for an
-hour) and its own BSS of the same SSID on the other band, with
+hour with a spare radio, else until the next scan of that band) and its own
+BSS of the same SSID on the other band, with
 `ubus call hostapd.<if> rrm_nr_set` (own entry from `rrm_nr_get_own` first),
 every 5 minutes and right after each Wi-Fi reload (hostapd forgets the list
 on restart). Element: BSSID, BSSID info `0x08af` (+`0x1000` VHT on 5 GHz),
@@ -1502,10 +1507,10 @@ things differ:
   ```
 
 - **The mobility domain.** UniFi firmware uses the first two bytes of
-  SHA-1("salt" + the SSID padded with zeros to 32 bytes); OpenWrt the start
+  SHA-1("salt" + the SSID padded with zeros to 32 bytes). OpenWrt uses the start
   of MD5(SSID). A client only tries a fast roam inside one domain.
 - **The key.** The controller makes one per WLAN and sends it as
-  `aaa.N.iapp_key`; OpenWrt derives its own from the password.
+  `aaa.N.iapp_key`. OpenWrt derives its own from the password.
 
 The frame difference was found and documented by
 [rrb-unifi](https://github.com/d-malinowski/unifi-openwrt-roaming). The
@@ -1550,7 +1555,7 @@ WLAN's network (`ft_iface`, OpenWrt's default).
 - **Out:** A raw socket on the bridge sees hostapd's frames as they leave.
   The relay sends each again in UniFi's layout, from the bridge's own
   address, to the Ethernet address of the UniFi AP if it knows it (learned
-  from that AP's frames), else to everyone. The originals leave too; UniFi
+  from that AP's frames), else to everyone. The originals leave too. UniFi
   APs drop them.
 - **In:** A frame in UniFi's layout is rebuilt in upstream's, with the two
   BSSIDs as its Ethernet addresses, and written into one end of a veth pair
@@ -1575,7 +1580,7 @@ exists while extra packages are installed: After a firmware upgrade that
 drops them, hostapd cannot start the BSS, and the AP has no Wi-Fi until
 someone repairs it over a cable. Here nothing in `/etc/config` names
 anything the relay makes. Without the daemon or without `kmod-veth` the
-Wi-Fi starts as on any OpenWrt AP; only the key exchange with UniFi APs
+Wi-Fi starts as on any OpenWrt AP. Only the key exchange with UniFi APs
 stops, and the next plan takes the UniFi settings out again.
 
 A loopback interface as `ft_iface` needs no kernel module at all, but
@@ -1620,7 +1625,7 @@ OpenWrt 25.12.6 (TP-Link OnHub) and a UniFi Express 7, WPA2/WPA3 WLAN:
   VLAN bridge (built: One pair per bridge; not tested).
 - Phones.
 
-Switch: `option ft_relay '0'` in `/etc/config/unifi-openwrt`;
+Switch: `option ft_relay '0'` in `/etc/config/unifi-openwrt`.
 `option ft_verbose '1'` logs every relayed frame.
 
 ### WPA2 private pre-shared keys

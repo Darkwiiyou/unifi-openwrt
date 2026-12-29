@@ -20,9 +20,9 @@ it against the Alpine package index before installing it.
 
 apk installs a package only if its arch is listed in the device's `/etc/apk/arch`, so
 there is one package per OpenWrt arch. Find yours with `cat /etc/apk/arch` on the
-device. The packages are small (about 3.5 MB); a single package holding every binary
+device. The packages are small (about 3.5 MB). A single package holding every binary
 would be about 40 MB, too big for most flash. Arches without a matching binary
-(ARMv5/v6, ARM cores without an FPU, mips64, i386) are skipped; use the SDK route for
+(ARMv5/v6, ARM cores without an FPU, mips64, i386) are skipped. Use the SDK route for
 those.
 
 Output: `dist/apk/unifi-openwrt_<version>_<arch>.apk`. The version comes from
@@ -63,8 +63,8 @@ A full hostapd is recommended (802.11k/v, runtime deny list), but the
 package does not require one. Every wpad/hostapd variant, basic or full, provides the
 same virtual names, so a dependency could only name one concrete variant. That would
 choose the TLS library for you and would conflict with the `wpad-basic-*` that images
-ship. If a basic variant is installed, the install script says so. To swap it (Wi-Fi
-restarts, so do this over a cable). Removing the basic package stops the `wpad`
+ship. If a basic variant is installed, the install script says so. To swap it, use
+a cable, as the Wi-Fi restarts. Removing the basic package stops the `wpad`
 service, so enable and start it again after:
 
 ```sh
@@ -90,7 +90,8 @@ Removing the package leaves the Wi-Fi settings the controller applied in
 `/etc/config/wireless` as they are. Forget the device in the UniFi controller too.
 
 If unifi-openwrt was installed earlier with `dist/openwrt/install.sh`, the package
-takes over `/usr/bin/uow` and `/etc/init.d/unifi-openwrt`. apk protects files under
+takes over `/usr/bin/uow`, `/etc/init.d/unifi-openwrt` and
+`/etc/init.d/unifi-openwrt-early`. apk protects files under
 `/etc`, so an existing `/etc/config/unifi-openwrt` that differs from the packaged one is
 kept, and the package's version is saved next to it as `.apk-new`.
 
@@ -123,5 +124,6 @@ Installing over an install.sh setup (apk takes over `/usr/bin/uow` and the init 
 the existing `/etc/config/unifi-openwrt` is kept and the package default lands in
 `unifi-openwrt.apk-new`, the running daemon restarts), `apk del` (service stopped and
 disabled, config and `/etc/unifi-openwrt` kept) and reinstalling (service enabled and
-started again, adoption kept). The other architectures are built the same way but untested.
+started again, adoption kept). The other architectures are built the same way. Installs
+on some of them are in the README's [Tested devices](../README.md#tested-devices).
 The SDK/feed Makefile has not been built yet.
