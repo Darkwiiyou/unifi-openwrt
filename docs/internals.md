@@ -394,10 +394,11 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    BSSes are marked still starting so the retry loop rides out a 60 s CAC and
    judges them once on the air; if only DFS-waiting siblings remain when the
    tries run out on a 10-minute weather-radar channel, DFS alone is accepted). A
-   daemon on the AP must still get a TCP connection to the controller's
-   inform port (the radios say nothing about the wired side: A controller
-   that sets a static AP to DHCP on a network without a DHCP server leaves
-   the radios up and the AP unreachable). IP settings rolled back for that
+   daemon on the AP must reach the inform host on its explicit port or the
+   scheme default (80 for HTTP, 443 for HTTPS). HTTPS also requires a TLS
+   handshake with a valid certificate for the URL host. The check sends no
+   inform and uses the same address lookup as the POST. A failed check
+   triggers rollback even with healthy radios. IP settings rolled back for that
    reason are remembered (`network-refused.txt` in the state directory) and
    left out of later plans, with a note in the log, until the controller
    asks for other IP settings: Without that, every later change would take
@@ -961,6 +962,26 @@ The daemon writes `/etc/unifi-openwrt/mesh.conf` (mode 600: SSID,
 passphrase, 5 GHz radio, accepted parents) and `mesh.sh`. procd runs
 `mesh.sh` as its own instance, so it keeps working if the daemon stops.
 
+The daemon updates join policy after a successful plan or confirmation.
+Disabling mesh in the controller creates `mesh.disabled` and leaves any
+active station in place, also one that is not associated: It stays until a
+cable is the uplink again (the rules below), or until the AP restarts, as the
+early script (below) removes it and nothing adds it again. While disarmed the
+watcher does not ask for the gateway on a cable and takes no port out for a
+join. A missing or empty `mesh.conf` removes the uplink and prevents new joins.
+An incomplete controller update leaves the previous policy in place.
+Reconciliation never commits wireless settings or reloads Wi-Fi. The
+root-only configuration stays in place because a watcher drops the
+station if the file goes missing. When `mesh.sh` changed, the daemon stops
+the running watcher and procd starts the new file, so a watcher from before
+an upgrade does not go on without the marker. The independent cable check
+still takes precedence to prevent bridge loops.
+
+Switching `mesh_uplink` off on the AP is a local choice and not
+controller policy: The init script then starts no watcher, so the daemon
+removes `wireless.unifi_mesh`, `mesh.conf` and the marker on every sync, and
+puts back the ports that a watcher has left out of the bridge.
+
 **The rule: The watcher never puts a cable with link and the wireless uplink
 into the bridge together.** That would loop the network when both lead to it.
 A network reload or a watcher that is not running can still do so, for the
@@ -989,9 +1010,9 @@ watcher that does not know the station's name (netifd silent after a respawn).
   gateway cannot ask, and there a cable with link is the uplink. While
   meshing the last known gateway is asked when the route is gone, as the
   join may take the DHCP lease with it for a moment.
-- No cable has link for 20 s: Hold the ports, add `wireless.unifi_mesh`
+- When armed, and no cable has link for 20 s: Hold the ports, add `wireless.unifi_mesh`
   (mode `sta`, `wds 1`, `psk2+ccmp`, network `lan`) and `wifi reload`.
-- On a cable (no wireless uplink): The gateway is pinged every 5 s. Without
+- When armed, on a cable (no wireless uplink): The gateway is pinged every 5 s. Without
   an answer it is asked by ARP out of the cable (`uow wire-probe`, the
   daemon's binary, `cmd/uow/wireprobe_linux.go`). A gateway that answers only
   ARP is asked every 30 s. While all is well and the gateway answers a ping,
@@ -1032,7 +1053,8 @@ watcher that does not know the station's name (netifd silent after a respawn).
   saved in the config: The radio's first set-up has the AP waiting for the
   uplink, and the uplink's scans return nothing. Without a cable each failed
   try doubles the wait, up to 10 minutes, so an AP with no parent in range
-  does not restart its radio every 80 s. At boot the early script (below)
+  does not restart its radio every 80 s. When disarmed, an uplink without a
+  cable is not dropped, as nothing would add it back. At boot the early script (below)
   avoids that first set-up. An uplink that associates, a cable
   that is the uplink or meshing switched off start it at 60 s again. With a
   cable that has link the wait stays at 60 s, as the cable is out of the
@@ -1118,7 +1140,7 @@ stays and the ports go back in. When the station is not gone within 9 s
 watcher that is killed. The list is `/var/run/unifi-openwrt/mesh.held` (a
 directory only root can write). The next start goes on from there. If there is
 none, `mesh.sh release` puts the ports back: The init script runs it when the
-service has stopped, and `SyncMesh` when meshing is off. It waits up to 60 s
+service has stopped, and `RemoveMesh` when `mesh_uplink` is off. It waits up to 60 s
 for the station to go, and does nothing while a watcher runs.
 
 **Compared with 0.5.2.** That version dropped the wireless uplink whenever a

@@ -718,24 +718,12 @@ func netSig(ops []translate.Op) string {
 	return strings.Join(l, "\n")
 }
 
-// reachable: a TCP connection to the controller's inform port opens (to
-// the address the inform POST uses, see inform.DialContext).
+// Use the inform POST's routing and system trust roots, without posting
+// another inform while an apply is waiting for confirmation.
 func reachable(informURL string) error {
-	u, err := url.Parse(informURL)
-	if err != nil || u.Host == "" {
-		return fmt.Errorf("bad inform URL %q", informURL)
-	}
-	host := u.Host
-	if u.Port() == "" {
-		host = net.JoinHostPort(u.Hostname(), "80")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := inform.DialContext(ctx, "tcp", host)
-	if err != nil {
-		return err
-	}
-	return c.Close()
+	return checkInformEndpoint(ctx, informURL, inform.DialContext, nil)
 }
 
 // sameAddr: a and b are one address, whatever their spelling.
@@ -795,9 +783,17 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	defer syncGuest(ap, cfgPath, apply)
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
-	defer syncMesh(ap, cfgPath, apply)
 	if apply {
 		defer syncSNMP(ap, cfgPath)
+	}
+	if apply && !meshUplink {
+		// The AP's own switch, not the controller's policy: No watcher
+		// runs, so a saved uplink goes, whatever happens to the plan.
+		defer func() {
+			if err := ap.RemoveMesh(); err != nil {
+				log.Printf("MESH FAILED: %v", err)
+			}
+		}()
 	}
 	r, err := plan(ap, cfgPath)
 	if err != nil {
@@ -842,6 +838,9 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		syncACLs(ap, r, blocked)
 	}
 	if nothingToApply(apply, len(r.Ops)) {
+		if apply {
+			syncMesh(ap, cfgPath)
+		}
 		return
 	}
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
@@ -921,6 +920,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		return
 	}
 	log.Printf("apply %s: confirmed (%s)", id, why)
+	syncMesh(ap, cfgPath)
 	// A live apply changed only the sections it touched: sync the rest too
 	// while an earlier sync is still owed.
 	if how != "live" || !aclsSynced {
@@ -1369,20 +1369,20 @@ var meshHelper string
 
 // syncMesh gives the AP-side watcher the site's mesh SSID/PSK (system_cfg
 // mesh.essid + the vwire VAP's aaa.N.wpa.psk) and the 5 GHz radio.
-func syncMesh(ap *openwrt.Client, cfgPath string, apply bool) {
-	if !apply {
-		return
-	}
+func syncMesh(ap *openwrt.Client, cfgPath string) {
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return
 	}
 	cfg := translate.ParseCfg(string(b))
-	ssid, psk := cfg["mesh.essid"], ""
-	for k, v := range cfg {
-		if strings.HasPrefix(k, "aaa.") && strings.HasSuffix(k, ".ssid") && v == ssid && ssid != "" {
-			psk = cfg[strings.TrimSuffix(k, "ssid")+"wpa.psk"]
+	if !meshUplink {
+		return // removed in syncAP, on every path
+	}
+	if want, _, _ := meshWant(cfg, ""); want == "disarm" {
+		if err := ap.SyncMesh(false, "", "", "", nil, ""); err != nil {
+			log.Printf("MESH FAILED: %v", err)
 		}
+		return
 	}
 	radio := ""
 	if out, err := ap.Run("uci show wireless"); err == nil {
@@ -1395,20 +1395,42 @@ func syncMesh(ap *openwrt.Client, cfgPath string, apply bool) {
 			}
 		}
 	}
-	on := meshUplink && cfg["mesh.status"] == "enabled" && ssid != "" && psk != "" && radio != ""
+	want, ssid, psk := meshWant(cfg, radio)
+	if want != "arm" {
+		log.Print("MESH: incomplete configuration or missing 5 GHz radio, leaving uplink unchanged")
+		return
+	}
 	// Mesh Parent in the UniFi (device mesh_uplink_1/2 -> mesh.serial1/2)
 	accept := openwrt.MeshAccept(cfg["mesh.serial1"], cfg["mesh.serial2"])
-	if err := ap.SyncMesh(on, ssid, psk, radio, accept, meshHelper); err != nil {
+	if err := ap.SyncMesh(true, ssid, psk, radio, accept, meshHelper); err != nil {
 		log.Printf("MESH FAILED: %v", err)
 		return
 	}
-	if on {
-		parent := "any parent"
-		if len(accept) > 0 {
-			parent = "parent " + strings.TrimSpace(cfg["mesh.serial1"]+" "+cfg["mesh.serial2"])
-		}
-		log.Printf("MESH: wireless uplink armed on %s, %s (joins only when no cable is the uplink)", radio, parent)
+	parent := "any parent"
+	if len(accept) > 0 {
+		parent = "parent " + strings.TrimSpace(cfg["mesh.serial1"]+" "+cfg["mesh.serial2"])
 	}
+	log.Printf("MESH: wireless uplink armed on %s, %s (joins only when no cable is the uplink)", radio, parent)
+}
+
+// meshWant: what the controller's settings ask of the watcher. "disarm" only
+// for an explicit mesh.status=disabled, "arm" only for a complete
+// configuration with a 5 GHz radio, "leave" for everything else: A half-sent
+// configuration must not change the policy.
+func meshWant(cfg translate.Cfg, radio string) (want, ssid, psk string) {
+	if cfg["mesh.status"] == "disabled" {
+		return "disarm", "", ""
+	}
+	ssid = cfg["mesh.essid"]
+	for k, v := range cfg {
+		if strings.HasPrefix(k, "aaa.") && strings.HasSuffix(k, ".ssid") && v == ssid && ssid != "" {
+			psk = cfg[strings.TrimSuffix(k, "ssid")+"wpa.psk"]
+		}
+	}
+	if cfg["mesh.status"] != "enabled" || ssid == "" || psk == "" || radio == "" {
+		return "leave", "", ""
+	}
+	return "arm", ssid, psk
 }
 
 // portalListen: -portal-listen.

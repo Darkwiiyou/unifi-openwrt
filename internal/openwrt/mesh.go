@@ -55,14 +55,21 @@ import (
 //
 // An AP that never had a default gateway cannot ask: A cable with link is then
 // the uplink, as it always was.
+//
+// The controller's policy (mesh.disabled) decides only whether a new uplink may
+// be added. It never removes one: An uplink without a cable stays, associated or
+// not. What a cable with link does to an uplink is the same with either policy.
 const meshScript = `#!/bin/sh
 C=/etc/unifi-openwrt/mesh.conf
+D=/etc/unifi-openwrt/mesh.disabled
 STA=unifi_mesh
 # The held ports are named in the runtime directory, which only root can
 # write: The watcher puts whatever that file names into the bridge.
 R=/var/run/unifi-openwrt
 H=$R/mesh.held
 mkdir -p $R && chmod 700 $R
+# armed: New joins are allowed. The controller's policy is the file D.
+armed() { [ -s "$C" ] && [ ! -e "$D" ]; }
 # bridge: The ports of br-lan, those of the config (held or not) and those that
 # are in it now. The second list does not need netifd to answer.
 bridge() {
@@ -294,6 +301,7 @@ leave() {
 	return 1
 }
 join() {
+	armed || return
 	uci batch <<UCI
 set wireless.$STA=wifi-iface
 set wireless.$STA.device='$MESH_RADIO'
@@ -403,7 +411,8 @@ while :; do
 		fi
 		release
 	fi
-	# no config (meshing off in the UniFi, or -mesh-uplink off): no wireless uplink
+	# no config (-mesh-uplink off): no wireless uplink. Meshing off in the
+	# UniFi keeps the config and only disarms (see armed).
 	if [ ! -s "$C" ]; then
 		lost=0 down=0 wait=60 dead=0 gwait=6
 		meshing && leave "meshing off"
@@ -423,7 +432,10 @@ while :; do
 		# on a cable: look at the gateway every 5 s
 		lost=0 down=0
 		tick=$((tick + 1))
-		if [ $tick -ge 5 ]; then
+		if ! armed; then
+			# nothing to add, so no look and no port held for it
+			dead=0 wait=60 gwait=6 tick=0
+		elif [ $tick -ge 5 ]; then
 			tick=0
 			# A ping can only leave by the cable here, and it is cheap. The
 			# daemon's binary is started when there is no answer. A gateway
@@ -473,6 +485,9 @@ while :; do
 		else
 			tick=0 dead=0 fresh=0 mute=0
 			lost=$((lost + 1))
+			# Disarmed, an uplink stays until a cable comes back, also one that
+			# is not associated: Nothing would add it again. (down is counted up below.)
+			armed || lost=0 down=-1 wait=60
 			if [ $lost -ge 20 ] && ! meshing; then
 				lost=0
 				if hold; then join "no wired uplink for 20 s"; else nojoin; fi
@@ -567,16 +582,83 @@ func MeshAccept(serials ...string) []string {
 	return out
 }
 
-// SyncMesh installs (or removes) the mesh-uplink config and watcher. The PSK
+// Install by rename. A running watcher keeps reading its old inode (after an
+// upgrade procd has started it before this sync), and a watcher from before the
+// marker knows only mesh.conf: It would still join with mesh disabled. So when
+// the script changed, the running watcher is ended and procd starts the new
+// file 1 s later (respawn in the init script). Never unlink mesh.conf to
+// disarm: A watcher takes a missing config as an instruction to drop.
+const publishMeshWatcher = `
+cat > /etc/unifi-openwrt/mesh.sh.new <<'SCRIPT'
+` + meshScript + `SCRIPT
+chmod 755 /etc/unifi-openwrt/mesh.sh.new
+restarted=
+if cmp -s /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh; then
+	rm -f /etc/unifi-openwrt/mesh.sh.new
+else
+	mv /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh
+	pid=$(ubus call service list '{"name":"unifi-openwrt"}' 2>/dev/null | jsonfilter -e '@[*].instances.mesh.pid' 2>/dev/null) || pid=
+	case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null && restarted=1 || true ;; esac
+fi
+`
+
+// removeMesh is for the AP's own switch (mesh_uplink off). With it off
+// the init script starts no watcher, so a saved uplink would stay beside a
+// cable with nothing to drop it. Take the uplink out, with the config (it
+// holds the passphrase) and the marker, and put back the ports that a watcher
+// has left out of the bridge.
+const removeMesh = `rm -f /etc/unifi-openwrt/mesh.conf /etc/unifi-openwrt/mesh.disabled
+[ "$(uci -q get wireless.unifi_mesh)" = wifi-iface ] && { uci delete wireless.unifi_mesh; uci commit wireless; wifi reload; }
+` + meshRelease + `
+true`
+
+// RemoveMesh removes the wireless uplink and its config. Only for
+// mesh_uplink off: Controller policy goes through SyncMesh, which never
+// touches a working uplink.
+func (cl *Client) RemoveMesh() error {
+	_, err := cl.Run(removeMesh)
+	return err
+}
+
+const disarmMesh = `set -e
+[ -f /etc/unifi-openwrt/mesh.sh ] || exit 0
+umask 077
+[ -e /etc/unifi-openwrt/mesh.disabled ] || touch /etc/unifi-openwrt/mesh.disabled
+` + publishMeshWatcher
+
+// armMesh reads the new mesh.conf on stdin.
+const armMesh = `set -e
+mkdir -p /etc/unifi-openwrt
+umask 077
+cat > /etc/unifi-openwrt/mesh.conf.new
+mv /etc/unifi-openwrt/mesh.conf.new /etc/unifi-openwrt/mesh.conf
+rm -f /etc/unifi-openwrt/mesh.disabled
+` + publishMeshWatcher + `
+# procd starts the "mesh" instance only if mesh.sh exists at service start:
+# on the first sync, reload so it starts (unchanged instances keep running)
+if [ -z "$restarted" ] && [ "$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.running')" != true ]; then
+	/etc/init.d/unifi-openwrt reload
+fi
+echo ok`
+
+// syncMeshScript is what SyncMesh runs. Neither script may change the
+// station, commit wireless or reload Wi-Fi.
+func syncMeshScript(enabled bool) string {
+	if enabled {
+		return armMesh
+	}
+	return disarmMesh
+}
+
+// SyncMesh arms or disarms future joins only. It must never change the
+// station, commit wireless or reload Wi-Fi outside Apply's rollback. The PSK
 // is a secret: it travels on stdin and is stored root-only. accept: the
 // Mesh Parent BSSID masks (MeshAccept); empty = any parent. helper: the
 // daemon's binary on the AP, for the watcher's "uow wire-probe"; empty when
 // the daemon runs elsewhere.
 func (cl *Client) SyncMesh(enabled bool, ssid, psk, radio string, accept []string, helper string) error {
 	if !enabled {
-		_, err := cl.Run(`rm -f /etc/unifi-openwrt/mesh.conf; [ "$(uci -q get wireless.unifi_mesh)" = wifi-iface ] && { uci delete wireless.unifi_mesh; uci commit wireless; wifi reload; }
-` + meshRelease + `
-true`)
+		_, err := cl.Run(syncMeshScript(false))
 		return err
 	}
 	for _, v := range []string{ssid, psk} {
@@ -591,29 +673,7 @@ true`)
 		helper = "" // the watcher then keeps the cable only
 	}
 	conf := fmt.Sprintf("MESH_SSID='%s'\nMESH_PSK='%s'\nMESH_RADIO='%s'\nMESH_ACCEPT='%s'\nMESH_UOW='%s'\n", ssid, psk, radio, strings.Join(accept, " "), helper)
-	script := `set -e
-mkdir -p /etc/unifi-openwrt
-umask 077
-cat > /etc/unifi-openwrt/mesh.conf.new
-mv /etc/unifi-openwrt/mesh.conf.new /etc/unifi-openwrt/mesh.conf
-# new file + rename: the running watcher keeps reading its own (old) inode
-cat > /etc/unifi-openwrt/mesh.sh.new <<'SCRIPT'
-` + meshScript + `SCRIPT
-chmod 755 /etc/unifi-openwrt/mesh.sh.new
-new=0
-cmp -s /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh && rm -f /etc/unifi-openwrt/mesh.sh.new || { mv /etc/unifi-openwrt/mesh.sh.new /etc/unifi-openwrt/mesh.sh; new=1; }
-# procd starts the "mesh" instance only if mesh.sh exists at service start:
-# on the first sync, reload so it starts (unchanged instances keep running)
-if [ "$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.running')" != true ]; then
-	/etc/init.d/unifi-openwrt reload
-elif [ $new = 1 ]; then
-	# A running watcher is the old file (after an upgrade procd has started it
-	# before this sync). Ended, procd starts it again 1 s later from the new one.
-	pid=$(ubus call service list '{"name":"unifi-openwrt"}' | jsonfilter -e '@[*].instances.mesh.pid')
-	case "$pid" in ''|*[!0-9]*) ;; *) kill "$pid" 2>/dev/null || true ;; esac
-fi
-echo ok`
-	out, err := cl.RunStdin("sh -c "+shQuote(script), []byte(conf))
+	out, err := cl.RunStdin("sh -c "+shQuote(syncMeshScript(true)), []byte(conf))
 	if err != nil {
 		return fmt.Errorf("mesh: %v (%s)", err, strings.TrimSpace(string(out)))
 	}

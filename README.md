@@ -289,6 +289,9 @@ part of this repository.
   only after the wireless uplink is gone. On a bridge that filters VLANs they
   stay in, and a cable with link removes the uplink. Both can still be bridged
   in some cases, for example for up to 2 s after a network reload ([all the remaining cases](docs/internals.md#the-watcher)).
+  Disabling mesh in the controller stops future joins and preserves the current
+  uplink until a cable is the uplink again or the AP restarts. Switching
+  `mesh_uplink` off on the AP removes the uplink.
 - **Never applies Ubiquiti firmware**; Remove never resets OpenWrt.
 - The AP never starts serving DHCP, DNS or router advertisements on its LAN:
   Guest DNS runs on a separate port for guest clients only, VLAN interfaces
