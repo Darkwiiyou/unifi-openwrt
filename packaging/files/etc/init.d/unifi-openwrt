@@ -63,7 +63,10 @@ start_service() {
 	if [ "$mesh_uplink" = 1 ] && [ -x /etc/unifi-openwrt/mesh.sh ]; then
 		procd_open_instance mesh
 		procd_set_param command /etc/unifi-openwrt/mesh.sh
-		procd_set_param respawn 3600 5 0
+		# 1 s: Nothing keeps a cable and the wireless uplink apart meanwhile
+		procd_set_param respawn 3600 1 0
+		# time to put a held cable back into the bridge when stopped
+		procd_set_param term_timeout 15
 		procd_close_instance
 	fi
 	# SNMP as the UniFi configures it (the daemon writes the config)
@@ -81,6 +84,15 @@ start_service() {
 		procd_set_param respawn 3600 5 0
 		procd_close_instance
 	fi
+}
+
+# Runs when procd has been told to end the watcher, which may take longer or
+# may not have been running (killed): "release" waits, and puts the wired ports
+# back into the bridge if the watcher has not. An older mesh.sh does not know
+# the word.
+service_stopped() {
+	[ -s /var/run/unifi-openwrt/mesh.held ] && grep -q '= release ]' /etc/unifi-openwrt/mesh.sh 2>/dev/null || return 0
+	/etc/unifi-openwrt/mesh.sh release </dev/null >/dev/null 2>&1 &
 }
 
 service_triggers() {

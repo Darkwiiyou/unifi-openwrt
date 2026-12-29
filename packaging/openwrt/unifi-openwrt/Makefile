@@ -89,6 +89,7 @@ define Package/unifi-openwrt/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/config
 	$(INSTALL_BIN) $(GO_PKG_BUILD_BIN_DIR)/uow $(1)/usr/bin/uow
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/packaging/files/etc/init.d/unifi-openwrt $(1)/etc/init.d/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/packaging/files/etc/init.d/unifi-openwrt-early $(1)/etc/init.d/
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/packaging/files/etc/config/unifi-openwrt $(1)/etc/config/
 endef
 
@@ -101,6 +102,8 @@ define Package/unifi-openwrt/postinst
 mkdir -p "$${IPKG_INSTROOT}/etc/unifi-openwrt/state"
 chmod 700 "$${IPKG_INSTROOT}/etc/unifi-openwrt" "$${IPKG_INSTROOT}/etc/unifi-openwrt/state"
 [ -z "$${IPKG_INSTROOT}" ] || exit 0
+# OpenWrt enables the init scripts of a new package, not those an upgrade adds
+/etc/init.d/unifi-openwrt-early enable
 # an already running daemon (upgrade, or a former manual install) picks up
 # the new binary
 /etc/init.d/unifi-openwrt running 2>/dev/null && /etc/init.d/unifi-openwrt restart

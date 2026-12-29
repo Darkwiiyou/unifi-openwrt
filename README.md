@@ -63,8 +63,8 @@ device.
    The installer checks free flash, replaces a basic `wpad` with the full
    one from the package feed (and restores it on failure), adds the packages
    listed under [Requirements](#requirements), installs `/usr/bin/uow`,
-   `/etc/init.d/unifi-openwrt` and `/etc/config/unifi-openwrt` (an existing
-   config is kept), and prints the closest UniFi models.
+   `/etc/init.d/unifi-openwrt`, `/etc/init.d/unifi-openwrt-early` and
+   `/etc/config/unifi-openwrt` (an existing config is kept), and prints the closest UniFi models.
 3. **Pick a model.** `uow -models` lists all of them; `uow -ap local
    -suggest` ranks them for this AP (same bands, then Wi-Fi generation, then
    streams). `U7PG2` is the only one with measured capability data.
@@ -130,7 +130,7 @@ has the row to copy and what each cell needs.
 |---|---|---|---|---|---|
 | [Google OnHub (TP-Link TGR1900)](https://openwrt.org/inbox/toh/google/onhub_tp-link_tgr1900) | Qualcomm IPQ8064, Wi-Fi 5 | 25.12.6 | UAP-AC-Pro (`U7PG2`) | Network 10.6 on an Express 7 | By [@antoniocosta](https://github.com/antoniocosta): Everything under [What works](#what-works) unless marked otherwise |
 | [Linksys LN1301 (MX4300)](https://openwrt.org/toh/linksys/mx4300) | Qualcomm IPQ8174 (`ath11k`), Wi-Fi 6, one 2.4 GHz and two 5 GHz radios | 25.12.6 | U6-IW | Not reported | By [@dohun0310](https://github.com/dohun0310): Wired, as an AP and small switch. Package install and adoption, all three radios, the 160 MHz option, wired clients on the LAN ports, in-wall port numbering |
-| [Linksys E4200 v2](https://openwrt.org/toh/hwdata/linksys/linksys_e4200_v2) | Marvell Kirkwood, 2x 88W8366 (`mwl8k`), Wi-Fi 4 | 23.05.6 | UAP Pro (`U7P`) | Network 11.1.50 on a UCG Ultra | By [@rbferreira](https://github.com/rbferreira): Package install, SSH adoption with the controller on another address, the rollback timer, mesh uplink to a UniFi AP (a U7 Lite) |
+| [Linksys E4200 v2](https://openwrt.org/toh/hwdata/linksys/linksys_e4200_v2) | Marvell Kirkwood, 2x 88W8366 (`mwl8k`), Wi-Fi 4 | 23.05.6 | UAP Pro (`U7P`) | Network 11.1.50 on a UCG Ultra | By [@rbferreira](https://github.com/rbferreira): Package install, SSH adoption with the controller on another address, the rollback timer, mesh uplink to a UniFi AP (a U7 Lite), wired uplink and the change between cable and mesh in both directions ([measured](docs/internals.md#the-watcher)) |
 | [TP-Link Archer BE800](https://forum.openwrt.org/t/openwrt-for-tp-link-be800/227055) | Qualcomm IPQ9574 (`ath12k`), Wi-Fi 7, one phy for 2.4, 5 and 6 GHz | Snapshot | U7 Pro (`U7PRO`) | Not reported | By [@Kelon5212001](https://github.com/Kelon5212001): Adoption, all three radios, WLANs applied. Tested on 0.2.0 plus the fixes; confirmation on the merged code is pending. The mesh uplink joins but does not pass traffic (driver limit) |
 | [Askey SBE1V1K](https://github.com/openwrt/openwrt/commit/31c49dd07660a8c9a3b8a34f6fb66ec37244c948) | Qualcomm IPQ9570 (`ath12k`), Wi-Fi 7 | Custom snapshot, kernel 6.18.66 | U7 Pro (`U7PRO`) | Network 11.1.61 on a UDM Pro | By [@auzair](https://github.com/auzair): Two units. `owprobe` from this repo reported stations on 5 and 6 GHz and four Ethernet ports. The stock daemon ran for 30 minutes on one unit in log-only mode (`option apply '0'`), on a pairing made with a [modified agent](https://github.com/auzair/unifi-openwrt-sbe1v1k#tested-hardware): Every inform was answered and all clients were counted. Adoption from scratch with the stock daemon is not yet tested |
 | [TP-Link Archer C7 v2](https://openwrt.org/toh/tp-link/archer_c7) | Qualcomm Atheros QCA9558, AR8327 switch (`swconfig`), Wi-Fi 5 | 25.12.7 | UniFi HD In-Wall (`UHDIW`) | Network 11.1.65 on UniFi OS Server 6.0.24 | By [@joopmartens](https://github.com/joopmartens): Works with the `mips_24kc` release APK. Not all has been tested, but everything under [What works](#what-works) seems to be working, except switch port VLANs: These cannot be set from UniFi and need to be configured in OpenWrt. Port counters show once the switch's polling interval is set, see [What works](#what-works) |
@@ -189,7 +189,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Remote syslog, including UniFi's encrypted syslog | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works |
 | SNMP v1/v2c | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works, also tested by [@D-Pyro](https://github.com/D-Pyro) on a Linksys Velop WHW01. OpenWrt's own `snmpd` service is switched off, because it would answer in its place. SNMPv3 not built (OpenWrt's snmpd is built without SSL) |
 | RF scan, neighbour scan, rogue AP list | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works (a spare radio is used when there is one) |
-| Mesh: Wireless uplink when the cable is out | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; never cable and mesh at once. On `mwl8k` radios (Marvell 88W8366) the uplink passes traffic only while the 5 GHz radio also carries a WLAN. On `ath12k` (reported on a TP-Link Archer BE800, OpenWrt snapshot) the uplink joins but almost no data gets through |
+| Mesh: Wireless uplink when the cable is out or leads nowhere | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works; a device plugged into a meshing AP has no network (on a bridge that filters VLANs it ends the mesh uplink instead). On `mwl8k` radios (Marvell 88W8366) the uplink passes traffic only while the 5 GHz radio also carries a WLAN. On `ath12k` (reported on a TP-Link Archer BE800, OpenWrt snapshot) the uplink joins but almost no data gets through |
 | Mesh Parent (choose the uplink AP) | <img src="docs/images/partial.svg" alt="△" width="16" height="16"> Built, **untested live** |
 | Serving mesh children, VLANs over mesh | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built |
 | Debug terminal | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: It would be a root shell on the AP, opened through a third party's relay servers. OpenWrt has SSH and LuCI. The UniFi's window stays on "Connecting" until you close it |
@@ -282,9 +282,12 @@ part of this repository.
 - **MAC lists without a Wi-Fi restart**: A plan that changes only MAC filters
   (Lock to AP, MAC filter) is applied in the running hostapd; only the
   clients it denies are disconnected.
-- **Never wired and mesh-uplinked at once**: The mesh watcher joins only
-  after 20 s without cable link and drops the wireless uplink within a
-  second of a cable coming back.
+- **Cable and mesh uplink are kept apart**: The mesh watcher joins when no
+  cable has link for 20 s, or when the gateway stops answering through the
+  cable. It takes the wired ports out of the bridge first, and puts them back
+  only after the wireless uplink is gone. On a bridge that filters VLANs they
+  stay in, and a cable with link removes the uplink. Both can still be bridged
+  in some cases, for example for up to 2 s after a network reload ([all the remaining cases](docs/internals.md#the-watcher)).
 - **Never applies Ubiquiti firmware**; Remove never resets OpenWrt.
 - The AP never starts serving DHCP, DNS or router advertisements on its LAN:
   Guest DNS runs on a separate port for guest clients only, VLAN interfaces

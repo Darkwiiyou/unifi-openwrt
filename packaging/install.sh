@@ -61,6 +61,8 @@ fi
 say "installing /usr/bin/uow ($arch)"
 cp "bin/uow-$arch" /usr/bin/uow.new && chmod 755 /usr/bin/uow.new && mv /usr/bin/uow.new /usr/bin/uow
 cp files/etc/init.d/unifi-openwrt /etc/init.d/unifi-openwrt && chmod 755 /etc/init.d/unifi-openwrt
+cp files/etc/init.d/unifi-openwrt-early /etc/init.d/unifi-openwrt-early && chmod 755 /etc/init.d/unifi-openwrt-early
+/etc/init.d/unifi-openwrt-early enable
 if [ -f /etc/config/unifi-openwrt ]; then
 	say "keeping the existing /etc/config/unifi-openwrt"
 else
