@@ -223,6 +223,21 @@ func (cl *Client) SetGuest(ifnames []string, g translate.Guest) (cleared bool, e
 	return setGuest(cl, ifnames, g)
 }
 
+// GuestTable reports whether the guest rules are there, and the interfaces that
+// they name. On an error nothing is known.
+func (cl *Client) GuestTable() (table bool, ifnames []string, err error) {
+	out, err := cl.Run(`t=$(nft list tables bridge) || exit 1
+case "$t" in *"table bridge unifi_guest"*) echo table; nft list set bridge unifi_guest guest_ifs | grep -o '"[^"]*"' | tr -d '"';; esac; true`)
+	if err != nil {
+		return false, nil, err
+	}
+	f := strings.Fields(string(out))
+	if len(f) == 0 {
+		return false, nil, nil
+	}
+	return true, f[1:], nil
+}
+
 // GuestGateway looks for the gateway again and changes no rules. The error
 // is ErrGuestGateway while guests on br-lan have to stay cut off.
 func (cl *Client) GuestGateway(ifnames []string) error {

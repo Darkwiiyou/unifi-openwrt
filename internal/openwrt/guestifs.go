@@ -133,6 +133,16 @@ func (w *WifiState) guest(guests []translate.VAP, sec string) *translate.VAP {
 	return nil
 }
 
+// WLANs returns those that have one of these interfaces, as guest WLANs.
+func (w *WifiState) WLANs(ifnames []string) (out []translate.VAP) {
+	for _, i := range w.up {
+		if slices.Contains(ifnames, i.name) {
+			out = append(out, translate.VAP{SSID: i.ssid, Device: i.device, Guest: true})
+		}
+	}
+	return out
+}
+
 // Has reports whether a WLAN is on in UCI or has an interface.
 func (w *WifiState) Has(v translate.VAP) bool {
 	return slices.ContainsFunc(w.sections(), func(sec string) bool {

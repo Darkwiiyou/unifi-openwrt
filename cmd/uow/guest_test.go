@@ -63,6 +63,8 @@ func (a *fakeGuestAP) SetGuestIfs(ifs []string, forget bool) error {
 
 func (a *fakeGuestAP) GuestBridge() bool { return !a.noBridge }
 
+func (a *fakeGuestAP) GuestTable() (bool, []string, error) { return false, nil, nil }
+
 func (a *fakeGuestAP) CloseGuest(ifs []string) error {
 	a.calls = append(a.calls, "close "+strings.Join(ifs, " "))
 	return nil

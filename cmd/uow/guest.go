@@ -150,6 +150,8 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 		// While a plan is owed, the WLANs on the air can still be those of
 		// the settings before, also when the radios are back.
 		ifs = union(ifs, r.guests)
+	} else {
+		r.inherited = false
 	}
 	if r.waiting {
 		ifs = union(ifs, []string{guestProbe})
@@ -293,8 +295,42 @@ func (r *guestRuntime) synced() {
 	if !waitingForRadios {
 		r.sync()
 	} else if r.apply && !r.loaded {
+		r.keeps()
 		r.failing, r.nextLook = true, now().Add(guestRetry)
 	}
+}
+
+// keeps: While a plan is owed, rules that this run has not loaded stay. Their
+// guest WLANs can be on the air, though the controller has none of them any
+// more. Their names count as known from then on. Without a table there is
+// nothing to lose.
+func (r *guestRuntime) keeps() bool {
+	if !waitingForRadios || r.loaded {
+		return false
+	}
+	table, names, err := r.ap.GuestTable()
+	r.guests = union(r.guests, names)
+	r.inherited = r.inherited || len(names) > 0
+	return err != nil || table
+}
+
+// learn finds the WLANs behind the names of an earlier run while they are still
+// there. A rollback can bring them back.
+func (r *guestRuntime) learn() {
+	if !r.inherited {
+		return
+	}
+	if st, err := r.ap.WifiState(); err == nil {
+		r.known = append(r.known, st.WLANs(r.guests)...)
+		r.inherited = false
+	}
+}
+
+// foreign: The rules for ifs are from an earlier run, and there are no guest
+// settings now (see config). New rules would not block the LAN, so the old ones
+// stay while ifs are left.
+func (r *guestRuntime) foreign(ifs []string, g translate.Guest) bool {
+	return len(ifs) > 0 && len(g.Devnames) == 0
 }
 
 // before loads the rules ahead of an apply of p: For the guest interfaces
@@ -305,6 +341,7 @@ func (r *guestRuntime) synced() {
 func (r *guestRuntime) before(p *translate.Result) (kept bool) {
 	r.applying = true
 	r.reloading()
+	r.learn()
 	cfg, g, err := r.config()
 	if err == nil && len(g.Devnames) == 0 {
 		return false
@@ -383,7 +420,7 @@ func (r *guestRuntime) unreadable(retry bool, g translate.Guest, err error) {
 		return
 	}
 	r.failing, r.nextLook = true, now().Add(guestRetry)
-	if len(r.guests) == 0 || r.current(g) {
+	if r.keeps() || len(r.guests) == 0 || r.current(g) {
 		return
 	}
 	r.loaded = false
@@ -410,7 +447,7 @@ func (r *guestRuntime) track() (changed bool) {
 }
 
 func (r *guestRuntime) rename(ifs []string, g translate.Guest, fresh bool) bool {
-	if slices.Equal(ifs, r.guests) && (r.loaded || len(ifs) == 0) {
+	if slices.Equal(ifs, r.guests) && (r.loaded || len(ifs) == 0) || r.foreign(ifs, g) {
 		return false
 	}
 	if r.loaded && len(r.guests) > 0 {

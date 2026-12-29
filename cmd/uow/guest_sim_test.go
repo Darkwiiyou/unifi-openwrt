@@ -739,6 +739,9 @@ func TestGuestNoRadiosAtStart(t *testing.T) {
 		}
 		s.noRadios, s.open = false, 0
 		s.idle(120)
+		if s.run.inherited {
+			t.Error("the names still count as those of an earlier run")
+		}
 		if !slices.Equal(s.ifs, []string{"phy0-ap0"}) || s.open > int(guestRetry/time.Second)+2 || !reboot && s.open > 0 {
 			t.Errorf("reboot %v: The radios are back: Rules on %v, open for %d s", reboot, s.ifs, s.open)
 		}
@@ -790,6 +793,110 @@ func TestGuestNoRadiosOrdinary(t *testing.T) {
 	}
 }
 
+// The controller removes a guest WLAN while the AP reports no radios, and the
+// daemon restarts. The rules of the earlier run stay until the plan has taken
+// the WLAN off the air, also when another guest WLAN needs rules then, when the
+// radio is slow, and when nft does not answer for a while.
+func TestGuestNoRadiosRestart(t *testing.T) {
+	for _, empty := range []int{0, 5, 60, 600} {
+		for name, wlans := range map[string][]simWLAN{"no guest WLAN left": {simOn("O2", 1)}, "another one left": {simOn("O2", 1), simOn("G3", 2)}} {
+			for _, broken := range []bool{false, true} {
+				if broken && empty == 0 {
+					continue
+				}
+				s := newSim(t, 1)
+				s.survive, s.late = true, []int{1, 3, 4}
+				s.send(simOn("G1", 0), simOn("O2", 1), simOn("G3", 2))
+				s.idle(100)
+				rules, ifs := s.loaded, slices.Clone(s.ifs)
+				s.noRadios, s.open, s.late, s.broken = true, 0, []int{1, 12, 16}, broken
+				s.send(wlans...)
+				s.restart()
+				s.sync()
+				if empty > 0 {
+					s.idle(empty)
+				}
+				if !s.table || s.loaded != rules || !slices.Equal(s.ifs, ifs) {
+					t.Errorf("%s, empty for %d s, nft fails %v: the rules are not those of before, on %v", name, empty, broken, s.ifs)
+				}
+				s.noRadios = false
+				if empty == 0 { // the controller sends something at once
+					s.sync()
+				}
+				s.broken = false
+				s.idle(60)
+				if s.open > 0 || slices.Contains(s.onAir(), "G1") {
+					t.Errorf("%s, empty for %d s, nft fails %v: without rules for %d s, a minute later on the air %v", name, empty, broken, s.open, s.onAir())
+				}
+				s.idle(300)
+				if s.open > 0 || s.wrong() != nil || s.table != (len(wlans) == 2) || s.weak || s.run.inherited {
+					t.Errorf("%s, empty for %d s, nft fails %v: in the end without rules for %d s, rules on %v, wrong %v, weak %v", name, empty, broken, s.open, s.ifs, s.wrong(), s.weak)
+				}
+			}
+		}
+	}
+}
+
+// Random changes by the controller, rollbacks and restarts of the daemon while
+// the AP reports no radios for a time. No guest WLAN is on the air without
+// rules for longer than in the same sequence with good reads. Not in here: A
+// schedule or a change by hand, and an ordinary WLAN that becomes a guest one.
+// Its first rules need a read that shows the radios.
+func TestGuestNoRadiosSequences(t *testing.T) {
+	run := func(seed int64, empty bool) (open int, trace []string) {
+		s := newSim(t, seed)
+		rnd := rand.New(rand.NewSource(seed))
+		s.survive = rnd.Intn(2) == 0
+		named := 1 + rnd.Intn(3)
+		s.late = []int{named - 1, named, named + 1 + rnd.Intn(2)}
+		s.n = 10
+		s.send(simOn("O8", 0), simWLAN{"G1", 1, true, false, [2]bool{true, rnd.Intn(2) == 0}}, simWLAN{"G9", 2, true, false, [2]bool{true, true}})
+		s.idle(60)
+		s.open = 0
+		for range 1 + rnd.Intn(2) {
+			s.noRadios = empty
+			for range 1 + rnd.Intn(3) {
+				switch rnd.Intn(5) {
+				case 0:
+					trace = append(trace, "restart")
+					s.restart()
+				case 1:
+					trace = append(trace, "read")
+				default:
+					s.rnd = rand.New(rand.NewSource(rnd.Int63()))
+					guest := maps.Clone(s.guest)
+					trace = append(trace, s.change())
+					for f, g := range s.guest {
+						s.guest[f] = g && guest[f]
+					}
+					s.sick = rnd.Intn(4) == 0
+				}
+				s.send(s.wlans...)
+				s.sick = false
+				s.idle([]int{2, 35, 70}[rnd.Intn(3)])
+			}
+			s.noRadios = false
+			s.sick = rnd.Intn(4) == 0 // the plan that waited is rolled back
+			s.idle(40)
+			s.sick = false
+			s.idle(200)
+		}
+		if s.weak {
+			t.Errorf("seed %d: rules that do not block the LAN, after %v", seed, trace)
+		}
+		return s.open, append(trace, fmt.Sprint(s.wrong()))
+	}
+	for seed := range int64(300) {
+		bad, trace := run(seed, true)
+		if bad == 0 {
+			continue
+		}
+		if good, _ := run(seed, false); bad > good {
+			t.Errorf("seed %d: guests without rules for %d s, with good reads %d s, after %v", seed, bad, good, trace)
+		}
+	}
+}
+
 // The read after an apply shows no radios: The plan is tried again.
 func TestGuestNoRadiosAfterApply(t *testing.T) {
 	s := newSim(t, 1)
@@ -797,6 +904,27 @@ func TestGuestNoRadiosAfterApply(t *testing.T) {
 	s.send(simOn("G1", 0))
 	if s.reloads == 0 || !waitingForRadios {
 		t.Errorf("%d reloads, waiting %v", s.reloads, waitingForRadios)
+	}
+}
+
+// Rules that this run has loaded follow new settings as soon as a read shows
+// the radios. The plan keeps its own pace then.
+func TestGuestNoRadiosLoaded(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	waitForRadios()
+	os.WriteFile(s.path, []byte(s.config()+"redirector.status=enabled\nredirector.url=http://192.0.2.1/guest/\n"), 0o600)
+	s.run.sync()
+	if !s.run.policy.Portal || !strings.Contains(s.loaded, "authorized ip daddr") || enterpriseNext.IsZero() {
+		t.Errorf("portal %v, the plan is due %v", s.run.policy.Portal, enterpriseNext)
+	}
+	// A new run after an AP reboot: Nothing is there that could be lost
+	s.table, s.ifs, s.marker = false, nil, ""
+	s.restart()
+	waitForRadios()
+	if s.run.sync(); !s.table || !slices.Equal(s.ifs, []string{"phy0-ap0"}) {
+		t.Errorf("after a reboot: rules on %v", s.ifs)
 	}
 }
 

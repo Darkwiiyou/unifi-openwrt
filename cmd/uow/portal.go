@@ -359,6 +359,7 @@ type guestAP interface {
 	WifiState() (*openwrt.WifiState, error)
 	SetGuestIfs(ifs []string, forget bool) error
 	GuestBridge() bool
+	GuestTable() (table bool, ifs []string, err error)
 	CloseGuest([]string) error
 	SetGuest([]string, translate.Guest) (cleared bool, err error)
 	KickGuests(iface, ssid string) (int, error)
@@ -375,6 +376,7 @@ type guestRuntime struct {
 	ifaces  []string
 
 	guests         []string          // the interfaces in the rules
+	inherited      bool              // some of guests are from the rules of an earlier run
 	policy         translate.Guest   // the settings of the rules
 	loaded         bool              // the AP has the rules of policy
 	sections, phys map[string]string // of the radios (translate.GuestVAPs, openwrt.WifiState)
@@ -518,6 +520,12 @@ func (r *guestRuntime) syncGuests(retry bool) {
 		return
 	}
 	r.failing, r.nextLook = true, now().Add(guestRetry)
+	if waitingForRadios && !r.loaded {
+		enterpriseNext = time.Time{} // the plan first
+	}
+	if r.keeps() || r.foreign(ifs, g) {
+		return
+	}
 	err = r.load(ifs, g)
 	r.disconnect()
 	waiting := errors.Is(err, openwrt.ErrGuestGateway)

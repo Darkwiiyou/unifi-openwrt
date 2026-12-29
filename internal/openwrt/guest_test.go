@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -221,5 +222,49 @@ func TestUCIBatchControlCharacters(t *testing.T) {
 func TestUsersScriptUmask(t *testing.T) {
 	if !strings.HasPrefix(usersScript, "set -e\numask 077\n") {
 		t.Error("the users script does not start with umask 077")
+	}
+}
+
+func TestWLANs(t *testing.T) {
+	st, err := ParseWifiState(`wireless.a=wifi-iface
+=== ids
+a
+=== status
+{"radio0":{"interfaces":[{"section":"a","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"one"}},{"section":"b","ifname":"phy0-ap1","config":{"mode":"ap","ssid":"two"}}]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.WLANs([]string{"phy0-ap1", "phy1-ap0"}); !slices.Equal(got, []translate.VAP{{SSID: "two", Device: "radio0", Guest: true}}) {
+		t.Errorf("%v", got)
+	}
+}
+
+// The script runs in a shell with a stand-in for nft.
+func TestGuestTable(t *testing.T) {
+	const other, ours = "table bridge other", "table bridge other\ntable bridge unifi_guest"
+	for name, tc := range map[string]struct {
+		nft   string
+		table bool
+		names []string
+		fails bool
+	}{
+		"no table":      {nft: "echo '" + other + "'"},
+		"nft fails":     {nft: "exit 1", fails: true},
+		"no interfaces": {nft: "case $2 in tables) echo '" + ours + "';; set) echo 'set guest_ifs { type ifname }';; esac", table: true},
+		"interfaces":    {nft: "case $2 in tables) echo '" + ours + "';; set) echo 'elements = { \"phy0-ap1\",'; echo ' \"phy1-ap0\" }';; esac", table: true, names: []string{"phy0-ap1", "phy1-ap0"}},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "nft"), []byte("#!/bin/sh\n"+tc.nft+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cl := NewFuncClient(func(cmd string, _ []byte) ([]byte, error) {
+			c := exec.Command("sh", "-c", cmd)
+			c.Env = []string{"PATH=" + dir + ":" + os.Getenv("PATH")}
+			return c.Output()
+		})
+		table, names, err := cl.GuestTable()
+		if table != tc.table || !slices.Equal(names, tc.names) || (err != nil) != tc.fails {
+			t.Errorf("%s: %v, %v, %v", name, table, names, err)
+		}
 	}
 }
