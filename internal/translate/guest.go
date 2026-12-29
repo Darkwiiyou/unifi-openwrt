@@ -4,6 +4,7 @@ package translate
 
 import (
 	"net/url"
+	"slices"
 	"sort"
 )
 
@@ -31,7 +32,8 @@ type VAP struct {
 // VAPs lists the WLANs, also those that are switched off, without those on a
 // radio that the AP does not report. sections maps the reported radio names
 // (wifi0) to their wifi-device, as in Features. Of several with one SSID on a
-// radio only the one that Plan sets up counts (Winners).
+// radio only one counts: One that is on before one that is off, then a guest
+// WLAN before an ordinary one.
 func VAPs(cfg Cfg, sections map[string]string) []VAP {
 	guest := map[string]bool{}
 	for _, n := range indices(cfg, "aaa") {
@@ -40,15 +42,31 @@ func VAPs(cfg Cfg, sections map[string]string) []VAP {
 		}
 	}
 	var out []VAP
-	won := Winners(cfg)
+	var ranks []int
 	for _, n := range indices(cfg, "wireless") {
-		w, k := "wireless."+n+".", won[n]
-		if k.SSID == "" || sections[k.Radio] == "" {
+		w, a := "wireless."+n+".", "aaa."+n+"."
+		on := cfg[w+"status"] != "disabled" && cfg[a+"status"] != "disabled"
+		v := VAP{SSID: cfg[w+"ssid"], Device: sections[cfg[w+"parent"]], Guest: cfg[w+"devname"] != "" && guest[cfg[w+"devname"]],
+			Scheduled: cfg[w+"schedule_enabled"] == "enabled" && on}
+		if v.SSID == "" {
+			v.SSID = cfg[a+"ssid"]
+		}
+		if v.SSID == "" || v.Device == "" {
 			continue
 		}
-		on := cfg[w+"status"] != "disabled" && cfg["aaa."+n+".status"] != "disabled"
-		out = append(out, VAP{SSID: k.SSID, Device: sections[k.Radio], Guest: cfg[w+"devname"] != "" && guest[cfg[w+"devname"]],
-			Scheduled: cfg[w+"schedule_enabled"] == "enabled" && on})
+		rank := 0
+		if on {
+			rank = 2
+		}
+		if v.Guest {
+			rank++
+		}
+		i := slices.IndexFunc(out, func(o VAP) bool { return o.SSID == v.SSID && o.Device == v.Device })
+		if i < 0 {
+			out, ranks = append(out, v), append(ranks, rank)
+		} else if rank > ranks[i] {
+			out[i], ranks[i] = v, rank
+		}
 	}
 	return out
 }
