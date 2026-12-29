@@ -361,7 +361,7 @@ type guestAP interface {
 	GuestBridge() bool
 	CloseGuest([]string) error
 	SetGuest([]string, translate.Guest) (cleared bool, err error)
-	KickGuests(bss map[string]string) (int, error)
+	KickGuests(iface, ssid string) (int, error)
 	GuestGateway([]string) error
 	GuestStations() (map[string]openwrt.GuestStation, []string, error)
 	SetGuestGrants(map[string]openwrt.GuestGrant) error
@@ -379,14 +379,17 @@ type guestRuntime struct {
 	loaded         bool              // the AP has the rules of policy
 	sections, phys map[string]string // of the radios (translate.GuestVAPs, openwrt.WifiState)
 	cleared        bool              // the bindings were cleared, and the rules do not let guests in again yet
+	applying       bool              // from before to applied
 
 	onAir     map[string]translate.VAP    // the guest WLAN of each interface at the last reading
 	starting  []translate.VAP             // guest WLANs that are on and had no interface name then
-	rejoin    map[translate.VAP]time.Time // guest WLANs to disconnect once, and until when
+	live      []string                    // the guest interfaces then
+	rejoin    map[translate.VAP]guestOwed // guest WLANs to disconnect once
 	failing   bool                        // the last sync failed
 	nextLook  time.Time                   // for changed names, or to sync again
 	known     []translate.VAP             // guest WLANs, see wifi
-	settleBy  time.Time                   // see reloading
+	settleBy  time.Time                   // see reloading and calm
+	settledAt time.Time                   // since when netifd has the same names as UCI, zero = it does not
 	undoBy    time.Time                   // see reloading
 	unsettled time.Time                   // since when netifd lags behind UCI, zero = it does not
 	waiting   bool                        // guest WLANs are kept off until the rules load
@@ -516,6 +519,7 @@ func (r *guestRuntime) syncGuests(retry bool) {
 	}
 	r.failing, r.nextLook = true, now().Add(guestRetry)
 	err = r.load(ifs, g)
+	r.disconnect()
 	waiting := errors.Is(err, openwrt.ErrGuestGateway)
 	portalVLAN := errors.Is(err, openwrt.ErrGuestPortalVLAN)
 	switch {

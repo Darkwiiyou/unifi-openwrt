@@ -1262,11 +1262,34 @@ A client that stays associated keeps using its lease and would have no access
 until it renews it. After the sets were cleared, or the first rules loaded,
 the daemon disconnects the stations of the guest WLANs on `br-lan` once
 (`del_client`, reason 3, no ban), so that they rejoin and ask for a lease.
-While the gateway is not known it waits, as there is no DHCP either. It checks
-the SSID in hostapd first, so an ordinary WLAN that has the name of a guest
-interface is left alone. A failure is logged and not tried again. A guest WLAN
-that is on but has no interface name yet has its turn when netifd reports one.
-After 2 minutes, or when it is off or gone, that is dropped.
+It checks the SSID in hostapd first, so an ordinary WLAN that has the name of a
+guest interface is left alone. When this happens:
+
+- Not from the moment the rules are loaded before an apply until the apply is
+  confirmed, rolled back or given up. With some drivers the stations stay
+  associated while the Wi-Fi reloads and an interface is renamed. A guest that
+  rejoins before the rename can get its lease where no rule sees it. The guests
+  are without access until then: The check of an apply that reloads the
+  Wi-Fi takes at least 20 seconds, with a radar check up to a few minutes.
+- When netifd has reported the same guest interfaces, as UCI has them, for 5
+  seconds. When it never does, 30 seconds after the reload or the last
+  change of the names.
+- While the gateway is not known the daemon waits, as there is no DHCP either.
+- For 2 minutes from the clearing, or from the end of the apply around it, a
+  guest WLAN waits for its interface name, and for hostapd to serve it under
+  that name with its SSID. Then it is given up. When it is off or gone it is
+  given up at once.
+
+Clearings before the disconnect count as one. A disconnect that fails is not
+tried again. Where the reload drops the stations anyway they can be
+disconnected once more, although they have a new lease by then. A restart of
+the daemon between the clearing and the disconnect loses it: The guests then
+have no access until they renew their lease or reconnect.
+
+The log says how many guests were disconnected, with what failed, or
+`nobody was disconnected` and why: No stations, not served by hostapd, another
+SSID, no interface name in time, off or gone, or on a VLAN bridge. It also has
+a line for each change of the interface names in the rules.
 
 The daemon forgets the portal login of a disconnected guest. On hardware the
 controller sent it again when the guest rejoined: The AP reports the guest in
@@ -1352,17 +1375,21 @@ order of their UCI sections and skips the disabled ones (`phy0-ap0`,
   interface whose section is gone from UCI. It adds a new name of a guest
   WLAN at once. It takes a name out only when netifd has every WLAN that is
   on in UCI under the expected name and SSID and no other, as netifd reports
-  old names for a while. After 30 seconds it no longer waits for that, but
+  old names for a while, and has the same guest interfaces for 5 seconds, as
+  the kernel can rename an interface later than netifd reports it. After 30
+  seconds it no longer waits for that, but
   the name that a guest WLAN is going to get stays under the rules. The
   change is one transaction on the set `guest_ifs`. Before a rollback the
   names from before it are added again.
 - An ordinary WLAN whose name a guest WLAN takes over has guest rules from
   before the apply on. When it stays on under another name, that lasts until
-  netifd has the new names, at most about 40 seconds after the reload. When
+  about 5 to 8 seconds after netifd has the new names. This is the price for never leaving a guest without rules under its
+  old name. The same goes for a change by a schedule or by hand. When
   the apply switches it off, it lasts until the interface is gone. With
   a netifd that took up to 55 seconds for this, a simulation saw 53 seconds.
-- Every 10 seconds in the main loop, and every 2 seconds for up to 5 minutes
-  while netifd lags behind UCI (for good with a section on a radio that does
+- Every 10 seconds in the main loop, and every 2 seconds while names are kept or
+  guests are to be disconnected, and for up to 5 minutes while netifd lags
+  behind UCI (for good with a section on a radio that does
   not exist, then every 10 seconds again): The names are read again, for a WLAN schedule
   or a Wi-Fi restart by hand. A guest WLAN that is off by its schedule keeps
   the name it will get under the rules, unless an ordinary WLAN holds it.

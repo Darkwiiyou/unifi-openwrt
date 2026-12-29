@@ -6,54 +6,67 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// KickGuests disconnects the stations of guest interfaces once, without a ban,
-// so that they rejoin and ask for a lease again. bss has the SSID of each
-// interface. One that hostapd serves with another SSID by now is left alone:
-// An ordinary WLAN can have taken over the name. So is one on a VLAN bridge,
-// where guests need no binding. It returns the number of stations and what
-// failed, and goes on after a failure.
-func (cl *Client) KickGuests(bss map[string]string) (int, error) { return kickGuests(cl, bss) }
+// Why KickGuests disconnected nobody. With the first two hostapd is not ready:
+// netifd can report an interface before hostapd has it under that name.
+var (
+	ErrGuestNotServed = errors.New("not served by hostapd")
+	ErrGuestOtherSSID = errors.New("hostapd has another SSID on it")
+	ErrGuestNone      = errors.New("no stations")
+	ErrGuestVLAN      = errors.New("on a VLAN bridge, where guests need no binding")
+)
 
-func kickGuests(cl guestRunner, bss map[string]string) (n int, err error) {
-	var failed []error
-	for _, i := range slices.Sorted(maps.Keys(bss)) {
-		if !ifnameOK.MatchString(i) {
-			failed = append(failed, fmt.Errorf("bad interface name %q", i))
-			continue
-		}
-		macs, err := guestsOf(cl, i, bss[i])
-		if err == nil && len(macs) > 0 {
-			_, err = cl.Run(fmt.Sprintf(`r=0; for m in %s; do ubus call hostapd.%s del_client "{\"addr\":\"$m\",\"reason\":3,\"deauth\":true,\"ban_time\":0}" >/dev/null 2>&1 || r=1; done; exit $r`, strings.Join(macs, " "), i))
-		}
-		if err != nil {
-			failed = append(failed, fmt.Errorf("%s: %v", i, err))
-			continue
-		}
-		n += len(macs)
+// KickGuests disconnects the stations of a guest interface, without a ban, so
+// that they rejoin and ask for a lease again. An interface that hostapd serves
+// with another SSID is left alone: An ordinary WLAN can have the name. n is
+// the number that hostapd took, also when others failed.
+func (cl *Client) KickGuests(iface, ssid string) (n int, err error) {
+	return kickGuests(cl, iface, ssid)
+}
+
+func kickGuests(cl guestRunner, iface, ssid string) (n int, err error) {
+	if !ifnameOK.MatchString(iface) {
+		return 0, errors.New("bad interface name")
 	}
-	// one line in the log
-	if len(failed) > 0 {
-		return n, errors.New(strings.ReplaceAll(errors.Join(failed...).Error(), "\n", ", "))
+	macs, err := guestsOf(cl, iface, ssid)
+	if err != nil {
+		return 0, err
+	}
+	if len(macs) == 0 {
+		return 0, ErrGuestNone
+	}
+	out, err := cl.Run(fmt.Sprintf(`n=0; for m in %s; do ubus call hostapd.%s del_client "{\"addr\":\"$m\",\"reason\":3,\"deauth\":true,\"ban_time\":0}" >/dev/null 2>&1 && n=$((n+1)); done; echo $n`, strings.Join(macs, " "), iface))
+	if err != nil {
+		return 0, err
+	}
+	n, err = strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || n < 0 || n > len(macs) {
+		return 0, errors.New("no count from the disconnect script")
+	}
+	if n < len(macs) {
+		return n, fmt.Errorf("%d of %d stations could not be disconnected", len(macs)-n, len(macs))
 	}
 	return n, nil
 }
 
 // guestsOf lists the stations of an interface that has this SSID.
 func guestsOf(cl guestRunner, iface, ssid string) ([]string, error) {
-	out, err := cl.Run(fmt.Sprintf(`l=$(ubus list) || exit 1
-echo "$l" | grep -qxF hostapd.%[1]s || exit 0
-case "$(readlink /sys/class/net/%[1]s/master)" in */br-uow[0-9]*) exit 0;; esac
+	out, err := cl.Run(fmt.Sprintf(`case "$(readlink /sys/class/net/%[1]s/master)" in */br-uow[0-9]*) echo vlan; exit 0;; esac
+l=$(ubus list) || exit 1
+echo "$l" | grep -qxF hostapd.%[1]s || { echo none; exit 0; }
 ubus call hostapd.%[1]s get_status && echo "=== clients" && ubus call hostapd.%[1]s get_clients`, iface))
 	if err != nil {
 		return nil, err
 	}
-	if len(out) == 0 {
-		return nil, nil // on a VLAN bridge, or not on the air: Nobody is there
+	switch strings.TrimSpace(string(out)) {
+	case "vlan":
+		return nil, ErrGuestVLAN
+	case "none":
+		return nil, ErrGuestNotServed
 	}
 	status, clients, _ := strings.Cut(string(out), "=== clients\n")
 	var s struct{ SSID string }
@@ -62,7 +75,7 @@ ubus call hostapd.%[1]s get_status && echo "=== clients" && ubus call hostapd.%[
 		return nil, errors.New("no station list from hostapd")
 	}
 	if s.SSID != ssid {
-		return nil, nil
+		return nil, ErrGuestOtherSSID
 	}
 	var macs []string
 	for m := range c.Clients {

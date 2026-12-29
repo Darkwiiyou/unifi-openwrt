@@ -51,7 +51,8 @@ type fakeGuestAP struct {
 	calls         []string // changes of the rules, see guest_test.go
 	reads         int      // of the names
 	clears        bool     // SetGuest clears the bindings
-	kicks         []string // the last change of the rules and the interfaces, by KickGuests
+	kicks         []string // the interface and SSID, by KickGuests
+	kicked        int      // what it returns
 	kickErr       error
 }
 
@@ -67,9 +68,9 @@ func (a *fakeGuestAP) SetGuest(ifs []string, _ translate.Guest) (bool, error) {
 	a.calls = append(a.calls, "load "+strings.Join(ifs, " "))
 	return a.clears, cmp.Or(a.setErr, a.guestErr)
 }
-func (a *fakeGuestAP) KickGuests(bss map[string]string) (int, error) {
-	a.kicks = append(a.kicks, fmt.Sprint(a.calls[len(a.calls)-1], ": ", bss))
-	return len(bss), a.kickErr
+func (a *fakeGuestAP) KickGuests(iface, ssid string) (int, error) {
+	a.kicks = append(a.kicks, iface+" "+ssid)
+	return a.kicked, a.kickErr
 }
 func (a *fakeGuestAP) AuthorizeGuest(string, time.Duration) error { a.grants++; return a.grantErr }
 

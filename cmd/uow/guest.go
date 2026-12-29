@@ -5,12 +5,14 @@ package main
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"log"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
@@ -21,8 +23,9 @@ import (
 // guestSoon while netifd has not caught up with UCI, for guestWatch at most.
 // guestRetry: The wait after a failure. guestSettle: How long after a reload
 // names in the rules are kept. guestUndo: An apply can be rolled back so long.
-// guestRejoin: How long after a clearing a guest WLAN can still get its
-// interface name and have its guests disconnected.
+// guestRejoin: How long after a clearing, or the apply around it, a guest WLAN
+// can still get its interface name and have its guests disconnected.
+// guestCalm: See calm.
 const (
 	guestEvery  = 10 * time.Second
 	guestSoon   = 2 * time.Second
@@ -31,6 +34,7 @@ const (
 	guestSettle = 30 * time.Second
 	guestUndo   = 6 * time.Minute
 	guestRejoin = 2 * time.Minute
+	guestCalm   = 5 * time.Second
 )
 
 // guestProbe is no interface. While guest WLANs are kept off it is in the
@@ -76,9 +80,10 @@ func (r *guestRuntime) readRadios() error {
 }
 
 // reloading: The Wi-Fi restarts now. netifd still reports the old names for a
-// while, so names gives up none until all are as UCI has them.
+// while, so names gives up none until all have been as UCI has them for a
+// moment (calm).
 func (r *guestRuntime) reloading() {
-	r.settleBy, r.undoBy, r.unsettled = now().Add(guestSettle), now().Add(guestUndo), time.Time{}
+	r.settleBy, r.undoBy, r.unsettled, r.settledAt = now().Add(guestSettle), now().Add(guestUndo), time.Time{}, time.Time{}
 }
 
 // wifi reads the interfaces and lists the guest WLANs: The controller's, and
@@ -119,12 +124,24 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 		live, foreseen, settled = st.GuestIfnames(vaps, r.phys)
 	}
 	ifs = union(live, foreseen)
-	if settled {
-		r.unsettled = time.Time{}
-	} else if r.unsettled.IsZero() {
-		r.unsettled = now()
+	// The names change without an apply too: By a schedule or by hand
+	moved := !slices.Equal(live, r.live)
+	r.live = live
+	if (moved || !settled && r.unsettled.IsZero()) && !now().Before(r.settleBy) {
+		r.settleBy = now().Add(guestSettle)
 	}
-	if !settled && now().Before(r.settleBy) {
+	if !settled {
+		r.settledAt = time.Time{}
+		if r.unsettled.IsZero() {
+			r.unsettled = now()
+		}
+	} else {
+		r.unsettled = time.Time{}
+		if moved || r.settledAt.IsZero() {
+			r.settledAt = now()
+		}
+	}
+	if !r.calm() {
 		ifs = union(ifs, r.guests)
 	}
 	if r.waiting {
@@ -135,7 +152,7 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 
 // every is the wait until the next look at the names.
 func (r *guestRuntime) every() time.Duration {
-	if !r.unsettled.IsZero() && now().Sub(r.unsettled) < guestWatch {
+	if !r.unsettled.IsZero() && now().Sub(r.unsettled) < guestWatch || !r.calm() || len(r.rejoin) > 0 && !r.cleared {
 		return guestSoon
 	}
 	return guestEvery
@@ -148,56 +165,126 @@ func (r *guestRuntime) load(ifs []string, g translate.Guest) error {
 	r.cleared = r.cleared || cleared
 	r.loaded = err == nil || errors.Is(err, openwrt.ErrGuestGateway) || errors.Is(err, openwrt.ErrGuestPortalVLAN)
 	if r.loaded || len(ifs) > 0 && !errors.Is(err, openwrt.ErrGuestOpen) {
-		r.guests, r.policy = ifs, g
+		r.inRules(ifs)
+		r.policy = g
 	}
-	// Without the gateway no guest gets a lease yet. The load that finds it
-	// clears the table again.
-	if r.cleared && r.loaded && !errors.Is(err, openwrt.ErrGuestGateway) {
-		r.cleared, r.rejoin = false, map[translate.VAP]time.Time{}
-		for _, v := range r.starting {
-			r.rejoin[v] = now().Add(guestRejoin)
-		}
-		for _, v := range r.onAir {
-			r.rejoin[v] = now().Add(guestRejoin)
-		}
+	// Without the gateway no guest gets a lease yet
+	if !r.loaded || errors.Is(err, openwrt.ErrGuestGateway) {
+		r.cleared = r.cleared || len(r.rejoin) > 0
+	} else if r.cleared {
+		r.cleared = false
+		r.owe()
 	}
-	r.disconnect()
 	return err
 }
 
-// disconnect makes the guests rejoin once, after their DHCP bindings were
-// cleared. They keep using their lease and would have no access until they
-// renew it. A guest WLAN without an interface name has its turn when it gets
-// one. It is forgotten after guestRejoin, or when it is off or gone.
-func (r *guestRuntime) disconnect() {
-	if r.cleared || !r.loaded {
-		return // the next load that works starts over
+// guestOwed: The guests of a WLAN are to be disconnected, until then. done are
+// the interfaces where that is over.
+type guestOwed struct {
+	until time.Time
+	done  []string
+}
+
+// owe notes the guest WLANs whose guests lost their bindings. They keep using
+// their lease and would have no access until they renew it.
+func (r *guestRuntime) owe() {
+	vaps := slices.Concat(slices.Collect(maps.Keys(r.rejoin)), slices.Collect(maps.Values(r.onAir)), r.starting)
+	r.rejoin = map[translate.VAP]guestOwed{}
+	for _, v := range vaps {
+		r.rejoin[v] = guestOwed{until: now().Add(guestRejoin)}
 	}
-	bss := map[string]string{}
-	for i, v := range r.onAir {
-		if now().Before(r.rejoin[v]) {
-			bss[i] = v.SSID
+}
+
+// applied ends what before began, also when nothing was applied or it was
+// rolled back. The time to disconnect guests starts now: A radar check can
+// have taken longer.
+func (r *guestRuntime) applied() {
+	if r.applying {
+		r.applying = false
+		for v, o := range r.rejoin {
+			o.until = now().Add(guestRejoin)
+			r.rejoin[v] = o
 		}
 	}
-	maps.DeleteFunc(r.rejoin, func(v translate.VAP, end time.Time) bool {
-		return !now().Before(end) || !slices.Contains(r.starting, v) || slices.Contains(slices.Collect(maps.Values(r.onAir)), v)
-	})
-	if len(bss) == 0 {
+}
+
+// calm: netifd has reported the same guest interfaces, as UCI has them, for
+// guestCalm, or there was no such time until settleBy. The kernel can rename an
+// interface later than netifd reports it, and with some drivers the stations
+// stay associated meanwhile.
+func (r *guestRuntime) calm() bool {
+	return !r.settledAt.IsZero() && now().Sub(r.settledAt) >= guestCalm || !now().Before(r.settleBy)
+}
+
+// disconnect makes the guests rejoin once after their DHCP bindings were
+// cleared, when no apply is under way and the names have settled: A station
+// that rejoins before a rename can get its lease where no rule sees it. Until
+// guestRejoin a WLAN waits for its interface name, and for hostapd to have it.
+func (r *guestRuntime) disconnect() {
+	if len(r.rejoin) == 0 || r.applying || r.cleared || !r.loaded || !r.calm() {
 		return
 	}
-	n, err := r.ap.KickGuests(bss)
-	if err != nil {
-		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again, not all could be: %v", n, err)
-	} else if n > 0 {
-		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again", n)
+	n, notes := 0, []string{}
+	for v, o := range r.rejoin {
+		late, wait, ifs := !now().Before(o.until), false, 0
+		for iface, on := range r.onAir {
+			if on != v {
+				continue
+			}
+			ifs++
+			if slices.Contains(o.done, iface) {
+				continue
+			}
+			k, err := r.ap.KickGuests(iface, v.SSID)
+			n += k
+			if !late && (errors.Is(err, openwrt.ErrGuestNotServed) || errors.Is(err, openwrt.ErrGuestOtherSSID)) {
+				wait = true
+				continue
+			}
+			o.done = append(o.done, iface)
+			if err != nil {
+				notes = append(notes, iface+": "+err.Error())
+			}
+		}
+		starting := ifs == 0 && slices.Contains(r.starting, v)
+		switch {
+		case wait || starting && !late:
+			r.rejoin[v] = o
+			continue
+		case starting:
+			notes = append(notes, fmt.Sprintf("%q: no interface name in time", v.SSID))
+		case ifs == 0:
+			notes = append(notes, fmt.Sprintf("%q: off or gone", v.SSID))
+		}
+		delete(r.rejoin, v)
 	}
+	slices.Sort(notes)
+	why := strings.Join(notes, ", ")
+	switch {
+	case n > 0 && why != "":
+		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again (%s)", n, why)
+	case n > 0:
+		log.Printf("GUEST: The DHCP bindings were cleared, %d guests disconnected to ask for a lease again", n)
+	case why != "":
+		log.Printf("GUEST: The DHCP bindings were cleared, nobody was disconnected (%s)", why)
+	}
+}
+
+// inRules notes the interfaces that the rules name now.
+func (r *guestRuntime) inRules(ifs []string) {
+	if !slices.Equal(ifs, r.guests) {
+		log.Printf("GUEST: The rules name %v now, before %v", ifs, r.guests)
+	}
+	r.guests = ifs
 }
 
 // before loads the rules ahead of an apply of p: For the guest interfaces
 // there are and for the names that guest WLANs get by it. When these can
 // neither get their rules nor be cut off, p keeps those guest WLANs off that
 // it would bring on the air, until the rules load, and before returns true.
+// No guest is disconnected until applied.
 func (r *guestRuntime) before(p *translate.Result) (kept bool) {
+	r.applying = true
 	r.reloading()
 	cfg, g, err := r.config()
 	if err == nil && len(g.Devnames) == 0 {
@@ -310,7 +397,7 @@ func (r *guestRuntime) rename(ifs []string, g translate.Guest, fresh bool) bool 
 	if r.loaded && len(r.guests) > 0 {
 		err := r.ap.SetGuestIfs(ifs, fresh)
 		if err == nil {
-			r.guests = ifs
+			r.inRules(ifs)
 			if !fresh {
 				return true
 			}

@@ -811,6 +811,7 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // reached (a daemon on the AP) and the console stays healthy.
 func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
+	defer guests.applied()
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
 	defer syncMesh(ap, cfgPath, apply)
@@ -880,6 +881,7 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		if id != "" {
 			// the rules still have all names from before the apply
 			ap.RollbackNow(id)
+			guests.reloading()
 			guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 			syncACLs(ap, r, blocked)
 		}
@@ -933,6 +935,7 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		if err := ap.RollbackNow(id); err != nil {
 			log.Printf("rollback %s: %v (the timed rollback will still fire)", id, err)
 		}
+		guests.reloading()
 		guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 		syncACLs(ap, r, blocked)
 		if again {

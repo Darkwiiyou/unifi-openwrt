@@ -191,27 +191,19 @@ func TestGuestClearingPortalVLAN(t *testing.T) {
 	}
 }
 
-// kickAP answers for hostapd, by interface.
+// kickAP answers for hostapd: The list, then the count of del_client.
 type kickAP struct {
-	list  map[string]string
-	fail  string // the interface whose del_client fails
-	kicks []string
+	list, count string
+	err         error
+	kicks       []string
 }
 
 func (k *kickAP) Run(cmd string) ([]byte, error) {
-	iface := regexp.MustCompile(`hostapd\.(\S+) `).FindStringSubmatch(cmd)[1]
 	if strings.Contains(cmd, "del_client") {
 		k.kicks = append(k.kicks, cmd)
-		if iface == k.fail {
-			return nil, errors.New("exit status 1")
-		}
-		return nil, nil
+		return []byte(k.count), k.err
 	}
-	out, ok := k.list[iface]
-	if !ok {
-		return nil, errors.New("Not found")
-	}
-	return []byte(out), nil
+	return []byte(k.list), k.err
 }
 
 func (k *kickAP) RunStdin(string, []byte) ([]byte, error) { return nil, errors.New("not used") }
@@ -226,34 +218,29 @@ func hostapdList(ssid string, macs ...string) string {
 
 func TestKickGuests(t *testing.T) {
 	const a, b = "02:00:00:00:00:0a", "02:00:00:00:00:0b"
-	kick := func(iface, macs string) string {
-		return `r=0; for m in ` + macs + `; do ubus call hostapd.` + iface + ` del_client "{\"addr\":\"$m\",\"reason\":3,\"deauth\":true,\"ban_time\":0}" >/dev/null 2>&1 || r=1; done; exit $r`
+	kick := func(macs string) string {
+		return `n=0; for m in ` + macs + `; do ubus call hostapd.phy0-ap1 del_client "{\"addr\":\"$m\",\"reason\":3,\"deauth\":true,\"ban_time\":0}" >/dev/null 2>&1 && n=$((n+1)); done; echo $n`
 	}
 	for _, tc := range []struct {
-		name string
-		bss  map[string]string
-		ap   kickAP
-		n    int
-		want []string
-		err  string
+		name, iface string
+		ap          kickAP
+		n           int
+		want        []string
+		err         string
 	}{
-		{"two interfaces", map[string]string{"phy0-ap1": "Guests", "phy1-ap1": "Guests"},
-			kickAP{list: map[string]string{"phy0-ap1": hostapdList("Guests", "02:00:00:00:00:0B", a), "phy1-ap1": hostapdList("Guests", a), "phy0-ap0": hostapdList("Home", a)}},
-			3, []string{kick("phy0-ap1", a+" "+b), kick("phy1-ap1", a)}, ""},
-		{"an ordinary WLAN has the name", map[string]string{"phy0-ap1": "Guests"}, kickAP{list: map[string]string{"phy0-ap1": hostapdList("Home", a)}}, 0, nil, ""},
-		{"no stations", map[string]string{"phy0-ap1": "Guests"}, kickAP{list: map[string]string{"phy0-ap1": hostapdList("Guests")}}, 0, nil, ""},
-		{"a VLAN bridge", map[string]string{"phy0-ap1": "Guests"}, kickAP{list: map[string]string{"phy0-ap1": ""}}, 0, nil, ""},
-		{"no list", map[string]string{"phy0-ap1": "Guests", "phy1-ap1": "Guests", "phy2-ap1": "Guests"},
-			kickAP{list: map[string]string{"phy1-ap1": "{}", "phy2-ap1": hostapdList("Guests", a)}},
-			1, []string{kick("phy2-ap1", a)}, "phy0-ap1: Not found, phy1-ap1: no station list from hostapd"},
-		{"no clients in the list", map[string]string{"phy0-ap1": "Guests"}, kickAP{list: map[string]string{"phy0-ap1": `{"ssid":"Guests"}` + "\n=== clients\n{}\n"}}, 0, nil, "phy0-ap1: no station list from hostapd"},
-		{"no kick", map[string]string{"phy0-ap1": "Guests", "phy1-ap1": "Guests"},
-			kickAP{fail: "phy0-ap1", list: map[string]string{"phy0-ap1": hostapdList("Guests", a), "phy1-ap1": hostapdList("Guests", b)}},
-			1, []string{kick("phy0-ap1", a), kick("phy1-ap1", b)}, "phy0-ap1: exit status 1"},
-		{"hostile names", map[string]string{"x;reboot": "Guests", "phy0-ap1": "Guests"}, kickAP{list: map[string]string{"phy0-ap1": hostapdList("Guests", "$(reboot)", a)}},
-			1, []string{kick("phy0-ap1", a)}, `bad interface name "x;reboot"`},
+		{"two stations", "phy0-ap1", kickAP{list: hostapdList("Guests", "02:00:00:00:00:0B", a), count: "2\n"}, 2, []string{kick(a + " " + b)}, ""},
+		{"one of them fails", "phy0-ap1", kickAP{list: hostapdList("Guests", a, b), count: "1\n"}, 1, []string{kick(a + " " + b)}, "1 of 2 stations could not be disconnected"},
+		{"no count", "phy0-ap1", kickAP{list: hostapdList("Guests", a)}, 0, []string{kick(a)}, "no count from the disconnect script"},
+		{"a count that cannot be", "phy0-ap1", kickAP{list: hostapdList("Guests", a), count: "2\n"}, 0, []string{kick(a)}, "no count from the disconnect script"},
+		{"an ordinary WLAN has the name", "phy0-ap1", kickAP{list: hostapdList("Home", a)}, 0, nil, ErrGuestOtherSSID.Error()},
+		{"no stations", "phy0-ap1", kickAP{list: hostapdList("Guests")}, 0, nil, ErrGuestNone.Error()},
+		{"no list", "phy0-ap1", kickAP{err: errors.New("exit status 1")}, 0, nil, "exit status 1"},
+		{"no status", "phy0-ap1", kickAP{list: "{}"}, 0, nil, "no station list from hostapd"},
+		{"no clients in the list", "phy0-ap1", kickAP{list: `{"ssid":"Guests"}` + "\n=== clients\n{}\n"}, 0, nil, "no station list from hostapd"},
+		{"a hostile station", "phy0-ap1", kickAP{list: hostapdList("Guests", "$(reboot)", a), count: "1\n"}, 1, []string{kick(a)}, ""},
+		{"a hostile name", "x;reboot", kickAP{list: hostapdList("Guests", a), count: "1\n"}, 0, nil, "bad interface name"},
 	} {
-		n, err := kickGuests(&tc.ap, tc.bss)
+		n, err := kickGuests(&tc.ap, tc.iface, "Guests")
 		got := ""
 		if err != nil {
 			got = err.Error()
@@ -293,8 +280,8 @@ func (s shellAP) Run(cmd string) ([]byte, error) {
 
 func (s shellAP) RunStdin(string, []byte) ([]byte, error) { return nil, errors.New("not used") }
 
-// The scripts as a shell runs them. Guests on a VLAN bridge stay, and one that
-// cannot be disconnected does not keep the next one.
+// The scripts as a shell runs them. Guests on a VLAN bridge stay. A station that
+// cannot be disconnected does not keep the next one, and is not counted.
 func TestKickGuestsScript(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
@@ -308,12 +295,13 @@ func TestKickGuestsScript(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := kickGuests(ap, map[string]string{"phy0-ap1": "Guests", "phy0-ap2": "Guests"}); n != 0 || err == nil {
+	if n, err := kickGuests(ap, "phy0-ap1", "Guests"); n != 1 || err == nil || err.Error() != "1 of 2 stations could not be disconnected" {
 		t.Errorf("%d, %v", n, err)
 	}
-	// not served by hostapd: Nobody to disconnect, and no failure
-	if n, err := kickGuests(ap, map[string]string{"phy0-ap": "Guests"}); n != 0 || err != nil {
-		t.Errorf("not on the air: %d, %v", n, err)
+	for iface, want := range map[string]error{"phy0-ap2": ErrGuestVLAN, "phy0-ap": ErrGuestNotServed} {
+		if n, err := kickGuests(ap, iface, "Guests"); n != 0 || err != want {
+			t.Errorf("%s: %d, %v, want %v", iface, n, err, want)
+		}
 	}
 	calls, _ := os.ReadFile(filepath.Join(ap.dir, "calls"))
 	const want = `call hostapd.phy0-ap1 del_client {"addr":"02:00:00:00:00:0a","reason":3,"deauth":true,"ban_time":0}
@@ -323,7 +311,7 @@ call hostapd.phy0-ap1 del_client {"addr":"02:00:00:00:00:0b","reason":3,"deauth"
 		t.Errorf("got\n%s", calls)
 	}
 	os.WriteFile(filepath.Join(ap.dir, "down"), nil, 0o644)
-	if _, err := kickGuests(ap, map[string]string{"phy0-ap1": "Guests"}); err == nil {
+	if _, err := kickGuests(ap, "phy0-ap1", "Guests"); err == nil || errors.Is(err, ErrGuestNotServed) {
 		t.Error("ubus that does not answer is no failure")
 	}
 }

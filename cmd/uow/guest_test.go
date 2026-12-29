@@ -86,8 +86,9 @@ func guestTest(t *testing.T, wifi ...string) (*guestRuntime, *fakeGuestAP) {
 		t.Fatal(err)
 	}
 	captureLog(t)
-	sleep = func(time.Duration) {}
-	t.Cleanup(func() { sleep = time.Sleep })
+	var slept time.Duration
+	now, sleep = func() time.Time { return time.Now().Add(slept) }, func(d time.Duration) { slept += d }
+	t.Cleanup(func() { now, sleep = time.Now, time.Sleep })
 	return r, ap
 }
 
@@ -130,6 +131,8 @@ func TestGuestFollowsReload(t *testing.T) {
 	r.follow(time.Second)
 	ap.want(t, "some of the old names are left")
 	ap.wifi = []string{"a Home off", "g Guests phy0-ap0", "b IoT phy0-ap1"}
+	r.follow(guestCalm)
+	ap.want(t, "the kernel can still have the old names")
 	r.follow(time.Second)
 	ap.want(t, "the ordinary WLAN has a guest's old name", "names phy0-ap0")
 	// a rollback gives the old name back
@@ -140,7 +143,7 @@ func TestGuestFollowsReload(t *testing.T) {
 	r.follow(time.Second)
 	ap.want(t, "another name", "forget, names guest0 phy0-ap0 phy0-ap1", "load guest0 phy0-ap0 phy0-ap1")
 	// it is not as numbered, so only the end of the wait gives names up
-	r.settleBy = time.Now()
+	r.settleBy = now()
 	r.follow(time.Second)
 	ap.want(t, "the wait is over", "names guest0")
 }
@@ -155,7 +158,10 @@ func TestGuestFollowsInTick(t *testing.T) {
 	ap.want(t, "too soon")
 	r.nextLook = time.Time{}
 	r.tick()
-	ap.want(t, "renamed", "forget, names phy0-ap1", "load phy0-ap1", "load phy0-ap1")
+	ap.want(t, "renamed", "forget, names phy0-ap0 phy0-ap1", "load phy0-ap0 phy0-ap1", "load phy0-ap0 phy0-ap1")
+	sleep(guestCalm)
+	r.tick()
+	ap.want(t, "the old name goes", "names phy0-ap1", "load phy0-ap1")
 	r.nextLook = time.Time{}
 	r.tick()
 	ap.want(t, "no change")
@@ -247,7 +253,7 @@ func TestGuestLoadRetry(t *testing.T) {
 		r.sync()
 		ap.want(t, "failing", "load phy0-ap0", "load phy0-ap0", "load phy0-ap0")
 		for range 3 {
-			if d := time.Until(r.nextLook); d < guestRetry-time.Second || d > guestRetry {
+			if d := r.nextLook.Sub(now()); d < guestRetry-time.Second || d > guestRetry {
 				t.Errorf("%v: tried again in %v", fail, d)
 			}
 			r.nextLook = time.Time{}
@@ -265,7 +271,7 @@ func TestGuestLoadRetry(t *testing.T) {
 		ap.setErr = errors.New("nft: no such table")
 		ap.wifi = []string{"a Home phy0-ap0", "g Guests phy0-ap1"}
 		r.follow(time.Second)
-		ap.want(t, "no table", "forget, names phy0-ap1", "load phy0-ap1")
+		ap.want(t, "no table", "forget, names phy0-ap0 phy0-ap1", "load phy0-ap0 phy0-ap1")
 	}
 }
 
@@ -282,7 +288,7 @@ func TestGuestSectionReusedRollback(t *testing.T) {
 	r.follow(time.Second)
 	r.restore(applied)
 	ap.wifi = []string{"unifi_radio0_1 IoT phy0-ap0"}
-	r.follow(time.Second)
+	r.follow(guestCalm + time.Second)
 	ap.want(t, "rolled back", "names ")
 	r.sync()
 	for range 5 {
