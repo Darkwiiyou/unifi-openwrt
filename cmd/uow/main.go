@@ -394,7 +394,7 @@ func main() {
 	if ap != nil {
 		if _, err := os.Stat(cfgPath); err == nil {
 			syncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
-			guests.sync()
+			guests.synced()
 		}
 		syncFT(ap)
 	}
@@ -823,7 +823,7 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // only at its next look.
 func resyncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncAP(ap, guests, cfgPath, apply, api, base, informURL, blocked)
-	guests.sync()
+	guests.synced()
 	syncFT(ap)
 	scans.rrmSoon()
 }
@@ -835,21 +835,21 @@ func resyncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bo
 func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
 	defer guests.applied()
+	// This read can be empty even if the retry probe just saw a radio.
+	// Leave the schedules, ACLs and interface-dependent services alone too.
+	// The guest rules stay as they are (see guests.synced).
+	r, err := plan(ap, cfgPath)
+	if r.NoRadios {
+		waitForRadios()
+		removeMesh(ap, apply)
+		return
+	}
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
 	if apply {
 		defer syncSNMP(ap, cfgPath)
 	}
-	if apply && !meshUplink {
-		// The AP's own switch, not the controller's policy: No watcher
-		// runs, so a saved uplink goes, whatever happens to the plan.
-		defer func() {
-			if err := ap.RemoveMesh(); err != nil {
-				log.Printf("MESH FAILED: %v", err)
-			}
-		}()
-	}
-	r, err := plan(ap, cfgPath)
+	defer removeMesh(ap, apply)
 	if err != nil {
 		log.Printf("plan: %v", err)
 		return
@@ -993,6 +993,10 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		syncACLs(ap, r, blocked)
 	}
 	if r2, err := plan(ap, cfgPath); err == nil {
+		if r2.NoRadios {
+			waitForRadios()
+			return
+		}
 		log.Printf("after apply: %d change(s) left", len(r2.Ops))
 		replanAfter(len(r2.Ops))
 	}
@@ -1070,6 +1074,10 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 		return translate.Result{}, fmt.Errorf("reading the AP's uci: %w", err)
 	}
 	f := ap.Features()
+	// After an empty list, a failed read is no evidence of recovery.
+	if waitingForRadios && f.Phys == nil {
+		return translate.Result{NoRadios: true}, nil
+	}
 	f.FTRelay = ftRelay != nil
 	f.NoFTPSK, f.NoFTSAE = scans.peers.FTLimits()
 	f.AutoChannel = acsPicks
@@ -1389,6 +1397,18 @@ var meshUplink bool
 // meshHelper: this binary's path when the daemon runs on the AP (-ap local),
 // for the watcher's "uow wire-probe"; empty otherwise.
 var meshHelper string
+
+// removeMesh follows the AP's own switch, not the controller's policy: With
+// mesh_uplink off no watcher runs, so a saved uplink goes, whatever happens to
+// the plan.
+func removeMesh(ap *openwrt.Client, apply bool) {
+	if !apply || meshUplink {
+		return
+	}
+	if err := ap.RemoveMesh(); err != nil {
+		log.Printf("MESH FAILED: %v", err)
+	}
+}
 
 // syncMesh gives the AP-side watcher the site's mesh SSID/PSK (system_cfg
 // mesh.essid + the vwire VAP's aaa.N.wpa.psk) and the 5 GHz radio.

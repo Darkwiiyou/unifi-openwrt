@@ -44,6 +44,8 @@ type simAP struct {
 	broken, sick, stuck bool            // nft loads fail, the radios stay down after an apply, the apply reports an error
 	blind               bool            // the interfaces cannot be read
 	noBridge            bool            // no kmod-nft-bridge
+	noRadios            bool            // netifd lists no radio, whatever is on the air
+	grants              string          // the last ones set
 	guest               map[string]bool // SSIDs with F
 	backup              []simSection
 	reloads, reads      int
@@ -244,6 +246,9 @@ func (s *simAP) wrong() (out []string) {
 }
 
 func (s *simAP) status() string {
+	if s.noRadios {
+		return "{}"
+	}
 	m := map[string]any{}
 	for dev, r := range s.radios {
 		ifs := []any{}
@@ -266,6 +271,22 @@ func quoted(s string) (out []string) {
 	return out
 }
 
+// stations returns the station dump: One guest, on G1.
+func (s *simAP) stations() string {
+	out := "00000000-0000-4000-8000-000000000001\n192.0.2.3 0x1 0x2 02:00:00:00:00:0a * br-lan\n"
+	for _, r := range s.radios {
+		for _, b := range r.air {
+			clients, dump := "", ""
+			if b.ssid == "G1" {
+				clients = `"02:00:00:00:00:0a":{"assoc":true,"authorized":true}`
+				dump = "Station 02:00:00:00:00:0a (on " + b.name + ")\n\tassociated at [boottime]: 123.001s\n"
+			}
+			out += "\nBSS " + b.name + "\n{\"clients\":{" + clients + "}}\nIW\n" + dump
+		}
+	}
+	return out
+}
+
 func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 	uci, ids := s.show()
 	stdin := string(in)
@@ -273,6 +294,10 @@ func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 		s.cleared()
 	}
 	switch {
+	case strings.Contains(cmd, "random/boot_id"):
+		return []byte(s.stations()), nil
+	case strings.HasPrefix(stdin, "flush set bridge unifi_guest authorized"):
+		s.grants = stdin
 	case simKick.MatchString(cmd) && !strings.Contains(cmd, "for o"):
 		return []byte(s.hostapd(cmd)), nil
 	case s.blind && (strings.Contains(cmd, "=== ids") || strings.Contains(cmd, "=== devphy")):
@@ -418,7 +443,7 @@ func newSim(t *testing.T, seed int64) *simAP {
 	s.uci = []simSection{{"radio0", "wifi-device", map[string]string{"band": "2g"}}, {"radio1", "wifi-device", map[string]string{"band": "5g"}}}
 	acls := aclsSynced
 	log.SetOutput(&s.log)
-	t.Cleanup(func() { log.SetOutput(os.Stderr); now, sleep, aclsSynced = time.Now, time.Sleep, acls })
+	t.Cleanup(func() { log.SetOutput(os.Stderr); now, sleep, aclsSynced = time.Now, time.Sleep, acls; resetWait() })
 	now = func() time.Time { return time.Unix(1e9+int64(s.t), 0) }
 	sleep = func(d time.Duration) {
 		for range int(d / time.Second) {
@@ -443,7 +468,7 @@ func (s *simAP) sync() {
 	s.syncing = true
 	syncAP(openwrt.NewFuncClient(s.command), s.run, s.path, true, nil, unifiapi.Health{}, "", nil)
 	s.syncing = false
-	s.run.sync()
+	s.run.synced()
 }
 
 // send has the controller send these WLANs.
@@ -583,6 +608,93 @@ func TestGuestSameSSIDRolledBack(t *testing.T) {
 	}
 	if s.wrong() != nil || s.open > 0 || !slices.Equal(s.ifs, []string{"phy0-ap0"}) {
 		t.Errorf("without rules for %d s, rules on %v", s.open, s.ifs)
+	}
+}
+
+// netifd restarts and lists no radio for 10 minutes, while the guest WLAN stays
+// on the air. Nothing happens to the rules, the bindings and the login.
+func TestGuestNoRadios(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testGuestNoRadios(t, false) })
+	// UCI has a new section, so it promises the guest WLAN another name
+	t.Run("changed by hand, no reload yet", func(t *testing.T) { testGuestNoRadios(t, true) })
+}
+
+func testGuestNoRadios(t *testing.T, byHand bool) {
+	s := newSim(t, 1)
+	s.wlans = []simWLAN{simOn("G1", 0), simOn("O1", 1)}
+	cfg := s.config() + "redirector.status=enabled\nredirector.url=http://192.0.2.1/guest/\n"
+	os.WriteFile(s.path, []byte(cfg), 0o600)
+	s.run.session.S.SystemCfgN = 1
+	s.sync()
+	s.idle(60)
+	const mac = "02:00:00:00:00:0a"
+	x := &s.run.session.S
+	x.Guests = map[string]int64{mac: time.Now().Unix() + 3600}
+	runAction(nil, "guest-auth:"+mac, s.run)
+	login := x.GuestBindings[mac]
+	if login == "" || !strings.Contains(s.grants, mac) {
+		t.Fatalf("no login: %q, %q", login, s.log.String())
+	}
+	if byHand {
+		s.uci = slices.Insert(s.uci, 2, simSection{"hand", "wifi-iface", map[string]string{"device": "radio0", "mode": "ap", "ssid": "hand"}})
+		s.idle(60)
+	}
+	s.kicks, s.open = nil, 0
+	rules, ifs, clearings, reloads := s.loaded, slices.Clone(s.ifs), s.clearings, s.reloads
+	same := func(when string) {
+		t.Helper()
+		if !s.table || s.loaded != rules || !slices.Equal(s.ifs, ifs) || s.clearings != clearings || s.reloads != reloads || s.kicks != nil || s.open > 0 {
+			t.Errorf("%s: rules on %v, want %v, the same: %v, %d clearings, disconnected %v, open for %d s", when, s.ifs, ifs, s.loaded == rules, s.clearings-clearings, s.kicks, s.open)
+		}
+		if x.GuestBindings[mac] != login || !strings.Contains(s.grants, mac) || len(s.run.ifaces) == 0 {
+			t.Errorf("%s: the login is gone: %q, grants %q", when, x.GuestBindings, s.grants)
+		}
+	}
+	s.noRadios = true
+	s.sync()
+	same("empty read")
+	for range 30 {
+		s.idle(20)
+		same("while waiting")
+	}
+	s.sync()
+	same("second empty read")
+	s.run.syncGuests(true) // as after a failure
+	same("retry")
+	s.noRadios = false
+	s.idle(20)
+	same("the radios are back")
+	s.sync()
+	s.idle(300)
+	if !slices.Equal(s.ifs, ifs) || s.clearings != clearings || s.kicks != nil || s.open > 0 || x.GuestBindings[mac] != login || !strings.Contains(s.grants, mac) {
+		t.Errorf("next plan: rules on %v, %d clearings, disconnected %v, open for %d s, login %q", s.ifs, s.clearings-clearings, s.kicks, s.open, x.GuestBindings)
+	}
+}
+
+// The daemon starts with an empty read. After an AP reboot it does not wait for
+// the next plan to load the rules. After its own restart it leaves the rules
+// that are there.
+func TestGuestNoRadiosAtStart(t *testing.T) {
+	for _, reboot := range []bool{true, false} {
+		s := newSim(t, 1)
+		s.send(simOn("G1", 0))
+		s.idle(60)
+		if reboot {
+			s.table, s.ifs, s.marker = false, nil, ""
+		}
+		ifs := slices.Clone(s.ifs)
+		s.noRadios, s.open = true, 0
+		s.restart()
+		s.sync()
+		s.idle(100)
+		if s.table == reboot || !slices.Equal(s.ifs, ifs) || !reboot && s.open > 0 {
+			t.Errorf("reboot %v: rules on %v, open for %d s", reboot, s.ifs, s.open)
+		}
+		s.noRadios, s.open = false, 0
+		s.idle(120) // no plan
+		if !slices.Equal(s.ifs, []string{"phy0-ap0"}) || s.open > int(guestRetry/time.Second)+2 || !reboot && s.open > 0 {
+			t.Errorf("reboot %v: The radios are back: Rules on %v, open for %d s", reboot, s.ifs, s.open)
+		}
 	}
 }
 

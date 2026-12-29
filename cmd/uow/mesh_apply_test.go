@@ -27,6 +27,7 @@ func TestMeshAfterApply(t *testing.T) {
 	for _, tc := range []struct {
 		name, fail, want          string
 		change, logOnly, localOff bool
+		empty                     bool // the AP reports no radios
 	}{
 		{name: "no changes", want: "plan disarm"},
 		{name: "log only", change: true, logOnly: true, want: "plan"},
@@ -37,9 +38,12 @@ func TestMeshAfterApply(t *testing.T) {
 		{name: "confirmed", change: true, want: "plan apply confirm disarm"},
 		{name: "local off", localOff: true, want: "plan remove"},
 		{name: "local off and plan failed", localOff: true, fail: "plan", want: "plan remove"},
+		{name: "no radios", change: true, empty: true, want: "plan"},
+		{name: "local off and no radios", change: true, localOff: true, empty: true, want: "plan remove"},
 		{name: "local off and log only", localOff: true, logOnly: true, want: "plan"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			defer resetWait()
 			meshUplink = !tc.localOff
 			cfg := "mesh.status=disabled\n"
 			if tc.localOff {
@@ -59,7 +63,10 @@ func TestMeshAfterApply(t *testing.T) {
 				var out string
 				switch {
 				case cmd == openwrt.CollectScript():
-					return []byte("=== board\n{}\n"), nil
+					if tc.empty {
+						return []byte("=== board\n{}\n=== wstatus\n{}\n"), nil
+					}
+					return []byte("=== board\n{}\n=== wstatus\n{\"radio0\":{\"up\":true,\"config\":{\"band\":\"2g\"},\"interfaces\":[]}}\n=== devphy\nradio0 phy0\n"), nil
 				case strings.Contains(cmd, "/etc/unifi-openwrt/users"):
 					return []byte("done"), nil
 				case strings.HasPrefix(cmd, "uci show wireless;"):

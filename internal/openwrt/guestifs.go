@@ -25,7 +25,11 @@ type WifiState struct {
 	uci   translate.UCI
 	order []string             // wifi-iface sections as they stand in the file
 	up    map[string]wifiIface // by section, also one that is gone from UCI
+	empty bool                 // netifd listed no radio
 }
+
+// NoRadios: Netifd is restarting and says nothing about the interfaces.
+func (w *WifiState) NoRadios() bool { return w.empty }
 
 // wifiIface has no name while it starts.
 type wifiIface struct{ name, ssid, device string }
@@ -69,6 +73,7 @@ func ParseWifiState(out string) (*WifiState, error) {
 	if err := json.Unmarshal([]byte(js), &radios); err != nil {
 		return nil, fmt.Errorf("wireless state: %w", err)
 	}
+	w.empty = len(radios) == 0
 	for dev, r := range radios {
 		for _, i := range r.Interfaces {
 			sec := i.Section

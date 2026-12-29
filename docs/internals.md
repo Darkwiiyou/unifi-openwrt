@@ -84,7 +84,8 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
    Not closed:
    - After a restart of the AP the Wi-Fi is up before the daemon has loaded
      the rules. When the daemon's first reading fails then, it knows no
-     interface to cut off until a try works, every 30 seconds.
+     interface to cut off until a try works, every 30 seconds. The same goes
+     for a first reading that shows no radio.
    - A guest WLAN whose name changes without an apply has no rules until the
      next look, up to 10 seconds: Its schedule gives it the name of an
      ordinary WLAN, or an ordinary WLAN's schedule moves it to a new one.
@@ -1452,6 +1453,13 @@ count. New ones stay off. The daemon reads the capabilities again after
 once a read succeeds and shows a radio. It logs the cause when it starts waiting and one
 line when it is done. With PMF, an omitted management cipher means
 AES-128-CMAC, so a conflicting local override is cleared.
+
+During a netifd restart the AP can answer with an empty radio list.
+The daemon then skips the whole plan and retries at the same intervals.
+This keeps existing WLANs, RADIUS settings, schedules and MAC lists in
+place until the radios return. A radio reported as switched off counts
+as present. Guest rules that are loaded stay as well, with their bindings and
+logins, and no guest is disconnected. New guest settings wait for the next plan.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies

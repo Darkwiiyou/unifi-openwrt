@@ -66,6 +66,9 @@ func (r *guestRuntime) readRadios() error {
 	if err != nil {
 		return err
 	}
+	if len(snap.Radios) == 0 && len(snap.OffRadios) == 0 {
+		return errors.New("The AP reported no radios")
+	}
 	sections, phys := snap.RadioSections(), map[string]string{}
 	if len(sections) == 0 && len(snap.Radios) > 0 {
 		return errors.New("The wifi-devices of the radios are not known")
@@ -141,7 +144,9 @@ func (r *guestRuntime) names(cfg translate.Cfg) (ifs []string, fresh bool, err e
 			r.settledAt = now()
 		}
 	}
-	if !r.calm() {
+	if r.loaded && st != nil && st.NoRadios() {
+		ifs = r.guests // netifd restarts and says nothing about the names
+	} else if !r.calm() {
 		ifs = union(ifs, r.guests)
 	}
 	if r.waiting {
@@ -276,6 +281,18 @@ func (r *guestRuntime) inRules(ifs []string) {
 		log.Printf("GUEST: The rules name %v now, before %v", ifs, r.guests)
 	}
 	r.guests = ifs
+}
+
+// synced follows every syncAP. When that found no radios, rules that are loaded
+// stay as they are, with their bindings and grants, until the next plan. After
+// a start there are none yet: They are tried again every guestRetry, as the
+// next plan can take longer.
+func (r *guestRuntime) synced() {
+	if !waitingForRadios {
+		r.sync()
+	} else if r.apply && !r.loaded {
+		r.failing, r.nextLook = true, now().Add(guestRetry)
+	}
 }
 
 // before loads the rules ahead of an apply of p: For the guest interfaces

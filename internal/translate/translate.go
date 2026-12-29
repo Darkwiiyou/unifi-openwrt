@@ -100,7 +100,7 @@ type Result struct {
 	// only because the AP's capabilities could not be read, and why. Empty
 	// when no WLAN is waiting for them.
 	EnterpriseDeferred string
-	NoRadios           bool // Features.NoRadios
+	NoRadios           bool // no plan, including schedules and ACLs
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -188,7 +188,12 @@ type Features struct {
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
 // the AP cannot honour are clamped (left off) and noted.
 func Plan(cfg Cfg, cur UCI, f Features) Result {
-	r := Result{NoRadios: f.NoRadios}
+	// During a netifd restart no radio may be visible. An empty wanted
+	// set would disable every WLAN and remove its managed RADIUS options.
+	if f.NoRadios {
+		return Result{NoRadios: true, Notes: []string{"AP reported no radios, skipping plan"}}
+	}
+	var r Result
 	radios := apRadios(cur) // band -> uci radio section
 	phyBand := map[string]string{}
 
