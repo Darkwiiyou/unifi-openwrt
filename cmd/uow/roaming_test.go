@@ -91,7 +91,8 @@ func TestResyncFollowsReload(t *testing.T) {
 	var logged strings.Builder
 	log.SetOutput(&logged)
 	defer log.SetOutput(os.Stderr)
-	resyncAP(ap, filepath.Join(t.TempDir(), "system_cfg.txt"), false, nil, unifiapi.Health{}, "", nil)
+	guests, _ := newGuestRuntime(t, false)
+	resyncAP(ap, guests, filepath.Join(t.TempDir(), "system_cfg.txt"), false, nil, unifiapi.Health{}, "", nil)
 	if ftServing == "before the reload" {
 		t.Error("the relay did not look at hostapd again")
 	}
@@ -106,7 +107,8 @@ func TestResyncFollowsReload(t *testing.T) {
 }
 
 // main cannot run in a test. Check that its loop syncs only with resyncAP,
-// for a new configuration, for an automatic channel and to plan again.
+// for a new configuration, for an automatic channel, to plan again and for guest
+// WLANs that were kept off.
 func TestMainLoopResyncs(t *testing.T) {
 	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
 	if err != nil {
@@ -129,7 +131,7 @@ func TestMainLoopResyncs(t *testing.T) {
 			}
 		}
 	}
-	if calls["resyncAP"] != 3 || calls["syncAP"] != 0 {
-		t.Errorf("the main loop calls resyncAP %d times and syncAP %d times, want 3 and 0", calls["resyncAP"], calls["syncAP"])
+	if calls["resyncAP"] != 4 || calls["syncAP"] != 0 {
+		t.Errorf("the main loop calls resyncAP %d times and syncAP %d times, want 4 and 0", calls["resyncAP"], calls["syncAP"])
 	}
 }

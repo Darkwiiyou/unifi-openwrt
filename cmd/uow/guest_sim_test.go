@@ -1,0 +1,804 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
+	"github.com/antoniocosta/unifi-openwrt/internal/unifiapi"
+)
+
+// simAP is an AP with two radios on a clock of its own. UCI, netifd's report
+// and the air differ while a radio restarts. The SSID of a guest WLAN starts
+// with G, that of an ordinary one with O. One with F is what the controller
+// says now, on the radios where it is.
+type simAP struct {
+	t      int // seconds
+	rnd    *rand.Rand
+	slow   bool // radios can take a minute to restart, or to get on the air
+	uci    []simSection
+	radios map[string]*simRadio
+	table  bool // the guest rules are loaded, for ifs
+	ifs    []string
+	marker string
+	rules  string // the ruleset that is loaded next
+	loaded string
+	sched  []string // sections with a schedule
+	wlans  []simWLAN
+	n      int
+
+	broken, sick, stuck bool            // nft loads fail, the radios stay down after an apply, the apply reports an error
+	blind               bool            // the interfaces cannot be read
+	noBridge            bool            // no kmod-nft-bridge
+	guest               map[string]bool // SSIDs with F
+	backup              []simSection
+	reloads, reads      int
+	open, covered       int // seconds with a guest WLAN on the air without rules, or an ordinary one with them
+	applyTime           int
+	rollbackTime        int
+	rolledBack          int   // when the last rollback was done
+	late                []int // for the next restart: down, named, up
+
+	// survive: Stations stay associated while a radio restarts, and the kernel
+	// renames the interfaces after netifd reports the new names. air has the
+	// kernel's names.
+	survive   bool
+	syncing   bool            // syncAP runs
+	clearings int             // times the learned sets were emptied
+	kickedAt  map[string]int  // the clearing that a guest WLAN was last disconnected for
+	unbound   map[string]bool // guest WLANs with stations that lost their bindings
+	kicks     []string        // interface and SSID
+	bad       []string        // disconnects that should not be
+
+	log  bytes.Buffer
+	run  *guestRuntime
+	path string
+}
+
+var simSchedule = regexp.MustCompile(`(unifi_\w+) off - 0 0`)
+
+type simSection struct {
+	name, kind string
+	opt        map[string]string
+}
+type simBSS struct{ sec, name, ssid string }
+type simRadio struct {
+	air, names []simBSS // on the air, as netifd has them
+	at         []int    // when a restart takes the old ones down, names the new ones, has them on the air
+}
+type simWLAN struct {
+	ssid      string
+	slot      int
+	on, sched bool
+	radios    [2]bool
+}
+
+func (s *simAP) find(name string) *simSection {
+	i := slices.IndexFunc(s.uci, func(x simSection) bool { return x.name == name })
+	if i < 0 {
+		return nil
+	}
+	return &s.uci[i]
+}
+
+func (s *simAP) show() (uci, ids string) {
+	for _, x := range s.uci {
+		uci += "wireless." + x.name + "=" + x.kind + "\n"
+		if x.kind == "wifi-iface" {
+			ids += x.name + "\n"
+		}
+		for k, v := range x.opt {
+			uci += fmt.Sprintf("wireless.%s.%s='%s'\n", x.name, k, v)
+		}
+	}
+	return uci, ids
+}
+
+// bsses are the interfaces that UCI asks for, named as OpenWrt does it.
+func (s *simAP) bsses(dev string) (out []simBSS) {
+	for _, x := range s.uci {
+		if x.kind == "wifi-iface" && s.find(dev).opt["disabled"] != "1" && x.opt["device"] == dev && x.opt["disabled"] != "1" {
+			out = append(out, simBSS{x.name, fmt.Sprintf("phy%s-ap%d", dev[5:], len(out)), x.opt["ssid"]})
+		}
+	}
+	return out
+}
+
+func (s *simAP) reload(all bool) {
+	s.reloads++
+	for _, dev := range []string{"radio0", "radio1"} {
+		r := s.radios[dev]
+		if !all && r.at == nil && slices.Equal(s.bsses(dev), r.air) {
+			continue
+		}
+		down := s.t + s.rnd.Intn(4)
+		if s.slow && s.rnd.Intn(3) == 0 {
+			down += 35 + s.rnd.Intn(20)
+		}
+		named := down + 1 + s.rnd.Intn(5)
+		up := named + s.rnd.Intn(2)
+		if s.survive {
+			up = named + s.rnd.Intn(int(guestCalm/time.Second))
+		}
+		if s.slow && s.rnd.Intn(2) == 0 {
+			up = named + 62 // radar check
+		}
+		r.at = []int{down, named, up}
+		if s.late != nil {
+			r.at = []int{s.t + s.late[0], s.t + s.late[1], s.t + s.late[2]}
+		}
+	}
+}
+
+func (s *simAP) step() {
+	s.t++
+	for dev, r := range s.radios {
+		if r.at == nil || s.t < r.at[0] {
+			continue
+		}
+		r.names = s.bsses(dev)
+		if !s.survive {
+			for _, b := range r.air {
+				delete(s.unbound, dev+" "+b.ssid)
+			}
+			r.air = nil
+		}
+		if s.t < r.at[1] {
+			for i := range r.names {
+				r.names[i].name = ""
+			}
+		}
+		if s.t >= r.at[2] {
+			for _, b := range r.air {
+				if !slices.ContainsFunc(r.names, func(n simBSS) bool { return n.ssid == b.ssid }) {
+					delete(s.unbound, dev+" "+b.ssid)
+				}
+			}
+			r.air, r.at = r.names, nil
+		}
+	}
+	w := s.wrong()
+	if slices.ContainsFunc(w, func(w string) bool { return w[0] == 'G' }) {
+		s.open++
+	}
+	if slices.ContainsFunc(w, func(w string) bool { return w[0] == 'O' }) {
+		s.covered++
+	}
+}
+
+// guestSSID returns the kind of a WLAN. known is false for one with F where
+// the controller does not have it.
+func (s *simAP) guestSSID(ssid, dev string) (guest, known bool) {
+	if ssid[0] != 'F' {
+		return ssid[0] == 'G', true
+	}
+	return s.guest[ssid], slices.ContainsFunc(s.wlans, func(w simWLAN) bool { return w.ssid == ssid && w.radios[dev[5]-'0'] })
+}
+
+// cleared: The learned sets are empty now. Every guest that is associated
+// needs a new lease.
+func (s *simAP) cleared() {
+	s.clearings++
+	for dev, r := range s.radios {
+		for _, b := range r.air {
+			if guest, known := s.guestSSID(b.ssid, dev); guest && known {
+				s.unbound[dev+" "+b.ssid] = true
+			}
+		}
+	}
+}
+
+var simKick = regexp.MustCompile(`hostapd\.([\w.-]+) (get_clients|del_client)`)
+
+// hostapd answers the two scripts of KickGuests. Its objects have the
+// kernel's names. Each interface has one station.
+func (s *simAP) hostapd(cmd string) string {
+	m := simKick.FindStringSubmatch(cmd)
+	for dev, r := range s.radios {
+		for _, b := range r.air {
+			if b.name != m[1] {
+				continue
+			}
+			if m[2] == "get_clients" {
+				return `{"ssid":"` + b.ssid + `"}` + "\n=== clients\n" + `{"clients":{"02:00:00:00:00:0a":{}}}`
+			}
+			key := dev + " " + b.ssid
+			if guest, known := s.guestSSID(b.ssid, dev); s.syncing || known && !guest || s.kickedAt[key] == s.clearings {
+				s.bad = append(s.bad, fmt.Sprintf("%s on %s at %d: during an apply %v, guest %v, clearing %d", b.ssid, b.name, s.t, s.syncing, guest, s.clearings))
+			}
+			s.kickedAt[key] = s.clearings
+			s.kicks = append(s.kicks, b.name+" "+b.ssid)
+			delete(s.unbound, key)
+			return "1\n"
+		}
+	}
+	return "none\n"
+}
+
+// wrong lists the interfaces on the air that break a rule: A guest WLAN
+// without the guest rules, or an ordinary one with them.
+func (s *simAP) wrong() (out []string) {
+	for dev, r := range s.radios {
+		for _, b := range r.air {
+			guest, known := s.guestSSID(b.ssid, dev)
+			if covered := s.table && slices.Contains(s.ifs, b.name); known && covered != guest {
+				out = append(out, map[bool]string{true: "G", false: "O"}[guest]+": "+b.ssid+" on "+b.name)
+			}
+		}
+	}
+	return out
+}
+
+func (s *simAP) status() string {
+	m := map[string]any{}
+	for dev, r := range s.radios {
+		ifs := []any{}
+		for _, b := range r.names {
+			ifs = append(ifs, map[string]any{"section": b.sec, "ifname": b.name, "config": map[string]any{"mode": "ap", "ssid": b.ssid}})
+		}
+		m[dev] = map[string]any{"up": !s.sick, "disabled": s.find(dev).opt["disabled"] == "1", "config": map[string]any{"band": s.find(dev).opt["band"]}, "interfaces": ifs}
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// quoted returns the strings in double quotes.
+func quoted(s string) (out []string) {
+	for i, p := range strings.Split(s, `"`) {
+		if i%2 == 1 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
+	uci, ids := s.show()
+	stdin := string(in)
+	if strings.Contains(stdin, "flush set bridge unifi_guest guest_leases") {
+		s.cleared()
+	}
+	switch {
+	case simKick.MatchString(cmd) && !strings.Contains(cmd, "for o"):
+		return []byte(s.hostapd(cmd)), nil
+	case s.blind && (strings.Contains(cmd, "=== ids") || strings.Contains(cmd, "=== devphy")):
+		return nil, errors.New("ubus: not found")
+	case strings.Contains(cmd, "=== ids"):
+		s.reads++
+		return []byte(uci + "=== ids\n" + ids + "=== status\n" + s.status()), nil
+	case strings.HasPrefix(cmd, "uci show wireless"):
+		return []byte(uci), nil
+	case strings.Contains(cmd, "=== devphy"):
+		return []byte("=== board\n{}\n=== wstatus\n" + s.status() + "\n=== devphy\nradio0 phy0\nradio1 phy1\n"), nil
+	case strings.Contains(cmd, `echo "=== hostapd"`):
+		return []byte(s.status()), nil
+	case strings.Contains(cmd, "brforward"):
+		out := "ip 192.0.2.2\nnet 192.0.2.2/24\nmac 02:00:00:00:00:02\ngateway 192.0.2.1 02:00:00:00:00:01\nport lan1 0x0003\n020000000001 3 0 12 0\n"
+		if s.table {
+			out += "marker " + s.marker + "\ncovered " + strings.Join(s.ifs, "\ncovered ") + "\n"
+		}
+		for _, r := range s.radios {
+			for _, b := range r.air {
+				out += "live " + b.name + "\n"
+			}
+		}
+		return []byte(out), nil
+	case strings.Contains(cmd, "cat > /var/run/unifi-openwrt/guest.nft"):
+		s.rules = stdin
+	case strings.Contains(cmd, "nft_meta_bridge"):
+		return []byte(map[bool]string{false: "yes\n"}[s.noBridge]), nil
+	case strings.Contains(cmd, "nft -f /var/run"):
+		if s.broken {
+			return nil, errors.New("nft: busy")
+		}
+		s.loaded = s.rules
+		if strings.Contains(s.rules, "\ndelete table ") {
+			s.cleared()
+		}
+		_, l, _ := strings.Cut(s.rules, "set guest_ifs {")
+		l, _, _ = strings.Cut(l, "\n")
+		_, m, _ := strings.Cut(s.rules, "chain guest_policy_") // the closed rules have none
+		m, _, _ = strings.Cut(m, " ")
+		s.table, s.ifs, s.marker = true, quoted(l), "guest_policy_"+m
+	case cmd == "nft -f -" && strings.Contains(stdin, "guest_ifs"):
+		if !s.table || s.broken {
+			return nil, errors.New("no table")
+		}
+		s.ifs = quoted(stdin)
+	case strings.Contains(cmd, "nft delete table bridge unifi_guest"):
+		s.table, s.ifs = false, nil
+	case strings.Contains(cmd, "schedule.sh.new"):
+		s.sched = nil
+		for _, m := range simSchedule.FindAllStringSubmatch(cmd, -1) {
+			s.sched = append(s.sched, m[1])
+		}
+	case strings.Contains(cmd, "uci batch"):
+		s.backup = nil
+		for _, x := range s.uci {
+			s.backup = append(s.backup, simSection{x.name, x.kind, maps.Clone(x.opt)})
+		}
+		for l := range strings.SplitSeq(stdin, "\n") {
+			key, val, set := strings.Cut(strings.TrimPrefix(l, "set wireless."), "=")
+			sec, opt, isOpt := strings.Cut(strings.TrimPrefix(key, "delete wireless."), ".")
+			switch x := s.find(sec); {
+			case set && !isOpt && x == nil:
+				s.uci = append(s.uci, simSection{sec, strings.Trim(val, "'"), map[string]string{}})
+			case set && isOpt && x != nil:
+				x.opt[opt] = strings.Trim(val, "'")
+			case isOpt && x != nil:
+				delete(x.opt, opt)
+			}
+		}
+		sleep(time.Duration(s.applyTime) * time.Second)
+		s.reload(false)
+		if s.stuck {
+			return nil, errors.New("timeout")
+		}
+		return []byte("applied\n"), nil
+	case strings.Contains(cmd, "for p in wireless system network"):
+		s.uci, s.sick = s.backup, false
+		s.reload(true)
+		sleep(time.Duration(s.rollbackTime) * time.Second)
+		s.rolledBack = s.t
+	}
+	return nil, nil
+}
+
+func (s *simAP) config() string {
+	out := "radio.1.phyname=wifi0\nradio.1.ieee_mode=11nght20\nradio.2.phyname=wifi1\nradio.2.ieee_mode=11naht20\n"
+	for _, w := range s.wlans {
+		for r, on := range w.radios {
+			if !on {
+				continue
+			}
+			n, status := w.slot*2+r+1, "enabled"
+			if !w.on {
+				status = "disabled"
+			}
+			guest, _ := s.guestSSID(w.ssid, "radio0")
+			out += fmt.Sprintf("wireless.%[1]d.ssid=%[2]s\nwireless.%[1]d.parent=wifi%[3]d\nwireless.%[1]d.devname=ath%[1]d\nwireless.%[1]d.security=none\nwireless.%[1]d.status=%[4]s\naaa.%[1]d.devname=ath%[1]d\naaa.%[1]d.wpa=0\naaa.%[1]d.is_guest=%[5]v\n", n, w.ssid, r, status, guest)
+			if w.sched {
+				out += fmt.Sprintf("wireless.%d.schedule_enabled=enabled\n", n)
+			}
+		}
+	}
+	return out
+}
+
+// change alters one WLAN of the controller.
+func (s *simAP) change() string {
+	s.n++
+	ssid := fmt.Sprintf("%c%d", "GGOOF"[s.rnd.Intn(5)], s.n)
+	s.guest[ssid] = s.rnd.Intn(2) == 0
+	if len(s.wlans) == 0 || s.rnd.Intn(4) == 0 && len(s.wlans) < 4 {
+		slot := 0
+		for slices.ContainsFunc(s.wlans, func(w simWLAN) bool { return w.slot == slot }) {
+			slot++
+		}
+		s.wlans = append(s.wlans, simWLAN{ssid, slot, true, s.rnd.Intn(4) == 0, [2]bool{true, s.rnd.Intn(2) == 0}})
+		return "add " + ssid
+	}
+	i := s.rnd.Intn(len(s.wlans))
+	w := &s.wlans[i]
+	old := w.ssid
+	switch s.rnd.Intn(5) {
+	case 0:
+		s.wlans = slices.Delete(s.wlans, i, i+1)
+		return "remove " + old
+	case 1:
+		w.ssid = ssid // the same section, of either kind
+		return "rename " + old + " " + ssid
+	case 2:
+		w.on = !w.on
+		return fmt.Sprintf("%s on=%v", old, w.on)
+	case 3:
+		s.guest[old] = !s.guest[old]
+		return fmt.Sprintf("%s guest=%v", old, s.guest[old])
+	}
+	w.radios[1] = !w.radios[1]
+	return fmt.Sprintf("%s radio1=%v", old, w.radios[1])
+}
+
+func newSim(t *testing.T, seed int64) *simAP {
+	s := &simAP{rnd: rand.New(rand.NewSource(seed)), guest: map[string]bool{}, kickedAt: map[string]int{}, unbound: map[string]bool{}, radios: map[string]*simRadio{"radio0": {}, "radio1": {}}}
+	s.uci = []simSection{{"radio0", "wifi-device", map[string]string{"band": "2g"}}, {"radio1", "wifi-device", map[string]string{"band": "5g"}}}
+	acls := aclsSynced
+	log.SetOutput(&s.log)
+	t.Cleanup(func() { log.SetOutput(os.Stderr); now, sleep, aclsSynced = time.Now, time.Sleep, acls })
+	now = func() time.Time { return time.Unix(1e9+int64(s.t), 0) }
+	sleep = func(d time.Duration) {
+		for range int(d / time.Second) {
+			s.step()
+		}
+	}
+	r, _ := newGuestRuntime(t, true)
+	s.run = &guestRuntime{session: r.session}
+	s.path = filepath.Join(r.session.StateDir, "system_cfg.txt")
+	s.restart()
+	return s
+}
+
+// restart starts the daemon again. It forgets the guests that it still had to
+// disconnect.
+func (s *simAP) restart() {
+	clear(s.unbound)
+	s.run = &guestRuntime{ap: openwrt.NewFuncClient(s.command), session: s.run.session, apply: true}
+}
+
+func (s *simAP) sync() {
+	s.syncing = true
+	syncAP(openwrt.NewFuncClient(s.command), s.run, s.path, true, nil, unifiapi.Health{}, "", nil)
+	s.syncing = false
+	s.run.sync()
+}
+
+// send has the controller send these WLANs.
+func (s *simAP) send(wlans ...simWLAN) {
+	s.wlans = wlans
+	os.WriteFile(s.path, []byte(s.config()), 0o600)
+	s.sync()
+}
+
+// idle is the main loop.
+func (s *simAP) idle(seconds int) {
+	for i := range seconds {
+		s.step()
+		if i%2 == 0 {
+			s.run.tick()
+		}
+		if i%10 == 0 && s.run.due() {
+			s.sync()
+		}
+	}
+}
+
+func (s *simAP) onAir() (out []string) {
+	for _, dev := range []string{"radio0", "radio1"} {
+		for _, b := range s.radios[dev].air {
+			out = append(out, b.ssid)
+		}
+	}
+	return out
+}
+
+func simOn(ssid string, slot int) simWLAN {
+	return simWLAN{ssid, slot, true, false, [2]bool{true, false}}
+}
+
+// Cases that random changes seldom meet. The guest WLANs on the air have the
+// rules at any time, not only in the end.
+func TestGuestNeverOpen(t *testing.T) {
+	for name, run := range map[string]func(s *simAP) []string{
+		"section deleted by hand": func(s *simAP) []string {
+			s.send(simOn("O1", 0), simOn("G1", 1))
+			s.idle(60)
+			s.uci = slices.DeleteFunc(s.uci, func(x simSection) bool { return x.opt["ssid"] == "G1" })
+			return []string{"O1", "G1"}
+		},
+		"last guest WLAN removed, rolled back": func(s *simAP) []string {
+			s.send(simOn("G1", 0))
+			s.sick = true
+			s.send(simOn("O1", 1))
+			return []string{"G1"}
+		},
+		"guest WLAN renamed, the apply fails": func(s *simAP) []string {
+			s.send(simOn("O1", 0), simOn("G1", 1))
+			s.stuck = true
+			s.send(simOn("G2", 1))
+			return []string{"O1", "G1"}
+		},
+		"radio switched on by hand": func(s *simAP) []string {
+			s.find("radio0").opt["disabled"] = "1"
+			s.send(simOn("G9", 3)) // on radio1, which is wifi0 now
+			s.find("radio0").opt["disabled"] = "0"
+			s.reload(true)
+			s.idle(60)
+			s.send(simOn("O1", 0), simOn("G1", 1))
+			return []string{"O1", "G1"}
+		},
+		"old names for 45 s": func(s *simAP) []string {
+			s.send(simOn("O1", 0), simOn("G1", 1), simOn("O2", 2))
+			s.idle(60)
+			s.late = []int{45, 46, 47}
+			s.send(simOn("G1", 1), simOn("O2", 2))
+			return []string{"G1", "O2"}
+		},
+		"slow apply, an ordinary WLAN gives up its name": func(s *simAP) []string {
+			guest := simOn("G1", 0)
+			s.send(guest, simOn("O1", 1))
+			guest.on = false
+			s.send(guest, simOn("O1", 1))
+			s.idle(60)
+			s.applyTime, s.late = 31, []int{3, 3, 3}
+			s.send(simOn("G1", 0), simOn("O1", 1))
+			return []string{"G1", "O1"}
+		},
+		"last guest WLAN gone, nft loads fail, rolled back": func(s *simAP) []string {
+			guest := simOn("G1", 0)
+			s.send(guest, simOn("O1", 1))
+			s.idle(60)
+			s.broken, s.sick, guest.on = true, true, false
+			s.send(guest, simOn("O1", 1))
+			return []string{"G1", "O1"}
+		},
+		"names move back with a rollback": func(s *simAP) []string {
+			s.send(simOn("O1", 0), simOn("G1", 1), simOn("O2", 2))
+			s.idle(60)
+			s.sick, s.late = true, []int{3, 3, 3}
+			s.send(simOn("G1", 1), simOn("O2", 2))
+			return []string{"O1", "G1", "O2"}
+		},
+		"radio of the section changed by hand": func(s *simAP) []string {
+			s.send(simOn("G1", 0))
+			s.idle(60)
+			s.find("unifi_radio0_1").opt["device"] = "radio1"
+			return []string{"G1"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSim(t, 1)
+			want := run(s)
+			s.idle(1000)
+			if got := s.onAir(); !slices.Equal(got, want) || s.wrong() != nil || s.open > 0 {
+				t.Errorf("on the air %v, want %v. Wrong: %v. Without rules for %d s", got, want, s.wrong(), s.open)
+			}
+			if !strings.Contains(s.loaded, "192.168.0.0/16") {
+				t.Errorf("the LAN is not restricted:\n%s", s.loaded)
+			}
+		})
+	}
+}
+
+// An ordinary WLAN moves to the name a guest WLAN had. It loses the guest
+// rules 5 seconds after netifd has the new names, not only after the apply.
+func TestGuestOrdinaryFreedSoon(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("O1", 0), simOn("G1", 1), simOn("O2", 2))
+	s.idle(60)
+	s.covered, s.late = 0, []int{2, 3, 4}
+	s.send(simOn("G1", 1), simOn("O2", 2))
+	if s.covered > 10 || s.wrong() != nil {
+		t.Errorf("guest rules for %d s, in the end on %v", s.covered, s.wrong())
+	}
+}
+
+// While nft fails, a new guest WLAN stays off, also one that a schedule could
+// switch on. Everything else is applied, once. The log says why, once. When
+// nft works again the guest WLANs come on the air.
+func TestGuestKeptOff(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("O1", 0))
+	s.idle(60)
+	s.broken = true
+	timed := simOn("G2", 2)
+	timed.sched = true
+	reloads := s.reloads
+	s.log.Reset()
+	s.send(simOn("O2", 0), simOn("G1", 1), timed)
+	s.idle(3600)
+	if got := s.onAir(); !slices.Equal(got, []string{"O2"}) || s.open > 0 || len(s.sched) > 0 {
+		t.Errorf("on the air: %v, schedules %v", got, s.sched)
+	}
+	if n, l, p := s.reloads-reloads, strings.Count(s.log.String(), "stay off"), strings.Count(s.log.String(), "PLAN ("); n != 1 || l != 1 || p != 1 {
+		t.Errorf("%d reloads, said %d times, %d plans", n, l, p)
+	}
+	s.broken = false
+	s.idle(120)
+	if got := s.onAir(); !slices.Equal(got, []string{"O2", "G1"}) || s.wrong() != nil || s.open > 0 || len(s.sched) != 1 {
+		t.Errorf("nft works: On the air %v, wrong %v, schedules %v", got, s.wrong(), s.sched)
+	}
+}
+
+// The rules load again, but the apply that brings the guest WLAN on the air is
+// rolled back. It is tried again, not at once.
+func TestGuestKeptOffRetry(t *testing.T) {
+	s := newSim(t, 1)
+	s.broken = true
+	s.send(simOn("O1", 0), simOn("G1", 1))
+	s.broken, s.sick = false, true
+	reloads := s.reloads
+	s.idle(300)
+	if got := s.onAir(); !slices.Equal(got, []string{"O1"}) || s.reloads != reloads+2 {
+		t.Errorf("rolled back: On the air %v, %d reloads", got, s.reloads-reloads)
+	}
+	s.idle(300)
+	if got := s.onAir(); !slices.Equal(got, []string{"O1", "G1"}) || s.wrong() != nil || s.open > 0 || s.run.waiting {
+		t.Errorf("tried again: On the air %v, wrong %v", got, s.wrong())
+	}
+}
+
+// Without kmod-nft-bridge the rules never load, and nothing waits for them.
+func TestGuestNoBridgeNoWait(t *testing.T) {
+	s := newSim(t, 1)
+	s.broken, s.noBridge = true, true
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	if got := s.onAir(); !slices.Equal(got, []string{"G1"}) || s.run.waiting {
+		t.Errorf("on the air %v, waiting %v", got, s.run.waiting)
+	}
+}
+
+// A guest WLAN that is an ordinary one now loses the rules soon after the sync.
+// One that the controller took away is forgotten when a rollback is no longer
+// possible: Switched on by hand after that, it is an ordinary one.
+func TestGuestForgotten(t *testing.T) {
+	s := newSim(t, 1)
+	s.guest["F1"] = true
+	s.send(simOn("F1", 0))
+	s.idle(60)
+	s.guest["F1"] = false
+	s.send(simOn("F1", 0))
+	s.idle(10)
+	if s.wrong() != nil || len(s.run.known) > 0 {
+		t.Errorf("rules on %v, known %v", s.ifs, s.run.known)
+	}
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	s.send(simOn("O1", 1))
+	s.idle(300)
+	if len(s.run.known) != 1 {
+		t.Errorf("forgotten too soon: %v", s.run.known)
+	}
+	s.idle(120)
+	if len(s.run.known) != 0 {
+		t.Errorf("not forgotten: %v", s.run.known)
+	}
+}
+
+// While netifd lags behind UCI the names are read every 2 seconds, after 5
+// minutes of it every 10.
+func TestGuestLookPace(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	if d := s.run.every(); d != guestEvery {
+		t.Errorf("settled: %v", d)
+	}
+	s.uci = append(s.uci, simSection{"hand", "wifi-iface", map[string]string{"device": "radio7", "ssid": "O1"}})
+	s.idle(60)
+	if d := s.run.every(); d != guestSoon {
+		t.Errorf("lagging: %v", d)
+	}
+	s.idle(300)
+	s.reads = 0
+	s.idle(60)
+	if s.reads < 5 || s.reads > 7 {
+		t.Errorf("after 5 minutes: %d readings in a minute", s.reads)
+	}
+}
+
+// Random changes by the controller, by a schedule and by hand, and restarts
+// of the daemon. Two minutes after each, every guest WLAN on the air has the
+// guest rules and no ordinary one does. In every third sequence an apply can
+// meet nft failing, radios that stay down, or an AP that cannot be read. In
+// others the stations survive a restart of the radio: Then no guest WLAN is on
+// the air without the rules for a second. Guests are never disconnected during
+// an apply, nor twice for one clearing, and none is left without a binding.
+func TestGuestSequences(t *testing.T) {
+	kicks, renamed := 0, 0
+	defer func() {
+		if kicks < 30 || renamed < 10 {
+			t.Errorf("only %d disconnects, %d with stations that survive a restart", kicks, renamed)
+		}
+	}()
+	for seed := range int64(180) {
+		s := newSim(t, seed)
+		s.slow = seed%3 == 1
+		s.survive = !s.slow && seed%2 == 0
+		s.uci = append(s.uci, simSection{"default_radio0", "wifi-iface", map[string]string{"device": "radio0", "mode": "ap", "ssid": "OpenWrt"}})
+		s.reload(true)
+		var trace []string
+		for range 1 + s.rnd.Intn(6) {
+			switch k := s.rnd.Intn(10); {
+			case k < 6:
+				trace = append(trace, s.change(), s.change())
+				if seed%3 == 2 {
+					s.broken, s.sick, s.blind = s.rnd.Intn(4) == 0, s.rnd.Intn(4) == 0, s.rnd.Intn(4) == 0
+					trace = append(trace, fmt.Sprintf("broken=%v sick=%v blind=%v", s.broken, s.sick, s.blind))
+				}
+				s.send(s.wlans...)
+				s.idle(s.rnd.Intn(20))
+				s.broken, s.sick, s.blind = false, false, false
+			case k < 8 && len(s.sched) > 0:
+				sec := s.sched[s.rnd.Intn(len(s.sched))]
+				trace = append(trace, "schedule "+sec)
+				if x := s.find(sec); x != nil { // nil: rolled back
+					x.opt["disabled"] = map[bool]string{true: "0", false: "1"}[x.opt["disabled"] == "1"]
+					s.reload(false)
+				}
+			case k < 9:
+				trace = append(trace, "wifi by hand")
+				s.reload(true)
+			default:
+				trace = append(trace, "daemon restart")
+				s.restart()
+				s.sync()
+			}
+			s.idle(130)
+			if w := s.wrong(); w != nil || len(s.bad) > 0 || len(s.unbound) > 0 || len(s.run.rejoin) > 0 {
+				t.Errorf("seed %d: %v, rules on %v, disconnected %v, without a binding %v, owed %v, after %v", seed, w, s.ifs, s.bad, s.unbound, s.run.rejoin, trace)
+				break
+			}
+		}
+		if seed%6 == 0 && s.open > 0 {
+			t.Errorf("seed %d: guests without rules for %d s, after %v", seed, s.open, trace)
+		}
+		kicks += len(s.kicks)
+		if s.survive {
+			renamed += len(s.kicks)
+		}
+	}
+}
+
+// The rename that was seen on hardware, second by second: The stations stay
+// associated, and the kernel has the old name for 4 seconds after netifd
+// reports the new one.
+func TestGuestRenameSurvived(t *testing.T) {
+	s := newSim(t, 1)
+	s.survive = true
+	s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
+	s.idle(60)
+	s.kicks, s.late, s.open = nil, []int{2, 3, 7}, 0
+	clearings := s.clearings
+	s.send(simOn("O1", 0), simOn("G1", 2))
+	s.idle(300)
+	if s.clearings != clearings+1 || !slices.Equal(s.kicks, []string{"phy0-ap1 G1"}) || s.bad != nil || s.open > 0 || len(s.unbound) > 0 || !slices.Equal(s.ifs, []string{"phy0-ap1"}) {
+		t.Errorf("%d clearings, disconnected %v %v, without rules for %d s, without a binding %v, rules on %v", s.clearings-clearings, s.kicks, s.bad, s.open, s.unbound, s.ifs)
+	}
+	// the other direction clears nothing
+	s.kicks = nil
+	s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
+	s.idle(300)
+	if s.clearings != clearings+1 || s.kicks != nil || s.open > 0 || !slices.Equal(s.ifs, []string{"phy0-ap2"}) {
+		t.Errorf("back: %d clearings, disconnected %v, without rules for %d s, rules on %v", s.clearings-clearings, s.kicks, s.open, s.ifs)
+	}
+}
+
+// The daemon restarts between a clearing and the disconnect. The rules are
+// there, so it does not know that guests are to be disconnected.
+func TestGuestRejoinRestart(t *testing.T) {
+	s := newSim(t, 1)
+	s.send(simOn("G1", 0))
+	s.idle(60)
+	s.kicks, s.marker = nil, "other"
+	s.run.reloading() // not calm
+	s.run.sync()
+	if len(s.run.rejoin) != 1 || s.kicks != nil {
+		t.Fatalf("owed %v, disconnected %v", s.run.rejoin, s.kicks)
+	}
+	s.restart()
+	s.sync()
+	s.idle(300)
+	if s.kicks != nil {
+		t.Errorf("disconnected %v", s.kicks)
+	}
+}
+
+// The wait for the names starts at the end of a rollback, which restarts the
+// Wi-Fi once more.
+func TestGuestRollbackSettles(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		s := newSim(t, 1)
+		s.send(simOn("O1", 0), simOn("G1", 1))
+		s.idle(60)
+		s.stuck, s.sick, s.rollbackTime = stuck, !stuck, 10
+		s.send(simOn("G1", 1))
+		if want := time.Unix(1e9+int64(s.rolledBack), 0).Add(guestSettle); s.rolledBack == 0 || !s.run.settleBy.Equal(want) {
+			t.Errorf("stuck %v: the wait ends at %v, want %v", stuck, s.run.settleBy, want)
+		}
+	}
+}

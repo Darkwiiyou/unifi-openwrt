@@ -74,9 +74,10 @@ func TestEnterpriseRetry(t *testing.T) {
 	log.SetOutput(&out)
 	defer log.SetOutput(os.Stderr)
 	ap := openwrt.NewClient(openwrt.Target{Addr: "local"})
+	guests, _ := newGuestRuntime(t, false)
 	sync := func() string {
 		out.Reset()
-		syncAP(ap, cfg, false, nil, unifiapi.Health{}, "", nil)
+		syncAP(ap, guests, cfg, false, nil, unifiapi.Health{}, "", nil)
 		return out.String()
 	}
 	const section = "wireless.unifi_radio0_1"

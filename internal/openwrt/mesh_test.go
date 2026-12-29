@@ -23,7 +23,7 @@ func TestMeshDisarm(t *testing.T) {
 	}
 	// Capture what SyncMesh actually sends, including any extra commands.
 	var commands []string
-	ap := NewCommandClient(func(cmd string, _ []byte) ([]byte, error) {
+	ap := NewFuncClient(func(cmd string, _ []byte) ([]byte, error) {
 		commands = append(commands, cmd)
 		return nil, nil
 	})

@@ -21,7 +21,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
@@ -29,21 +28,22 @@ import (
 
 // State is persisted (mode 600) so a restart keeps the adopted key.
 type State struct {
-	Key        string           `json:"key"`                   // current authkey (hex); secret
-	GCM        bool             `json:"gcm"`                   // encrypt informs with AES-GCM
-	Adopted    bool             `json:"adopted"`               // holds a per-device key
-	Confirmed  bool             `json:"confirmed"`             // the controller has answered with that key
-	CfgVersion string           `json:"cfgversion"`            // echoed in every inform
-	InformURL  string           `json:"inform_url"`            // where to inform
-	Version    string           `json:"version"`               // firmware version we report
-	MgmtCfg    string           `json:"mgmt_cfg"`              // last mgmt_cfg (may hold authkey); secret
-	LED        bool             `json:"led"`                   // mgmt_cfg led_enabled
-	Locating   bool             `json:"locating"`              // UniFi "Locate" active
-	Blocked    []string         `json:"blocked_sta,omitempty"` // blocked client MACs (controller's blocked_sta)
-	Guests     map[string]int64 `json:"guests,omitempty"`      // portal-authorized guest MAC -> expiry (unix s)
-	GuestToken string           `json:"guest_token,omitempty"` // portal cookie key (32 hex), sent in informs; secret
-	HashID     string           `json:"hash_id,omitempty"`     // device hash (16 hex), sent in informs; names us in encrypted syslog
-	SystemCfgN int              `json:"system_cfg_bytes"`
+	Key           string            `json:"key"`                      // current authkey (hex); secret
+	GCM           bool              `json:"gcm"`                      // encrypt informs with AES-GCM
+	Adopted       bool              `json:"adopted"`                  // holds a per-device key
+	Confirmed     bool              `json:"confirmed"`                // the controller has answered with that key
+	CfgVersion    string            `json:"cfgversion"`               // echoed in every inform
+	InformURL     string            `json:"inform_url"`               // where to inform
+	Version       string            `json:"version"`                  // firmware version we report
+	MgmtCfg       string            `json:"mgmt_cfg"`                 // last mgmt_cfg (may hold authkey); secret
+	LED           bool              `json:"led"`                      // mgmt_cfg led_enabled
+	Locating      bool              `json:"locating"`                 // UniFi "Locate" active
+	Blocked       []string          `json:"blocked_sta,omitempty"`    // blocked client MACs (controller's blocked_sta)
+	Guests        map[string]int64  `json:"guests,omitempty"`         // portal-authorized guest MAC -> expiry (unix s)
+	GuestBindings map[string]string `json:"guest_bindings,omitempty"` // MAC -> AP boot, BSS, association time and IPv4
+	GuestToken    string            `json:"guest_token,omitempty"`    // portal cookie key (32 hex), sent in informs; secret
+	HashID        string            `json:"hash_id,omitempty"`        // device hash (16 hex), sent in informs; names us in encrypted syslog
+	SystemCfgN    int               `json:"system_cfg_bytes"`         // bytes confirmed by the current controller
 	// InformAddr: the controller's IPv4 per inform host name, learned when
 	// the inform URL moved to that name; used while the AP cannot resolve it.
 	InformAddr map[string]string `json:"inform_addr,omitempty"`
@@ -73,6 +73,14 @@ func Load(path string) (State, bool, error) {
 			s.Confirmed = true
 		}
 	}
+	if !s.Adopted && s.SystemCfgN > 0 {
+		// Earlier versions retained portal state on removal. Startup will
+		// create a fresh token if the portal is configured.
+		s.SystemCfgN = 0
+		s.GuestToken = ""
+		s.Guests = nil
+		s.GuestBindings = nil
+	}
 	return s, true, nil
 }
 
@@ -90,8 +98,6 @@ func (s State) Save(path string) error {
 
 // Session ties the state to the device description and a boot clock.
 type Session struct {
-	// GuestMu guards S.Guests (the inform loop and the :8882 portal handler).
-	GuestMu  sync.Mutex
 	S        State
 	Dev      inform.Device
 	Boot     time.Time
@@ -148,7 +154,7 @@ func (x *Session) Payload(now time.Time) ([]byte, error) {
 	if x.S.HashID != "" {
 		m["hash_id"] = x.S.HashID
 	}
-	if x.S.GuestToken != "" {
+	if x.S.Adopted && x.S.GuestToken != "" {
 		m["guest_token"] = x.S.GuestToken
 		m["guest_kicks"] = 0
 	}
@@ -228,13 +234,14 @@ type Reply struct {
 
 // Outcome tells the loop what happened and what to do next.
 type Outcome struct {
-	Events    []string      // human log lines (no secrets)
-	Interval  time.Duration // 0 = keep the current interval
-	Immediate bool          // inform again right away
-	Changed   bool          // state changed: save it
-	Reset     bool          // controller sent setdefault (device was removed)
-	Unknown   bool          // the reply was of no type the daemon knows
-	Actions   []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
+	Events               []string      // human log lines (no secrets)
+	Interval             time.Duration // 0 = keep the current interval
+	Immediate            bool          // inform again right away
+	Changed              bool          // state changed: save it
+	Reset                bool          // controller sent setdefault (device was removed)
+	Unknown              bool          // the reply was of no type the daemon knows
+	Actions              []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
+	GuestConfigConfirmed bool          // first full configuration saved since adoption
 	// ServerTime is the controller's clock from the reply (zero = not sent).
 	ServerTime time.Time
 }
@@ -385,11 +392,13 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 		ev += " GCM on"
 	}
 	if r.SystemCfg != "" {
-		x.S.SystemCfgN = len(r.SystemCfg)
 		o.Changed = true
 		path := filepath.Join(x.StateDir, "system_cfg.txt")
 		if err := os.WriteFile(path, []byte(r.SystemCfg), 0o600); err != nil {
 			ev += " (saving system_cfg failed: " + err.Error() + ")"
+		} else {
+			o.GuestConfigConfirmed = x.S.SystemCfgN == 0
+			x.S.SystemCfgN = len(r.SystemCfg)
 		}
 		// keep every version, to see what the controller changed
 		hist := filepath.Join(x.StateDir, "system_cfg.history")
@@ -501,6 +510,16 @@ func (x *Session) upgrade(version, url string, now time.Time, o *Outcome) {
 	o.Immediate = true
 }
 
+func (x *Session) rotateGuestToken(o *Outcome) {
+	if x.S.GuestToken != "" {
+		token, err := NewGuestToken()
+		if err != nil {
+			o.Events = append(o.Events, "portal token unavailable until restart")
+		}
+		x.S.GuestToken = token
+	}
+}
+
 func (x *Session) setdefault(o *Outcome) {
 	x.S.Key = inform.DefaultKeyHex
 	x.S.GCM = false
@@ -508,6 +527,12 @@ func (x *Session) setdefault(o *Outcome) {
 	x.S.Confirmed = false
 	x.S.CfgVersion = "0"
 	x.S.MgmtCfg = ""
+	// Keep the working AP configuration, but require the next controller
+	// to confirm the file before reopening its portal. Retire old grants.
+	x.S.SystemCfgN = 0
+	x.S.Guests = nil
+	x.S.GuestBindings = nil
+	x.rotateGuestToken(o)
 	o.Changed = true
 	o.Immediate = true
 	o.Reset = true
@@ -568,20 +593,23 @@ func (x *Session) cmd(r Reply, js []byte, now time.Time, o *Outcome) {
 			o.Events = append(o.Events, fmt.Sprintf("cmd %s: bad mac %q: ignored", r.Cmd, r.MAC))
 			break
 		}
-		x.GuestMu.Lock()
-		defer x.GuestMu.Unlock()
 		if x.S.Guests == nil {
 			x.S.Guests = map[string]int64{}
 		}
 		o.Changed, o.Immediate = true, true
 		if r.Cmd == "unauthorize-guest" {
 			delete(x.S.Guests, m[0])
+			delete(x.S.GuestBindings, m[0])
+			x.rotateGuestToken(o)
 			o.Actions = append(o.Actions, "guest-unauth:"+m[0])
 			o.Events = append(o.Events, "cmd unauthorize-guest "+m[0])
 			break
 		}
 		end := now.Add(8 * time.Hour).Unix() // the controller's default (expire 480 min)
 		switch {
+		case r.End != 0 && r.End <= now.Unix():
+			o.Events = append(o.Events, "cmd authorize-guest: expired grant ignored")
+			return
 		case r.End > now.Unix():
 			end = r.End
 		case r.Minutes > 0:

@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/antoniocosta/unifi-openwrt/internal/models"
@@ -219,7 +220,7 @@ func main() {
 			Hostname: *hostname, Model: profile.Model, ModelDisplay: profile.Display},
 	}
 	x.Unhandled, x.KnownSection = device.OpenLedger(filepath.Join(*stateDir, "unhandled.json")), translate.Handled
-	guestSession = x
+	var portal *portalService
 	if x.S.HashID == "" {
 		h, err := device.NewHashID()
 		if err != nil {
@@ -245,7 +246,8 @@ func main() {
 			}
 		}
 		if ap != nil {
-			go portalServer(portalListen, ap, x, mac.String(), statePath)
+			portal = &portalService{addr: portalListen, token: x.S.GuestToken, mac: mac.String()}
+			defer portal.stop()
 		}
 	}
 	x.WifiCaps = *wifiCaps
@@ -389,9 +391,14 @@ func main() {
 	if ap != nil && *apply {
 		loadACS(filepath.Join(*stateDir, "auto_channel.json"))
 	}
+	guestTick := time.NewTicker(2 * time.Second)
+	defer guestTick.Stop()
+	guests := guestRuntime{ap: ap, session: x, apply: *apply, portal: portal}
+	cfgPath := filepath.Join(*stateDir, "system_cfg.txt")
 	if ap != nil {
-		if _, err := os.Stat(filepath.Join(*stateDir, "system_cfg.txt")); err == nil {
-			syncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+		if _, err := os.Stat(cfgPath); err == nil {
+			syncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
+			guests.sync()
 		}
 		syncFT(ap)
 	}
@@ -418,6 +425,9 @@ func main() {
 		liveInformURL.Store(x.S.InformURL)
 		disc.observe(x.S.Adopted)
 		next, ok := informOnce(x, client, statePath)
+		if ap != nil && ok && (next.Reset || x.S.CfgVersion == cfgBefore) {
+			guests.afterReply(next)
+		}
 		if ap != nil && time.Since(lastFT) >= 15*time.Second {
 			lastFT = time.Now()
 			syncFT(ap)
@@ -429,23 +439,26 @@ func main() {
 		if ap != nil && *apply && time.Since(acsChecked) >= time.Minute {
 			acsChecked = time.Now()
 			if checkACS(ap) {
-				resyncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+				resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 			}
 		}
 		if ap != nil && *apply && !replanAt.IsZero() && time.Now().After(replanAt) {
 			replanAt = time.Time{}
-			resyncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+			resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
+		}
+		if ap != nil && guests.due() {
+			resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 		}
 		if ok && !ledStarted {
 			ledStarted = true
 		}
 		if ap != nil {
 			for _, a := range next.Actions {
-				runAction(ap, x, a)
+				runAction(ap, a, &guests)
 			}
 		}
-		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, filepath.Join(*stateDir, "system_cfg.txt"))) {
-			resyncAP(ap, filepath.Join(*stateDir, "system_cfg.txt"), *apply, api, base, x.S.InformURL, x.S.Blocked)
+		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, cfgPath)) {
+			resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
 		}
 		if ap != nil {
@@ -537,23 +550,36 @@ func main() {
 				log.Printf("%d bad answer(s) in a row: next inform in %s", errs, wait)
 			}
 		}
-		select {
-		case <-stop:
-			log.Printf("stopped by signal")
-			x.Unhandled.Flush()
-			return
-		case r := <-adoptReqs:
-			o := x.ApplyAdopt(r)
-			liveInformURL.Store(x.S.InformURL)
-			disc.observe(x.S.Adopted)
-			for _, e := range o.Events {
-				log.Print(e)
+		deadline := time.After(wait)
+	waitLoop:
+		for {
+			select {
+			case req := <-portal.requests():
+				guests.authorize(req, statePath)
+				continue
+			case <-guestTick.C:
+				guests.tick()
+				continue
+			case <-stop:
+				log.Printf("stopped by signal")
+				x.Unhandled.Flush()
+				return
+			case r := <-adoptReqs:
+				o := x.ApplyAdopt(r)
+				liveInformURL.Store(x.S.InformURL)
+				disc.observe(x.S.Adopted)
+				for _, e := range o.Events {
+					log.Print(e)
+				}
+				if o.Changed {
+					if err := x.S.Save(statePath); err != nil {
+						log.Printf("saving state: %v", err)
+					}
+				}
+				time.Sleep(time.Second) // let the console finish its SSH job first
+			case <-deadline:
 			}
-			if err := x.S.Save(statePath); err != nil {
-				log.Printf("saving state: %v", err)
-			}
-			time.Sleep(time.Second) // let the console finish its SSH job first
-		case <-time.After(wait):
+			break waitLoop
 		}
 	}
 }
@@ -773,8 +799,9 @@ func syncACLs(ap *openwrt.Client, r translate.Result, blocked []string) {
 // control sockets and drops its neighbour lists. The relay subscribes again
 // when syncAP is done (it waits 20 s or more for the Wi-Fi to come up), not
 // only at its next look.
-func resyncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
-	syncAP(ap, cfgPath, apply, api, base, informURL, blocked)
+func resyncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
+	syncAP(ap, guests, cfgPath, apply, api, base, informURL, blocked)
+	guests.sync()
 	syncFT(ap)
 	scans.rrmSoon()
 }
@@ -783,9 +810,9 @@ func resyncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Clie
 // AP and, when apply is set, applies them with an automatic rollback that is
 // cancelled only if the radios come back, the controller can still be
 // reached (a daemon on the AP) and the console stays healthy.
-func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
+func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
-	defer syncGuest(ap, cfgPath, apply)
+	defer guests.applied()
 	defer syncSteering(ap, cfgPath, apply)
 	defer syncLimits(ap, cfgPath, apply)
 	if apply {
@@ -832,7 +859,11 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if _, live := openwrt.LiveACL(r.Ops, r.ACLs); live && !apply {
 		log.Printf("  note: MAC lists only: would be applied without a Wi-Fi reload")
 	}
+	kept := false // guest WLANs stay off for now
 	if apply {
+		if len(r.Ops)+len(r.Schedules) > 0 {
+			kept = guests.before(&r)
+		}
 		if err := ap.SyncSchedules(r.Schedules); err != nil {
 			log.Printf("SCHEDULES FAILED: %v", err)
 		} else if len(r.Schedules) > 0 {
@@ -843,11 +874,13 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		syncACLs(ap, r, blocked)
 	}
 	if nothingToApply(apply, len(r.Ops)) {
+		guests.waiting = kept
 		if apply {
 			syncMesh(ap, cfgPath)
 		}
 		return
 	}
+	guestIfs := guests.guests // also what a rollback brings back
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
 	if up, _ := ap.WifiHealthy(); !up {
 		// a radio that is down already would fail the 2 s health check of a
@@ -855,11 +888,14 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		ll = openwrt.LiveLists{}
 	}
 	id, how, err := ap.Apply(r.Ops, ll, 5*time.Minute)
+	guests.reloading()
 	if err != nil {
 		log.Printf("APPLY FAILED (rollback armed if it got that far): %v", err)
 		if id != "" {
+			// the rules still have all names from before the apply
 			ap.RollbackNow(id)
-			time.Sleep(10 * time.Second) // the rollback's wifi restarts BSSes
+			guests.reloading()
+			guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 			syncACLs(ap, r, blocked)
 		}
 		return
@@ -869,19 +905,19 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 	if how == "live" {
 		wait = 2 * time.Second // no reload to wait for
 	}
-	time.Sleep(wait)
+	guests.follow(wait)
 	// A network reload drops the SSH session: three more looks. A WLAN that
 	// is still starting (ACS, HT_SCAN, COUNTRY_UPDATE, or siblings waiting on
 	// DFS CAC) gets up to 2.5 minutes more, leaving headroom before the
 	// 5-minute rollback.
-	ok, why := waitWifiHealth(ap.WifiHealth, time.Sleep)
+	ok, why := waitWifiHealth(ap.WifiHealth, guests.follow)
 	if ok && ap.IsLocal() {
 		// The radios say nothing about the wired side: a change to the
 		// address (static to DHCP on a network without a DHCP server) can
 		// leave the AP with healthy radios and no way to the controller.
 		err := reachable(informURL)
 		for try := 0; err != nil && try < 3; try++ { // DHCP may still be asking
-			time.Sleep(10 * time.Second)
+			guests.follow(10 * time.Second)
 			err = reachable(informURL)
 		}
 		if err != nil {
@@ -908,15 +944,17 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		// the same config is tried once more with that channel.
 		again := !acsRetry && pickACS(ap, 0)
 		log.Printf("apply %s: NOT healthy (%s): rolling back now", id, why)
+		guests.restore(guestIfs)
 		if err := ap.RollbackNow(id); err != nil {
 			log.Printf("rollback %s: %v (the timed rollback will still fire)", id, err)
 		}
-		time.Sleep(10 * time.Second) // the rollback's wifi restarts BSSes
+		guests.reloading()
+		guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
 		syncACLs(ap, r, blocked)
 		if again {
 			acsRetry = true
 			defer func() { acsRetry = false }()
-			defer syncAP(ap, cfgPath, apply, api, base, informURL, blocked)
+			defer syncAP(ap, guests, cfgPath, apply, api, base, informURL, blocked)
 		}
 		return
 	}
@@ -924,6 +962,7 @@ func syncAP(ap *openwrt.Client, cfgPath string, apply bool, api *unifiapi.Client
 		log.Printf("apply %s: confirm failed: %v (it will roll back in 5 min)", id, err)
 		return
 	}
+	guests.waiting = kept
 	log.Printf("apply %s: confirmed (%s)", id, why)
 	syncMesh(ap, cfgPath)
 	// A live apply changed only the sections it touched: sync the rest too
@@ -1021,20 +1060,26 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 }
 
 // runAction carries out a controller action on the real AP.
-func runAction(ap *openwrt.Client, x *device.Session, a string) {
+func runAction(ap *openwrt.Client, a string, guests *guestRuntime) {
+	x := guests.session
 	if mac, ok := strings.CutPrefix(a, "guest-auth:"); ok {
-		ttl := time.Until(time.Unix(x.S.Guests[mac], 0))
-		log.Printf("GUEST AUTHORIZED: %s for %s", mac, ttl.Round(time.Minute))
-		if err := ap.AuthorizeGuest(mac, ttl); err != nil {
-			log.Printf("authorize guest: %v", err)
+		if guests.apply {
+			if err := guests.bind(mac, x.S.Guests[mac], netip.Addr{}); err != nil {
+				log.Printf("authorize guest: %v", err)
+				// A failed read or nft run does not end a login that is bound
+				gone := errors.Is(err, errNoGuest)
+				if gone || x.S.GuestBindings[mac] == "" {
+					delete(x.S.Guests, mac)
+					delete(x.S.GuestBindings, mac)
+				}
+				guests.refreshGrants(gone)
+			}
+			guests.saveBindings()
 		}
 		return
 	}
-	if mac, ok := strings.CutPrefix(a, "guest-unauth:"); ok {
-		log.Printf("GUEST UNAUTHORIZED: %s", mac)
-		if err := ap.UnauthorizeGuest(mac); err != nil {
-			log.Printf("unauthorize guest: %v", err)
-		}
+	if _, ok := strings.CutPrefix(a, "guest-unauth:"); ok {
+		guests.refreshGrants(true)
 		return
 	}
 	if mac, ok := strings.CutPrefix(a, "unblock:"); ok {
@@ -1078,13 +1123,16 @@ func runAction(ap *openwrt.Client, x *device.Session, a string) {
 			log.Printf("reboot: %v", err)
 			return
 		}
-		waitForAP(ap, x)
+		guests.portal.stop()
+		if waitForAP(ap, x) {
+			guests.afterReboot()
+		}
 	}
 }
 
 // waitForAP pauses informing while the AP reboots (a real AP goes quiet
 // too), then re-applies the LED state.
-func waitForAP(ap *openwrt.Client, x *device.Session) {
+func waitForAP(ap *openwrt.Client, x *device.Session) bool {
 	time.Sleep(20 * time.Second)
 	deadline := time.Now().Add(5 * time.Minute)
 	for time.Now().Before(deadline) {
@@ -1092,14 +1140,12 @@ func waitForAP(ap *openwrt.Client, x *device.Session) {
 			log.Printf("AP back after reboot (uptime %ds)", s.Uptime)
 			x.Boot = time.Now().Add(-time.Duration(s.Uptime) * time.Second)
 			ledUpdate(ap, x)
-			if guestCfgPath != "" {
-				syncGuest(ap, guestCfgPath, true)
-			}
-			return
+			return true
 		}
 		time.Sleep(5 * time.Second)
 	}
 	log.Printf("AP not back 5 min after reboot; resuming informs anyway")
+	return false
 }
 
 // apHost: the AP address (from -ap), which a static IP must keep.
@@ -1157,56 +1203,6 @@ func syncUsers(ap *openwrt.Client, cfgPath string, apply bool) {
 	}
 	for _, c := range changed {
 		log.Printf("USERS: %s", c)
-	}
-}
-
-// guestSession: the session (for re-adding authorized guests).
-var guestSession *device.Session
-
-// guestCfgPath: system_cfg path, for re-applying guest rules after a reboot.
-var guestCfgPath string
-
-// syncGuest installs the controller's guest-network restrictions on the AP's
-// guest interfaces (nftables bridge table unifi_guest), or removes them.
-func syncGuest(ap *openwrt.Client, cfgPath string, apply bool) {
-	guestCfgPath = cfgPath
-	b, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return
-	}
-	g := translate.GuestPolicy(translate.ParseCfg(string(b)))
-	snap, err := ap.Collect()
-	if err != nil {
-		log.Printf("guest: %v", err)
-		return
-	}
-	byDev := snap.IfnamesByDevname(openwrt.InfoFromCfg(string(b)))
-	var ifs []string
-	for _, d := range g.Devnames {
-		if i := byDev[d]; i != "" {
-			ifs = append(ifs, i)
-		}
-	}
-	if !apply {
-		log.Printf("GUEST (log-only): guest interfaces %v", ifs)
-		return
-	}
-	if err := ap.SetGuest(ifs, g); err != nil {
-		log.Printf("GUEST FAILED: %v", err)
-		return
-	}
-	// the table was rebuilt: put the portal-authorized guests back
-	if guestSession != nil {
-		for m, end := range guestSession.S.Guests {
-			if ttl := time.Until(time.Unix(end, 0)); ttl > 0 {
-				ap.AuthorizeGuest(m, ttl)
-			} else {
-				delete(guestSession.S.Guests, m)
-			}
-		}
-	}
-	if len(ifs) > 0 {
-		log.Printf("GUEST: restrictions on %v (blocked %v; guest DNS -> forwarder on the AP)", ifs, g.Restricted)
 	}
 }
 
@@ -1440,54 +1436,6 @@ func meshWant(cfg translate.Cfg, radio string) (want, ssid, psk string) {
 
 // portalListen: -portal-listen.
 var portalListen string
-
-// portalServer takes the controller's post-login redirect
-// (http://<AP>:8882/redirect?ec=...): it opens the cookie with this AP's
-// guest_token, authorizes the guest's MAC until the cookie's expiry, and sends
-// the browser on to where it was going.
-func portalServer(addr string, ap *openwrt.Client, x *device.Session, apMAC, statePath string) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
-		m, err := device.DecryptEC(x.S.GuestToken, r.URL.Query().Get("ec"))
-		var g device.PortalGuest
-		if err == nil {
-			g, err = device.ParsePortalGuest(m, apMAC, time.Now().Unix())
-		}
-		if err != nil {
-			log.Printf("PORTAL: redirect from %s refused: %v", r.RemoteAddr, err)
-			http.Error(w, "invalid or expired authorization", http.StatusForbidden)
-			return
-		}
-		ttl := time.Until(time.Unix(g.Expire, 0))
-		// copy-on-write: the inform loop reads S.Guests without the lock
-		x.GuestMu.Lock()
-		guests := make(map[string]int64, len(x.S.Guests)+1)
-		for k, v := range x.S.Guests {
-			guests[k] = v
-		}
-		guests[g.MAC] = g.Expire
-		x.S.Guests = guests
-		if err := x.S.Save(statePath); err != nil {
-			log.Printf("PORTAL: saving state: %v", err)
-		}
-		x.GuestMu.Unlock()
-		log.Printf("PORTAL: guest %s authorized for %s (portal login)", g.MAC, ttl.Round(time.Minute))
-		if err := ap.AuthorizeGuest(g.MAC, ttl); err != nil {
-			log.Printf("PORTAL: authorize %s: %v", g.MAC, err)
-		}
-		if strings.HasPrefix(g.URL, "http://") || strings.HasPrefix(g.URL, "https://") {
-			http.Redirect(w, r, g.URL, http.StatusFound)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, "<!doctype html><title>Connected</title><p>You are connected.</p>")
-	})
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Printf("PORTAL: redirect endpoint on %s", addr)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Printf("PORTAL: %v", err)
-	}
-}
 
 // syslogForwarder sends this AP's log to the controller the UniFi way when
 // system_cfg asks for encrypted remote syslog (syslog.remote.encrypt): each

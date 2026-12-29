@@ -3,6 +3,7 @@
 package openwrt
 
 import (
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,30 +15,30 @@ import (
 
 func TestGuestRuleset(t *testing.T) {
 	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}}
-	rs, err := guestRuleset([]string{"phy0-ap2", "phy1-ap2"}, g, []string{"192.168.1.53", "192.168.1.1"}, "08:55:66:77:00:01")
+	rs, err := guestRuleset([]string{"phy0-ap2", "phy1-ap2"}, g, []string{"192.0.2.53", "192.0.2.1"}, guestLAN{mac: "02:00:00:00:00:01"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "192.168.0.0/16, 10.0.0.0/8", "192.168.1.53, 192.168.1.1", "ip daddr @restricted drop", "ether daddr set 08:55:66:77:00:01"} {
+	for _, want := range []string{`"phy0-ap2", "phy1-ap2"`, "10.0.0.0/8, 192.168.0.0/16", "192.0.2.53, 192.0.2.1", "ip daddr @restricted drop", "ether daddr set 02:00:00:00:00:01"} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}
 	}
-	if _, err := guestRuleset([]string{"x; flush ruleset"}, g, nil, ""); err == nil {
+	if _, err := guestRuleset([]string{"x; flush ruleset"}, g, nil, guestLAN{}); err == nil {
 		t.Fatal("bad ifname accepted")
 	}
-	if _, err := guestRuleset([]string{"a"}, translate.Guest{Restricted: []string{"1.2.3.0/24 }"}}, nil, ""); err == nil {
+	if _, err := guestRuleset([]string{"a"}, translate.Guest{Restricted: []string{"1.2.3.0/24 }"}}, nil, guestLAN{}); err == nil {
 		t.Fatal("bad prefix accepted")
 	}
 }
 
 func TestGuestPortalRuleset(t *testing.T) {
-	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}, Portal: true, PortalURL: "http://192.168.1.1:8880/guest/s/default/", PortalHost: "192.168.1.1"}
-	rs, err := guestRuleset([]string{"phy0-ap2"}, g, []string{"192.168.1.53"}, "08:55:66:77:00:01")
+	g := translate.Guest{Restricted: []string{"192.168.0.0/16"}, Portal: true, PortalURL: "http://192.0.2.1:8880/guest/s/default/", PortalHost: "192.0.2.1"}
+	rs, err := guestRuleset([]string{"phy0-ap2"}, g, []string{"192.0.2.53"}, guestLAN{mac: "02:00:00:00:00:01"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ip daddr 192.168.1.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "ether saddr @authorized accept\n\t\tdrop", "ether saddr != @authorized ip daddr != 192.168.1.1 tcp dport 80 meta mark set 0x10000000"} {
+	for _, want := range []string{`iifname @guest_ifs meta ibrname "br-lan" ether type ip tcp dport 8882 meta mark set 0x10000001 meta pkttype set host`, "ip daddr 192.0.2.1 tcp dport { 8880, 8843, 8881, 8882 } accept", "iifname . ether saddr . ip saddr @authorized accept\n\t\tdrop", `iifname @guest_ifs meta ibrname "br-lan" iifname . ether saddr . ip saddr != @authorized ip daddr != 192.0.2.1 tcp dport 80 meta mark set 0x10000000`} {
 		if !strings.Contains(rs, want) {
 			t.Errorf("missing %q in\n%s", want, rs)
 		}
@@ -47,23 +48,49 @@ func TestGuestPortalRuleset(t *testing.T) {
 	}
 }
 
-// GUEST_NFT_OUT=file go test -run TestGuestDump: writes the portal ruleset
-// for `nft -c -f` on a real AP.
+func TestGuestCallbackMark(t *testing.T) {
+	rules := guestNAT()
+	if !strings.Contains(rules, "meta mark 0x10000001 tcp dport 8882 redirect to :8882") || strings.Contains(rules, "%!") {
+		t.Fatal(rules)
+	}
+}
+
+// GUEST_NFT_OUT=file go test -run TestGuestDump: write first install and
+// an identical resync for `nft -c -f` on a real AP.
 func TestGuestDump(t *testing.T) {
 	out := os.Getenv("GUEST_NFT_OUT")
 	if out == "" {
 		t.Skip("GUEST_NFT_OUT not set")
 	}
-	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.168.1.1:8880/guest/s/default/", PortalHost: "192.168.1.1"}
-	rs, _ := guestRuleset([]string{"nosuch-ap9"}, g, []string{"192.168.1.53"}, "08:55:66:77:00:01")
-	os.WriteFile(out, []byte(strings.Replace(rs, "unifi_guest", "unifi_guest_check", -1)), 0o644)
+	g := translate.Guest{Restricted: []string{"192.168.0.0/16", "10.0.0.0/8"}, Portal: true, PortalURL: "http://192.0.2.1:8880/guest/s/default/", PortalHost: "192.0.2.1"}
+	lan := guestLAN{
+		ip: "192.0.2.2", local: "192.0.2.2", addrs: []string{"192.0.2.2"}, mac: "02:00:00:00:00:02",
+		gateway: "192.0.2.1", gatewayMAC: "02:00:00:00:00:01",
+		uplink: "lan1", subnet: netip.MustParsePrefix("192.0.2.0/24"), vlans: []string{"br-uow77"},
+	}
+	var rules string
+	for range 2 {
+		rs, err := guestRuleset([]string{"nosuch-ap9"}, g, []string{"192.0.2.53"}, lan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules += guestNAT() + "\n" + rs
+		_, after, ok := strings.Cut(rs, "chain guest_policy_")
+		if !ok {
+			t.Fatal("missing policy marker")
+		}
+		lan.marker = "guest_policy_" + strings.Fields(after)[0]
+	}
+	if err := os.WriteFile(out, []byte(strings.ReplaceAll(rules, "unifi_guest", "unifi_guest_check")), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // What the controller's guest settings may carry into the ruleset and into
 // the redirect script.
 func TestGuestHostileSettings(t *testing.T) {
 	ok := translate.Guest{Portal: true, PortalHost: "192.0.2.1", PortalURL: "http://192.0.2.1:8880/guest/s/default/"}
-	if _, err := guestRuleset([]string{"a"}, ok, nil, ""); err != nil {
+	if _, err := guestRuleset([]string{"a"}, ok, nil, guestLAN{}); err != nil {
 		t.Fatalf("an ordinary portal was refused: %v", err)
 	}
 	for _, u := range []string{
@@ -72,7 +99,7 @@ func TestGuestHostileSettings(t *testing.T) {
 	} {
 		g := ok
 		g.PortalURL = u
-		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+		if _, err := guestRuleset([]string{"a"}, g, nil, guestLAN{}); err == nil {
 			t.Errorf("portal URL %q was taken", u)
 		}
 	}
@@ -83,7 +110,7 @@ func TestGuestHostileSettings(t *testing.T) {
 		"pre-allow":   {PreAllow: []string{zone}},
 		"IPv6":        {Restricted: []string{"2001:db8::/32"}},
 	} {
-		if _, err := guestRuleset([]string{"a"}, g, nil, ""); err == nil {
+		if _, err := guestRuleset([]string{"a"}, g, nil, guestLAN{}); err == nil {
 			t.Errorf("%s: an address that is not IPv4 was taken", name)
 		}
 	}
@@ -91,7 +118,7 @@ func TestGuestHostileSettings(t *testing.T) {
 
 // When the guest settings cannot be applied the guests are cut off.
 func TestGuestClosed(t *testing.T) {
-	rs, err := guestClosed([]string{"phy0-ap2", "phy1-ap2"})
+	rs, err := guestClosed([]string{"phy0-ap2", "phy1-ap2"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,10 +128,10 @@ func TestGuestClosed(t *testing.T) {
 		}
 	}
 	// both directions of forwarding and the way to the AP itself
-	if strings.Count(rs, "iifname @guest_ifs drop") != 2 || strings.Contains(rs, "jump") || strings.Count(rs, "accept;") != 2 {
+	if strings.Count(rs, "iifname @guest_ifs drop") != 2 || strings.Contains(rs, "jump") || strings.Count(rs, "accept;") != 3 {
 		t.Errorf("the closed ruleset lets something through:\n%s", rs)
 	}
-	if _, err := guestClosed([]string{"x; flush ruleset"}); err == nil {
+	if _, err := guestClosed([]string{"x; flush ruleset"}, ""); err == nil {
 		t.Error("a bad interface name was taken")
 	}
 }
@@ -126,9 +153,14 @@ func TestPortalScriptPid(t *testing.T) {
 			os.WriteFile(filepath.Join(dir, "proc", pid, "cmdline"), []byte(cmdline), 0o644)
 		}
 		s := strings.NewReplacer("/var/run/unifi-portal.pid", dir+"/pid", "/var/run/unifi-openwrt", dir+"/run", "/proc/", dir+"/proc/").Replace(script)
-		pre := "set -e\nkill() { echo \"kill $*\" >> " + dir + "/calls; return 1; }\nuhttpd() { echo started >> " + dir + "/calls; }\nchmod() { :; }\n"
+		pre := "set -e\nkill() { echo \"kill $*\" >> " + dir + "/calls; return 1; }\nuhttpd() { echo stdout; echo stderr >&2; echo started >> " + dir + "/calls; }\nchmod() { :; }\n"
 		os.Remove(filepath.Join(dir, "calls"))
-		out, err := exec.Command(sh, "-c", pre+s+"\necho end").CombinedOutput()
+		out, err := exec.Command(sh, "-c", pre+s+"\nwait\necho end").CombinedOutput()
+		// A real redirector stays up. An inherited pipe keeps Run waiting
+		// for EOF and the inform loop never gets to open the listener.
+		if strings.Contains(string(out), "stdout") || strings.Contains(string(out), "stderr") {
+			t.Errorf("redirector inherited the provisioning pipes: %s", out)
+		}
 		calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 		return string(out) + string(calls), err
 	}

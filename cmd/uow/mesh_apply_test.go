@@ -18,10 +18,10 @@ import (
 // removes it even on a failed plan because the watcher won't be running.
 // Only the AP commands are simulated. synctest advances the apply timers.
 func TestMeshAfterApply(t *testing.T) {
-	oldMesh, oldACL, oldCfg := meshUplink, aclsSynced, guestCfgPath
+	oldMesh, oldACL := meshUplink, aclsSynced
 	oldTC, oldLimits, oldLast, oldIfs, oldAt := shapeUseTC, shapeLimits, shapeLast, shapedIfs, shapeAt
 	t.Cleanup(func() {
-		meshUplink, aclsSynced, guestCfgPath = oldMesh, oldACL, oldCfg
+		meshUplink, aclsSynced = oldMesh, oldACL
 		shapeUseTC, shapeLimits, shapeLast, shapedIfs, shapeAt = oldTC, oldLimits, oldLast, oldIfs, oldAt
 	})
 	for _, tc := range []struct {
@@ -54,7 +54,7 @@ func TestMeshAfterApply(t *testing.T) {
 			}
 			var events []string
 			var applied bool
-			ap := openwrt.NewCommandClient(func(cmd string, _ []byte) ([]byte, error) {
+			ap := openwrt.NewFuncClient(func(cmd string, _ []byte) ([]byte, error) {
 				event := ""
 				var out string
 				switch {
@@ -94,8 +94,10 @@ func TestMeshAfterApply(t *testing.T) {
 				}
 				return []byte(out), nil
 			})
+			guests, _ := newGuestRuntime(t, !tc.logOnly)
+			guests.ap, guests.session.StateDir = ap, filepath.Dir(path)
 			synctest.Test(t, func(t *testing.T) {
-				syncAP(ap, path, !tc.logOnly, nil, unifiapi.Health{}, "", nil)
+				syncAP(ap, guests, path, !tc.logOnly, nil, unifiapi.Health{}, "", nil)
 			})
 			if got := strings.Join(events, " "); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)

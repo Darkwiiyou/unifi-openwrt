@@ -37,19 +37,19 @@ type Target struct {
 }
 
 type Client struct {
-	run func(string, []byte) ([]byte, error)
-	t   Target
-	mu  sync.Mutex
-	c   *ssh.Client
+	t  Target
+	mu sync.Mutex
+	c  *ssh.Client
+	// run stands in for the AP in tests (NewFuncClient)
+	run func(cmd string, stdin []byte) ([]byte, error)
+}
+
+// NewFuncClient is a client whose commands go to run.
+func NewFuncClient(run func(cmd string, stdin []byte) ([]byte, error)) *Client {
+	return &Client{run: run}
 }
 
 func NewClient(t Target) *Client { return &Client{t: t} }
-
-// NewCommandClient uses run for both Run and RunStdin. This lets tests
-// exercise provisioning without a shell, an SSH server or a real AP.
-func NewCommandClient(run func(string, []byte) ([]byte, error)) *Client {
-	return &Client{run: run}
-}
 
 func (cl *Client) conn() (*ssh.Client, error) {
 	if cl.c != nil {

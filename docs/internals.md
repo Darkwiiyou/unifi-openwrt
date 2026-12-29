@@ -48,7 +48,8 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
   own inform sent back to it is refused, as it has no reply type.
 - AES-CBC, used until the controller switches GCM on, has no integrity
   check.
-- The guest portal's cookie format is the controller's.
+- The guest portal's cookie format is the controller's: AES-CBC without an
+  integrity check. The AP can only parse it strictly and limit the tries.
 
 **Rules**
 
@@ -74,16 +75,51 @@ keeps to. A change that breaks one of them is a bug, whatever else it does.
 6. When a security setting cannot be applied as the controller asked, the
    WLAN or the feature stays off. It is never opened with weaker settings.
    A guest WLAN whose rules cannot be built or loaded is cut off: Its
-   clients would otherwise be ordinary clients of the LAN. Not yet closed:
-   The rules are loaded some seconds after a new guest WLAN is on the air,
-   and they are not loaded when the AP cannot be read at that moment.
+   clients would otherwise be ordinary clients of the LAN. The rules are
+   loaded before the apply that starts a guest WLAN, and a failure is tried
+   again every 30 seconds. A guest WLAN that would come on the air, or get
+   another interface name, while neither its rules nor the cut-off can be
+   loaded is kept off. The rest of the apply goes on.
+   Not closed:
+   - After a restart of the AP the Wi-Fi is up before the daemon has loaded
+     the rules. When the daemon's first reading fails then, it knows no
+     interface to cut off until a try works, every 30 seconds.
+   - A guest WLAN whose name changes without an apply has no rules until the
+     next look, up to 10 seconds: Its schedule gives it the name of an
+     ordinary WLAN, or an ordinary WLAN's schedule moves it to a new one.
+   - An interface name that could not be worked out has no rules for a second
+     or two after it appears.
+   - When the names cannot be read just before an apply, the apply goes on. A
+     new guest WLAN then has no rules until a reading works again. That is
+     tried every second during the apply once the radios are known, and
+     otherwise every 30 seconds.
+   - A guest WLAN that the controller takes away is remembered until it is off
+     and 6 minutes have passed, because a rollback can bring it back. The
+     daemon does not remember it over a restart of its own. A rollback can
+     bring back a guest WLAN that its schedule has off. When the schedule
+     switches it on after more than 6 minutes it has no rules until the next
+     configuration from the controller.
+   - One apply makes an ordinary WLAN a guest WLAN and takes it off a radio.
+     When it is rolled back, the WLAN has no rules on that radio until the
+     next configuration from the controller.
+   - The rollback that the AP does by itself, after the daemon has died, does
+     not add the old names.
+   - A guest WLAN that is on the air already stays there when nft fails and
+     its name does not change. Without rules from before it is open.
+   - An interface name of the user's own (`ifname`) with characters other than
+     letters, digits, `.`, `_` and `-` is refused, and no guest rules load.
+   - Without `kmod-nft-bridge` nothing can be cut off. The guest WLAN is on
+     the air and the log says `GUEST FAILED`.
 7. Every listener is named here with who may reach it. The adoption
    responder (TCP 2222 by default): The controller's addresses (the inform
    host, `option console`), the AP's own address, and with discovery the
    AP's subnet for its 15 minutes. Two commands, no shell. `snmpd` (UDP
    161) runs only when the controller switches SNMP on, with its
-   community. The portal callback (TCP 8882): Any host of the LAN
-   and guests, takes only a cookie made with the AP's portal token. The
+   community. The portal callback (TCP 8882) accepts only IPv4 traffic
+   marked by the guest redirect rules while the portal is active. Grants
+   require a valid cookie and the current guest association. Every refused
+   cookie gets the same answer, and refused tries are limited per guest and
+   overall. The
    portal redirector (TCP 8085) and the guest DNS forwarder (5300) listen
    on the AP's address, so any host of the LAN can reach them: The first
    only answers with a redirect to the portal, the second only forwards
@@ -95,7 +131,17 @@ Tests that fail when a rule is broken: Rule 1 `TestInformOnceKey`,
 Rule 3 `TestHistoryNameFromVersion`, `TestGuestHostileSettings`,
 `TestUCIBatchControlCharacters`. Rule 4 `TestNoSharedTempFiles`,
 `TestRuntimeDirectory`. Rule 5 `TestSecretsInThePlanText`,
-`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`. Rule 7 has none yet. A
+`TestUsersScriptUmask`. Rule 6 `TestGuestClosed`,
+`TestGuestMissingGateway`, `TestGuestDHCPServer`,
+`TestGuestUplinkIsNoGuest`, `TestGuestFrameTypes`,
+`TestSetGuestGateway`, `TestGuestPortalVLAN`, `TestSetGuestReadFails`,
+`TestGuestRulesBeforeApply`, `TestGuestRulesInSyncAP`, `TestGuestKeptOff`,
+`TestGuestKeptOffRetry`, `TestGuestNeverOpen`, `TestGuestSequences`, `TestUncovered`,
+`TestGuestIfnamesAfter`, `TestGuestFollowsReload`,
+`TestGuestClosedWhenUnreadable`, `TestGuestLoadRetry`. Rule 7 `TestPortalFilter`,
+`TestPortalFairCallback`, `TestPortalSameAnswer`, `TestPortalClient`,
+`TestPortalLockout`, `TestPortalLimit`, `TestPortalLimitRestart`,
+`TestPortalCookieStrict`, `TestStrictObjectRandom`. A
 change near one of these places adds to them.
 
 Found a hole? See `SECURITY.md`: Report it in private.
@@ -332,6 +378,9 @@ does not loop on the upgrade.
 The daemon goes back to the factory key, `cfgversion` "0" and no
 `mgmt_cfg`, i.e. pending. It never factory-resets OpenWrt and leaves the
 AP's Wi-Fi as it is.
+Removal closes the portal listener, rotates its token and clears guest
+grants. The AP waits for a full configuration after adoption before
+reopening the listener, even if the configuration version is unchanged.
 
 ### Encrypted remote syslog
 
@@ -445,8 +494,8 @@ Known limits:
   once.
 - A plan runs when the daemon starts, when the controller sends a new config,
   and when the daemon plans again by itself (automatic channel, changes left
-  after an apply, Enterprise capabilities that could not be read). A duplicate
-  switched on by hand stays on air until then.
+  after an apply, Enterprise capabilities that could not be read, guest WLANs
+  that were kept off). A duplicate switched on by hand stays on air until then.
 
 **Automatic channel that hostapd cannot choose.** `channel 'auto'` leaves
 the choice to hostapd (ACS). On `mwl8k` (Linksys E4200 v2) hostapd chose
@@ -1428,7 +1477,9 @@ Fast transition stays off for Enterprise WLANs.
 ## Guest WLANs and the guest portal
 
 Code: `internal/translate/guest.go`, `internal/openwrt/guest.go`,
-`internal/device/portal.go`.
+`internal/openwrt/guest_arp.go`, `internal/openwrt/guestifs.go`,
+`internal/openwrt/guestkick.go`, `internal/device/portal.go`,
+`cmd/uow/guest.go`, `cmd/uow/guest_binding.go`, `cmd/uow/portal.go`.
 
 ### Isolation
 
@@ -1441,14 +1492,265 @@ a few `iptables.N.cmd` lines, `ipset` (`guest_restricted` = 224.0.0.0/4 and
 the private ranges, `guest_pre_allow`, `guest_authorized_mac`) and
 `redirector` (the portal URL).
 
-unifi-openwrt mirrors this with an nftables **bridge** table `unifi_guest`
-on the guest interfaces (needs `kmod-nft-bridge`): EAPOL/ARP/DHCP pass, DNS
-goes to a separate DNS-only dnsmasq on the AP (port 5300, nothing listens on
-53, so the LAN sees no new DNS server), pre-allowed ranges pass, IPv6 and
-restricted ranges are dropped, the internet passes. Runtime only,
-re-applied after each sync and reboot, removed when no WLAN is a guest WLAN.
+The `unifi_guest` nftables bridge table filters guest interfaces. It
+requires bridge filtering and connection tracking. EAPOL and DHCP pass.
+On `br-lan` the AP forwards DNS through a separate dnsmasq on port 5300.
+Pre-allowed ranges pass. IPv6 and restricted destinations are dropped. In
+both lists, ranges inside other ranges and duplicates are left out before the
+rules are written, as nft refuses overlapping ranges. The bridge allows
+established or related IPv4 return traffic and drops unsolicited IPv4. These
+rules are runtime only and disappear with the last guest WLAN.
+
+Prefer a routed guest VLAN. On the shared `br-lan` bridge the AP needs
+a learned port and neighbor entry for the default gateway of `br-lan`, and
+an address in its subnet. It pings the gateway before it reads them. If the
+bridge still does not know the port it flushes the neighbor entry and pings
+again, so the gateway has to answer an ARP request. A gateway that drops
+pings is found too. Until all is known the guests on this bridge stay cut
+off, DHCP included. The log says so once per configuration. The daemon
+looks again after 30 seconds and doubles the wait up to 10 minutes. It
+only loads the rules again when the gateway is there, so guests on other
+bridges are not interrupted meanwhile. An AP whose default route does not
+go through `br-lan` or `br-lan.1` never opens the shared bridge. A guest
+interface is never taken as the gateway's port.
+
+Guest frames other than IPv4, ARP and EAPOL are dropped on arrival. That
+includes frames with a VLAN tag, VLAN 0 as well. A bridge that filters VLANs
+would remove the tag after the source checks had missed the packet. The
+802.2 update frame that the Wi-Fi driver sends for a new station is dropped
+too, so the bridge learns the port of a guest that roamed here from its
+first IPv4, ARP or EAPOL frame.
+
+Any host in the subnet of `br-lan` that is not a guest interface of this AP
+may serve DHCP: The gateway, a relay, another server or the AP itself. There
+is no DHCP snooping for the LAN side: A wired host or a client of an
+ordinary WLAN can act as DHCP server for the guests, as it can for every
+other client of the LAN. Replies only pass to a guest that sent the matching
+request within the last minute. Replies from outside the subnet are dropped,
+and so are guests' requests to servers there: A guest could otherwise ask a
+server of its own on the internet for any address. No reply can give a guest
+the address of the gateway, the AP, a DNS server, the portal host or a DHCP
+server. A reply without an address (DHCPINFORM) binds nothing.
+
+Behind a DHCP relay a client sends its first renewal straight to the server.
+If that server is outside the subnet the request is dropped. The client then
+asks by broadcast late in its lease (after 7/8 of it by default), the relay
+answers and the binding is renewed. With a lease of more than about 4.5 days
+the binding ends before that, and the guest is cut off until then.
+The AP drops DHCP server replies that a guest sends, so its guests cannot
+serve DHCP to the guests of another AP either. A client request and
+matching ACK establish the MAC and IPv4 pair. The ACK must start its
+options with the DHCP message type.
+
+A binding ends after 24 hours in which nothing renewed it. An IPv4 packet with
+the bound MAC and address starts the 24 hours again, unless it is a DHCP
+request: There the server's ACK does. ARP alone does not. At the latest a
+binding ends 4 days after the last matching ACK, whatever the guest sends.
+Only an ACK starts the 4 days again. The rules keep two sets for this,
+`guest_leases` (24 hours) and `guest_lease_caps` (4 days), and a binding
+counts only while it is in both.
+
+The server's lease time plays no part, as the rules cannot read it reliably.
+An active binding can outlive the original lease: A guest that keeps sending
+can keep an address after its lease has ended, up to 4 days after the last
+ACK, even if the server has given the address to another client by then. It
+can never use an address that no server gave it.
+
+A release does not end a binding either. A guest can take an address, release
+it and keep the binding for up to 4 days by sending from it. Meanwhile it can
+answer ARP requests for that address from the gateway, the AP and the servers
+named below, so their traffic for a later holder of the address can reach the
+guest instead. The later holder can be an ordinary LAN client, as the guests
+share the address pool with the LAN. With the earlier fixed limit this window
+was 24 hours.
+
+The other way round, a guest that is silent for 24 hours, or that gets no ACK
+for 4 days, loses access until its next DHCP exchange, even if its lease still
+runs. A client that renews at half the lease meets the second limit with
+leases of more than 8 days.
+
+Each set holds 4096 bindings. A guest can fill them: It can collect many
+addresses with one MAC address by request and release, or keep changing its
+MAC address. New guests then get a lease but no access until entries expire.
+Entries in the cap set stay for 4 days, also after that guest has left.
+Existing bindings still renew. A restart of the AP clears both sets, as do
+the changes below.
+
+A DHCP server that has answered a guest stays known for 4 days after its last
+ACK, as long as the binding can last. The guest needs its MAC address to renew.
+
+A sync retains bindings when only the restricted ranges, the pre-allowed
+ranges or the names of the guest interfaces changed. No rule that learns or
+checks a binding reads these ranges. Any other change of the rules clears the
+bindings, their caps, the learned servers and the VLAN hosts: The gateway's
+address, MAC address or port, the subnet, the AP's addresses, the VLAN
+bridges, the portal, or the rules of another version. The list of DNS servers
+and the portal host count too, as no guest may hold the address of a server.
+They are also cleared when a guest interface was there without rules: Its
+guests could have put something in them.
+
+A client that stays associated keeps using its lease and would have no access
+until it renews it. After the sets were cleared, or the first rules loaded,
+the daemon disconnects the stations of the guest WLANs on `br-lan` once
+(`del_client`, reason 3, no ban), so that they rejoin and ask for a lease.
+It checks the SSID in hostapd first, so an ordinary WLAN that has the name of a
+guest interface is left alone. When this happens:
+
+- Not from the moment the rules are loaded before an apply until the apply is
+  confirmed, rolled back or given up. With some drivers the stations stay
+  associated while the Wi-Fi reloads and an interface is renamed. A guest that
+  rejoins before the rename can get its lease where no rule sees it. The guests
+  are without access until then: The check of an apply that reloads the
+  Wi-Fi takes at least 20 seconds, with a radar check up to a few minutes.
+- When netifd has reported the same guest interfaces, as UCI has them, for 5
+  seconds. When it never does, 30 seconds after the reload or the last
+  change of the names.
+- While the gateway is not known the daemon waits, as there is no DHCP either.
+- For 2 minutes from the clearing, or from the end of the apply around it, a
+  guest WLAN waits for its interface name, and for hostapd to serve it under
+  that name with its SSID. Then it is given up. When it is off or gone it is
+  given up at once.
+
+Clearings before the disconnect count as one. A disconnect that fails is not
+tried again. Where the reload drops the stations anyway they can be
+disconnected once more, although they have a new lease by then. A restart of
+the daemon between the clearing and the disconnect loses it: The guests then
+have no access until they renew their lease or reconnect.
+
+The log says how many guests were disconnected, with what failed, or
+`nobody was disconnected` and why: No stations, not served by hostapd, another
+SSID, no interface name in time, off or gone, or on a VLAN bridge. It also has
+a line for each change of the interface names in the rules.
+
+The daemon forgets the portal login of a disconnected guest. On hardware the
+controller sent it again when the guest rejoined: The AP reports the guest in
+`sta_table` with `authorized` false, and `authorize-guest` brings the login
+back. If a controller does not send it, the guest logs in again.
+
+While the AP knows the gateway's MAC address, guest frames from that address
+are dropped, so an ordinary frame cannot move the gateway to a guest port in
+the bridge's table. A table that closes the guest network because the AP's
+settings could not be read has no such rule.
+
+Known limits:
+
+- The bridge learns from a frame to `01:80:c2:00:00:0e` (LLDP) before any
+  rule sees it. With such frames a guest that uses the gateway's MAC address
+  can still move the gateway to its own port (seen on kernel 6.12, the other
+  `01:80:c2:00:00:0x` addresses were stopped). If the rules are loaded at such
+  a moment the guests on `br-lan` are cut off until the gateway is found
+  again, which can be up to 10 minutes after the frames stop, and are then
+  disconnected once.
+- With a lease of more than 8 days a client that renews at half time loses
+  access 4 days after its last ACK until it renews. The daemon does not
+  disconnect it then.
+
+An AP reboot or roaming to this AP requires a new DHCP exchange. Bindings are
+local to each AP, and many clients do not repeat DHCP when they roam within
+one SSID. Such a guest has no access on the new AP until it does. Static IPv4
+guests on this bridge cannot use this path.
+
+Shared-LAN guest ARP is limited to the AP, the gateway, the LAN's DNS
+servers as the AP knows them, the portal host and the DHCP servers that
+have answered a guest. A guest needs the MAC address of a DNS server on its
+own subnet before it can send the query that the AP intercepts. What guests
+may send to these hosts does not change. Other pre-allowed hosts on the
+same subnet cannot be resolved. The bridge tracks requests for ten seconds
+and only passes corresponding replies. Tagged guest networks on separate
+`br-uow` bridges use their own DHCP and gateway infrastructure. Apply
+inter-network access rules at their router.
+
+The AP has no address on a `br-uow` bridge, so it cannot intercept DNS or
+web traffic there: nft `redirect` drops a packet that arrives on an
+interface without an IPv4 address. Guests on a VLAN ask their network's own
+DNS server. Public servers are reachable anyway. A server with a private
+address is in the restricted ranges, so port 53 (UDP and TCP) is opened to
+hosts that the AP sees in the guests' own network: The bridge notes the MAC
+and IPv4 address of each host whose ARP reaches a guest port from outside
+the guest ports, for an hour after the last ARP or DNS packet, and both must
+match. While the host's address is in the restricted ranges all its other
+ports stay closed, the router's own pages included. A private DNS server in
+another network is reachable only if the AP uses it too or the controller's
+pre-authorization list names it. On a network whose router answers ARP for
+other networks (proxy ARP) port 53 opens to those as well.
+
+A guest of another AP arrives on the uplink and does not count as a guest
+here. If it takes the router's MAC address and sends an ARP request with a
+private sender address, it opens port 53 of that address behind the router
+to the guests of this AP, until an hour after the last use. The router must
+block what guests may not reach.
+
+When the bindings are cleared the learned hosts are too. DNS to a private server
+on the guest VLAN then fails until the router's next ARP. In a test it came
+back by itself after about 30 seconds.
+
+`br-lan` may have several subnets. The rules use the AP's address in the
+gateway's subnet, as the kernel asks for a guest's MAC address from there.
+The DNS forwarder listens on the first address, where nft `redirect` sends
+the queries.
+
+### When the rules are loaded
+
+The rules name interfaces, and a rule can be loaded before its interface
+exists. OpenWrt (23.05 and later) numbers a radio's AP interfaces in the
+order of their UCI sections and skips the disabled ones (`phy0-ap0`,
+`phy0-ap1`), so the names after an apply can be worked out from the plan.
+
+- Before an apply: For the guest interfaces there are and for the names the
+  guest WLANs get. When the present names of a radio are not as worked out,
+  all its names count that no ordinary WLAN holds. The rules of a VLAN
+  bridge that the apply creates come with the sync after it. Until then its
+  guests are cut off.
+- While the Wi-Fi restarts: The daemon reads the names from netifd every
+  second. The SSID and the radio decide which are guests', also for an
+  interface whose section is gone from UCI. It adds a new name of a guest
+  WLAN at once. It takes a name out only when netifd has every WLAN that is
+  on in UCI under the expected name and SSID and no other, as netifd reports
+  old names for a while, and has the same guest interfaces for 5 seconds, as
+  the kernel can rename an interface later than netifd reports it. After 30
+  seconds it no longer waits for that, but
+  the name that a guest WLAN is going to get stays under the rules. The
+  change is one transaction on the set `guest_ifs`. Before a rollback the
+  names from before it are added again.
+- An ordinary WLAN whose name a guest WLAN takes over has guest rules from
+  before the apply on. When it stays on under another name, that lasts until
+  about 5 to 8 seconds after netifd has the new names. This is the price for never leaving a guest without rules under its
+  old name. The same goes for a change by a schedule or by hand. When
+  the apply switches it off, it lasts until the interface is gone. With
+  a netifd that took up to 55 seconds for this, a simulation saw 53 seconds.
+- Every 10 seconds in the main loop, and every 2 seconds while names are kept or
+  guests are to be disconnected, and for up to 5 minutes while netifd lags
+  behind UCI (for good with a section on a radio that does
+  not exist, then every 10 seconds again): The names are read again, for a WLAN schedule
+  or a Wi-Fi restart by hand. A guest WLAN that is off by its schedule keeps
+  the name it will get under the rules, unless an ordinary WLAN holds it.
+- When neither the rules nor the cut-off can be loaded before an apply: The
+  sections of the guest WLANs that would get a name without rules are
+  switched off (`disabled=1`), and their schedules are left out. A guest WLAN
+  on the air whose name the apply changes is switched off too, for 30 seconds
+  or more, as it would come back without rules. The log says once
+  `GUEST: [...] stay off`. The daemon tries the rules every 30 seconds
+  without touching the Wi-Fi, and switches the WLANs on when they load. When
+  that apply fails it is tried again every 6 minutes. To get out of this,
+  repair what the `GUEST FAILED` line names (see what `nft` says on the AP),
+  or switch the guest WLAN off in the controller.
+- An ordinary WLAN can have guest rules for longer: While nft fails and it
+  has a guest WLAN's old name (a simulation saw 351 seconds). When the rules
+  of the last guest WLAN could not be deleted, until the next change. When the
+  controller takes a guest WLAN away and someone switches its section on by
+  hand within 6 minutes, as long as it is on. When the controller has the same
+  SSID on one radio for a guest and an ordinary WLAN and both are on, always.
+- After a failure: Tried again with the next reading while an apply waits for
+  the Wi-Fi, and otherwise every 30 seconds. When the AP cannot be read,
+  loaded rules of the same settings stay in force. Otherwise the daemon
+  tries to cut off the guest interfaces it knows.
 
 ### Portal
+
+The portal works on `br-lan` only. The controller sends one portal setting
+for all guest WLANs of the AP. While it is on, guest WLANs on a VLAN are cut
+off, DHCP included, and the log says `GUEST: Guest WLANs on a VLAN are cut
+off: The guest portal is not supported on a guest VLAN yet`.
 
 With the site's guest portal on, unauthorized guests may only reach DHCP,
 DNS and the controller's portal ports (8880, 8843, 8881, 8882); their port 80
@@ -1462,17 +1764,99 @@ After a successful portal login the controller does **not** send
 address, not the AP's. So the AP intercepts guests' TCP 8882 whatever the
 destination and answers it on its own `:8882` (`-portal-listen`).
 
+The listener runs only for an adopted AP applying portal policy on an active
+guest interface. The AP marks intercepted IPv4 callbacks with `0x10000001`.
+A Linux socket filter checks that mark before accepting a connection.
+Direct connections and ordinary HTTP redirect traffic cannot occupy callback
+slots. If the filter cannot attach the listener stays closed. A remote
+daemon cannot receive these marks from a different host. Run the listener
+on the AP and reserve the mark for this path.
+
+The listener allows 16 concurrent connections in total,
+two per source IP and eight opens per source per one-second window. It
+tracks up to 64 sources and evicts the oldest idle record when full.
+Clients behind one NAT share a quota. The listener disables keep-alive,
+sets read and write deadlines, and accepts GET requests with a request target
+up to 8 KiB and cookie up to 4096 bytes. The inform loop processes up to four
+queued requests, skips repeated grants, and limits new grants to five per
+second and 512 active portal clients. If the queue is full or a long apply
+keeps the inform loop busy for five seconds, the portal returns HTTP 503
+with `Retry-After: 5`. Expired requests still in the queue are discarded.
+A listener bind failure schedules a retry on a successful inform at least
+30 seconds later. Remote reboot recovery honors log-only mode and leaves
+the listener closed in that mode. A grant already active in the firewall
+remains valid in memory if saving it fails. It may be lost on restart.
+
 The cookie: The guest context as JSON plus `\n` (`mac`, `ap`, `url`, `ssid`,
 `t`, `expire` in Unix seconds, `kicks`, ...), AES-128-CBC with PKCS#5
 padding, key = IV = the hex-decoded **`guest_token`**, base64url without
 padding. The AP makes up the token (32 upper-case hex digits, kept in its
-state as a secret) and reports it with `guest_kicks` in every inform; the
+state as a secret) and reports it with `guest_kicks` after adoption. The
 controller copies both to the device record. Without the token the login
 can never reach the AP.
 
 The AP decrypts the cookie, checks `ap` is its own MAC and that it has not
-expired, adds the client to the nftables `authorized` set with the remaining
-time as timeout, and redirects to `url`. A forged cookie gets 403.
+expired, installs the grant and redirects to `url`. The timeout uses whole seconds rounded down. The daemon declines
+a grant with less than one second left and ignores expired controller
+deadlines even when the same command includes a duration.
+
+CBC does not show that a cookie was altered, so:
+
+- The text must be one JSON object, no top-level key twice, with `mac` and
+  `ap` as one MAC each and `expire` as a whole number or a text of digits
+  only.
+- The text must be valid UTF-8. A real login with a non-ASCII SSID has not
+  been tested on hardware.
+- When `/proc/net/arp` has a MAC for the sender's address, the cookie must
+  name it. Without an entry the check of the association below decides.
+- Every refused cookie gets the same 403. The reason is only in the AP's
+  log, at most 5 lines at once and then one a minute. HTTP 503 means that the
+  cookie was valid and no grant was made, for example without a matching
+  association. It does not count as refused.
+- A guest has 5 refused requests in 15 minutes, then it gets the 403 unread
+  until the 15 minutes are over, also with a valid cookie. What counts is the
+  MAC in `/proc/net/arp`, so a new address gives no new tries. Without an
+  entry the address counts. Guests behind one repeater or NAT share the
+  tries. The last refused cookie again (a page loaded again) does not count.
+  For that the daemon keeps 16 bytes of its SHA-256 in memory.
+- Over all guests, first tries are limited to 300 at once and one per 3 s,
+  further tries to 20 at once and one per 10 s. A valid cookie takes nothing
+  from either.
+  - The first tries run out with more than 300 new clients that send wrong
+    cookies, then more than one every 3 s. New guests are refused while that
+    lasts. One device can do it by changing its MAC, slowly, as each MAC
+    needs a DHCP lease.
+  - Each client has 4 further tries, so 5 hostile clients can use them up for
+    a moment and about 23 can keep them used up. A guest with an earlier
+    refusal can then get 403 on a valid cookie until the budget refills. New
+    guests are not affected.
+- The counts outlive a restart of the listener, not of the
+  daemon.
+
+A new grant requires an authorized hostapd association on a guest
+interface, an unambiguous IPv4 neighbor and the association start time
+reported by `iw` in AP boot time. The callback source must match the
+neighbor IP. The firewall matches the interface, MAC and IPv4 together.
+The daemon records the boot ID and association start time with the grant.
+Restarting the daemon retains access only for an unchanged association.
+A reconnect, roam or missing neighbor can require a fresh login. Guests of
+an interface that hostapd does not serve at the moment keep their login
+without access. After a failed read of the associations or a failed
+firewall update the daemon keeps the logins and renews the entries when it
+works again. If that happens while a guest is being removed, all guests
+lose access until then.
+
+The inform loop rechecks active grants every two seconds while idle.
+Each firewall entry expires within six seconds without renewal. A long
+apply can interrupt access. A change between checks can leave a short
+interval of access until the next check or timeout. These checks cannot
+authenticate an individual device on an open or shared-password WLAN.
+Use individual credentials such as 802.1X where that guarantee matters.
+
+On `unauthorize-guest` the daemon removes the grant and rotates the AP's
+portal token. It discards the old listener queue. Outstanding redirects
+on this AP expire, including logins in progress. Other active grants
+remain valid. New logins can resume once the controller sees the new token.
 
 ## RF scan and 802.11k neighbour list
 
