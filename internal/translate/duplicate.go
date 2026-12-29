@@ -59,6 +59,10 @@ func preferWLAN(cfg Cfg, vlanNet map[string]string, a, b string) string {
 			r += 4
 		}
 		enc, _ := encryption(cfg, aaa)
+		if radio := cfg[w+"parent"]; enterpriseRequested(cfg, aaa) {
+			enc, _, _ = enterprise(cfg, n, "", vlanNet[cfg[w+"devname"]], []string{"1"},
+				Features{RADIUS: true, EAPSHA256: true, DynamicVLAN: true, APVLAN: map[string]bool{radio: true}})
+		}
 		if _, problem := privateKeys(cfg, n, enc, vlanNet[cfg[w+"devname"]], Features{}); enc != "" && problem == "" {
 			r += 2
 			if enc != "none" {
