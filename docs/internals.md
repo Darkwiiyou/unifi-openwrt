@@ -1094,9 +1094,11 @@ For CCMP the daemon sets `encryption=wpa2`, or `wpa3` when
 The daemon checks hostapd and the active netifd script, and looks for
 CCMP and (with PMF) CMAC in `iw phy` on the radio serving the WLAN.
 Stock `iw` can omit the cipher list. In that case the cipher check is
-skipped. Install `iw-full` to get the list. A failed AP snapshot stops
-the plan. A conflicting local management cipher is cleared so CCMP uses
-the requested AES-128-CMAC default.
+skipped. Install `iw-full` to get the list. If the AP snapshot or hostapd probe fails,
+planning continues for other WLANs. Existing Enterprise WLANs keep their
+settings and VLAN mappings. New ones stay off. With PMF, an omitted
+management cipher means AES-128-CMAC, so a conflicting local override
+is cleared.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies
@@ -1107,7 +1109,8 @@ write the accounting settings twice for one UCI entry. Check delivery
 at the server.
 
 Only EAP key management selects Enterprise. RADIUS MAC authentication
-on an open or Personal WLAN does not. The `uow_radius` option on each
+on an open or Personal WLAN does not. A WLAN with `wpa=2` and a RADIUS
+authentication server but no key management stays off. The `uow_radius` option on each
 wifi-iface lists the names of RADIUS options written by the daemon.
 Only those options are removed when the WLAN goes away or changes
 security. Unmarked settings, including those from earlier test builds,

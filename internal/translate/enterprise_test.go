@@ -260,3 +260,83 @@ func TestRadiusOwnership(t *testing.T) {
 		t.Fatal("would overwrite local accounting")
 	}
 }
+
+func TestEnterpriseProbeFailure(t *testing.T) {
+	c := ParseCfg(enterpriseCfg + `wireless.2.parent=wifi0
+wireless.2.ssid=personal
+aaa.2.wpa=2
+aaa.2.wpa.key.1.mgmt=WPA-PSK
+aaa.2.wpa.psk=example-personal
+aaa.1.dynamic_vlan=1
+`)
+	u := ParseUCI(cur + `wireless.ap0.uow_radius='auth_server auth_secret'
+wireless.ap0.auth_server='192.0.2.1'
+wireless.ap0.auth_secret='example-auth'
+wireless.ap0.dynamic_vlan='1'
+wireless.uowppsk_ap0_v77=wifi-vlan
+wireless.uowppsk_ap0_v77.iface='ap0'
+wireless.uowppsk_ap0_v77.network='uow77'
+network.uow77=interface
+network.uowvlan77=device
+`)
+	delete(u, "wireless.ap0.key")
+	u["wireless.ap0.encryption"] = "wpa3"
+	f := Features{EnterpriseUnknown: true}
+	personal := false
+	for _, op := range Plan(c, u, f).Ops {
+		if strings.HasPrefix(op.Key, "wireless.ap0.") || strings.Contains(op.Key, "uowppsk_ap0") || op.Key == "network.uow77" || op.Key == "network.uowvlan77" {
+			t.Errorf("changed %s", op.Key)
+		}
+		if op.Key == "wireless.unifi_radio0_2.ssid" && op.Value == "personal" {
+			personal = true
+		}
+	}
+	if !personal {
+		t.Fatal("failed probe blocked Personal WLAN")
+	}
+	c["wireless.1.ssid"] = "new"
+	for _, op := range Plan(c, u, f).Ops {
+		if strings.HasPrefix(op.Key, "wireless.unifi_radio0_1") {
+			t.Errorf("created Enterprise WLAN: %s", op.Key)
+		}
+	}
+	c["wireless.1.ssid"] = "home"
+	c["wireless.1.status"] = "disabled"
+	for _, op := range Plan(c, u, f).Ops {
+		if op.Key == "wireless.ap0.disabled" && op.Value == "1" {
+			return
+		}
+	}
+	t.Error("ignored explicit disable")
+}
+
+func TestEnterpriseImplicitManagementCipher(t *testing.T) {
+	c, u := ParseCfg(enterpriseCfg), ParseUCI(cur)
+	const k = "wireless.ap0.ieee80211w_mgmt_cipher"
+	u[k] = "BIP-GMAC-256"
+	for _, op := range Plan(c, u, Features{RADIUS: true, EAPSHA256: true}).Ops {
+		if op.Key == k && op.Del {
+			return
+		}
+	}
+	t.Fatal("local management cipher overrides default CMAC")
+}
+
+func TestMissingRadiusKeyManagement(t *testing.T) {
+	c := ParseCfg(enterpriseCfg)
+	delete(c, "aaa.1.wpa.key.1.mgmt")
+	for _, f := range []Features{{RADIUS: true}, {EnterpriseUnknown: true}} {
+		off := false
+		for _, op := range Plan(c, ParseUCI(cur), f).Ops {
+			if op.Key == "wireless.ap0.disabled" && op.Value == "1" {
+				off = true
+			}
+			if op.Key == "wireless.ap0.encryption" {
+				t.Error("changed encryption instead of leaving WLAN off")
+			}
+		}
+		if !off {
+			t.Error("kept WLAN on with stale Personal key")
+		}
+	}
+}

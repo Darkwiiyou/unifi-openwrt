@@ -54,6 +54,36 @@ func enterpriseRequested(c Cfg, a string) bool {
 	return false
 }
 
+// keepEnterprise protects the station VLANs from the cleanup pass too.
+// A Personal or open WLAN with the same SSID must not stay on air.
+func keepEnterprise(cur UCI, iface string, keep map[string]bool) bool {
+	if iface == "" {
+		return true
+	}
+	key := "wireless." + iface
+	enc, _, _ := strings.Cut(cur[key+".encryption"], "+")
+	switch enc {
+	case "wpa2", "wpa3", "wpa3-mixed":
+		protect := func(k string) {
+			keep[k] = true
+			if net := cur[k+".network"]; isUowVLAN(net, "uow") {
+				id := strings.TrimPrefix(net, "uow")
+				keep["network."+net] = true
+				keep["network.uowvlan"+id] = true
+				keep["network.uowbv"+id] = true
+			}
+		}
+		protect(key)
+		for k, kind := range cur {
+			if kind == "wifi-vlan" && cur[k+".iface"] == iface {
+				protect(k)
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // enterprise returns the OpenWrt encryption, RADIUS options and a note.
 // UniFi sends WPA-EAP even for WPA3-only. netifd builds wpa_key_mgmt
 // from the encryption mode and PMF.

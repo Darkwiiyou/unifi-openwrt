@@ -652,17 +652,31 @@ func TestNoSharedTempFiles(t *testing.T) {
 }
 
 func TestFeaturesFailedCollect(t *testing.T) {
-	// Without ubus there is no board data. Do not return a usable plan.
 	t.Setenv("PATH", t.TempDir())
 	cl := NewClient(Target{Addr: "local"})
-	if _, err := cl.Features(); err == nil || !strings.Contains(err.Error(), "collecting radio features") {
-		t.Fatalf("expected a failed collection, got %v", err)
+	if !cl.Features().EnterpriseUnknown {
+		t.Fatal("missing ubus should leave Enterprise support unknown")
+	}
+}
+
+func TestPartialFeatures(t *testing.T) {
+	f := radioFeatures([]byte("11k radius"), nil, false)
+	if !f.EnterpriseUnknown || !f.K || f.APVLAN != nil {
+		t.Fatal("lost hostapd features after failed collection")
+	}
+	snap := &Snapshot{Radios: []Radio{{Phy: "phy0", Band: "ng"}}}
+	f = radioFeatures([]byte("radius"), snap, true)
+	if !f.EnterpriseUnknown || f.RADIUS || f.APVLAN != nil || len(f.Phys) != 1 {
+		t.Fatal("used incomplete script output or lost radio mapping")
+	}
+	if radioFeatures(nil, snap, false).EnterpriseUnknown {
+		t.Fatal("successful probe without RADIUS is conclusive")
 	}
 }
 
 func TestRadioCipherList(t *testing.T) {
 	snap := &Snapshot{Radios: []Radio{{Phy: "phy0"}, {Phy: "phy1"}, {Phy: "phy2"}}}
-	f := radioFeatures([]byte("ciphers:phy1 ccmp:phy1 ciphers:phy2"), snap)
+	f := radioFeatures([]byte("ciphers:phy1 ccmp:phy1 ciphers:phy2"), snap, false)
 	if _, ok := f.CCMP["wifi0"]; ok {
 		t.Error("stock iw omitted the cipher list")
 	}

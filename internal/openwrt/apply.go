@@ -583,20 +583,17 @@ grep -qs 'netifd/hostapd\.sh' /lib/netifd/wireless/mac80211.sh &&
 true`
 
 // Features reports what the AP's hostapd supports, plus its radios.
-// A failed read must stop this plan before it can change a working WLAN.
-func (cl *Client) Features() (translate.Features, error) {
+// Either probe can fail independently. Keep what the other one read.
+func (cl *Client) Features() translate.Features {
 	out, err := cl.Run(featureScript)
-	if err != nil {
-		return translate.Features{}, fmt.Errorf("reading hostapd features: %w", err)
-	}
-	snap, err := cl.Collect()
-	if err != nil {
-		return translate.Features{}, fmt.Errorf("collecting radio features: %w", err)
-	}
-	return radioFeatures(out, snap), nil
+	snap, _ := cl.Collect()
+	return radioFeatures(out, snap, err != nil)
 }
 
-func radioFeatures(out []byte, snap *Snapshot) translate.Features {
+func radioFeatures(out []byte, snap *Snapshot, failed bool) translate.Features {
+	if failed {
+		out = nil
+	}
 	has := map[string]bool{}
 	for _, l := range strings.Fields(string(out)) {
 		has[l] = true
@@ -604,6 +601,14 @@ func radioFeatures(out []byte, snap *Snapshot) translate.Features {
 	f := translate.Features{K: has["11k"], V: has["11v"], R: has["11r"], SplitBSSOptions: has["split-bss"],
 		RADIUS: has["radius"], EAPSHA256: has["eap256"], DynamicVLAN: has["dynamic-vlan"],
 		CCMP: map[string]bool{}, CMAC: map[string]bool{}, RequiresPSKFile: has["requires-psk-file"]}
+	f.EnterpriseUnknown = failed || snap == nil
+	if snap == nil {
+		return f
+	}
+	f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
+	if failed {
+		return f
+	}
 	f.APVLAN = make(map[string]bool)
 	for i, radio := range snap.Radios {
 		name := fmt.Sprintf("wifi%d", i)
@@ -614,6 +619,6 @@ func radioFeatures(out []byte, snap *Snapshot) translate.Features {
 		}
 		f.APVLAN[name] = radio.Phy != "" && has["ap-vlan:"+radio.Phy]
 	}
-	f.Phys, f.Sections, f.TxPower = snap.RadioNames(), snap.RadioSections(), snap.RadioTxPower()
+
 	return f
 }
