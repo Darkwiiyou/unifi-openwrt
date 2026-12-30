@@ -382,7 +382,7 @@ first and last seen, and the first one as a sample. The sample never holds a
 configuration body or the value of anything named like a secret (key,
 password, token, ...). The file is the to-do list for a new controller
 version: At most 100 entries, a new one written at once and logged
-(`unhandled ... (first time)`), repeat counts once an hour. Within a
+(`unhandled ... (first time; listed in unhandled.json)`), repeat counts once an hour. Within a
 handled `system_cfg` section single keys are not tracked.
 
 **`upgrade` is never applied.** Ubiquiti firmware would brick an OpenWrt
@@ -890,8 +890,8 @@ this event, all values as strings (`mca-custom-alert.sh` quotes them):
 `vap` is the interface name, `channel` and `freq` those of the primary channel
 that had the radar. The event does not name the new channel: That is in the
 `radio_table` of the next regular inform. No event for the channel
-availability check was found in these files. What the controller does with
-the event has not been read or seen.
+availability check was found in these files. Network 10.6.111 lists the event
+as "DFS Radar Detected" with the channel.
 
 On OpenWrt `cmd/uow/radar.go` subscribes (`ATTACH`) to the hostapd control
 socket of each AP interface on a 5 GHz radio whose channel needs radar
@@ -900,8 +900,8 @@ waits for `DFS-RADAR-DETECTED freq=...`. It finds the socket by the BSSID, as
 [the relay](#roam-announcements) does. The hostapd sources
 (`hostapd_dfs_radar_detected` in `src/ap/dfs.c`) and the released `wpad`
 packages of OpenWrt 23.05.6, 24.10.8 and 25.12.6 confirm that line, sent at
-`MSG_INFO`. Only the first BSS of the radio gets it. A live radar hit is
-untested. Radios on other channels are not subscribed to. The same frequency
+`MSG_INFO`. Only the first BSS of the radio gets it. Tested with a simulated
+radar hit on `ath10k` (OpenWrt 25.12.6), not with a real radar. Radios on other channels are not subscribed to. The same frequency
 on the same radio counts once a minute. The daemon has to run on the AP
 (`-ap local`).
 
@@ -1069,7 +1069,7 @@ The firmware counts every leave, roams included. The daemon deliberately does no
 
 - The client is on another AP: `br-lan` has learned its address behind another port than before while it was away. A client that is back before the next reading, or whose WLAN is on another bridge, is not recognised and counts.
 - The client joins another interface of this AP within 10 s, or is newly on its list.
-- The daemon disconnected it in the last 10 s (the 802.11r relay after a roam, minimum RSSI, Reconnect, the guest portal), or sent it a roaming request in the last 30 s (Roaming Assistant).
+- The daemon disconnected it in the last 10 s (the 802.11r relay after a roam, minimum RSSI, Reconnect, cleared guest bindings), or sent it a roaming request in the last 30 s (Roaming Assistant).
 
 Wi-Fi reloads count as leaves, as on the firmware. A leave found in the reading that ends a 60 s window still counts in that reading. Whether the firmware shows it there too is not determined.
 
@@ -1576,7 +1576,9 @@ The device's `mesh_uplink_1` / `mesh_uplink_2` arrive as `mesh.serial1/2`.
 The watcher sets `bssid_whitelist` (wpa_supplicant `bssid_accept`)
 `00:<bytes 2-5 of the parent MAC>:00/00:ff:ff:ff:ff:00` per parent, so the
 AP joins only that parent's BSSIDs. Empty = Auto. Built and unit-tested,
-**not tested live** (the UniFi offers Mesh Parent only for a meshed AP).
+**not tested live**: Network 10.6 showed no parent chooser for a meshed AP
+on a site with one other AP, and a `mesh_uplink_1` written through the API
+was not stored.
 
 ### Not built
 
@@ -1678,7 +1680,7 @@ plan, which runs as soon as a read shows the radios. The portal grants are not
 refreshed in that time. They lapse after a few seconds, and the logins are kept.
 
 After at least 90 seconds with no radios, a device with no wifi-device or wifi-iface
-in UCI can still take its management address, time zone, NTP and syslog
+in UCI can still take its management address, time zone, NTP, syslog and SNMP
 settings. After this apply the daemon checks that `ubus call system board`
 answers, since the device may have no `network.wireless` object. The checks
 of the controller and console and the rollback timer still apply. Neither

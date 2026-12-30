@@ -138,7 +138,7 @@ uow -doctor
 ```
 
 It prints one line per check: The service and its config, the running daemon
-and whether it was started with the present options,
+and whether it was started with the present `model` and `apply`,
 the adoption state, a TCP connection to the controller, `br-lan` and the
 gateway, the radios, hostapd and the packages. `WARN` and `FAIL` lines end
 with a fix. `INFO` lines need none. The exit code is 0 when no check failed.
@@ -233,7 +233,7 @@ Tested live on the OnHub unless marked otherwise (see [Tested devices](#tested-d
 | Debug terminal | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: It would be a root shell on the AP, opened through a third party's relay servers. OpenWrt has SSH and LuCI. The UniFi's window stays on "Connecting" until you close it |
 | Support file | <img src="docs/images/no.svg" alt="✕" width="16" height="16"> Not built, on purpose: The bundle is meant for Ubiquiti's support, which does not cover this AP. For a report to this project use `uow -dump`. The UniFi shows "Generating" for three minutes and then gives up (refresh the page) |
 | LLDP neighbours (what is on the other end of each cable) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works with the optional `lldpd` package, which also announces the AP to the switch: The controller then takes the AP's uplink from LLDP. lldpd must listen on the Ethernet ports themselves: `uci add_list lldpd.config.interface=lan1` (your port names), `uci commit lldpd`, `/etc/init.d/lldpd restart` |
-| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works when switched on with `discovery '1'`; off by default. The AP announces itself for 15 minutes while it is not adopted, and in that time any host of its own subnet can adopt it, as with a factory new UniFi AP (`discovery_from` narrows that to one address). Found and specified by [@ricardopadilha](https://github.com/ricardopadilha) ([#33](https://github.com/antoniocosta/unifi-openwrt/issues/33)). Tested with a stand-in device up to the controller's adoption login (Network 10.6), not yet with a real AP adopted from scratch |
+| Discovery broadcast (the AP showing up by itself, before it has the controller's address) | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works when switched on with `discovery '1'`; off by default. The AP announces itself for 15 minutes while it is not adopted, and in that time any host of its own subnet can adopt it, as with a factory new UniFi AP (`discovery_from` narrows that to the addresses or networks it lists). Found and specified by [@ricardopadilha](https://github.com/ricardopadilha) ([#33](https://github.com/antoniocosta/unifi-openwrt/issues/33)). Tested with a stand-in device up to the controller's adoption login (Network 10.6), not yet with a real AP adopted from scratch |
 | DFS radar events | <img src="docs/images/yes.svg" alt="✓" width="16" height="16"> Works. When hostapd detects radar, the AP sends the event a UniFi AP sends, and the system log shows "DFS Radar Detected" with the channel that had the radar. The channel the radio is on afterwards shows as always. Tested with a simulated radar hit on `ath10k`. Needs the daemon on the AP |
 
 Technical notes for contributors are in [docs/](docs/):
@@ -376,7 +376,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags='-s -w' 
 |---|---|
 | `cmd/uow` | The daemon |
 | `cmd/owprobe`, `cmd/owplan`, `cmd/owctl` | Development helpers: Print the inform fields for an AP over SSH, print the UCI plan for a saved system_cfg, run one AP action |
-| `internal/` | Protocol (`inform`, `device`), OpenWrt side (`openwrt`), settings translation (`translate`), model catalogue (`models`), read-only UniFi API client (`unifiapi`) |
+| `internal/` | Protocol (`inform`, `device`, `discovery`), OpenWrt side (`openwrt`, `ftrelay`, `netcheck`), settings translation (`translate`), model catalogue (`models`), read-only UniFi API client (`unifiapi`) |
 | `packaging/` | Files installed on the AP, `install.sh`, the OpenWrt package Makefile |
 | `tools/` | Build, `.apk` packaging, model catalogue generator, a small SNMP test client |
 | `docs/` | [Internals](docs/internals.md), [packaging](docs/packaging.md) |

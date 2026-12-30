@@ -21,7 +21,7 @@ it against the Alpine package index before installing it.
 apk installs a package only if its arch is listed in the device's `/etc/apk/arch`, so
 there is one package per OpenWrt arch. Find yours with `cat /etc/apk/arch` on the
 device. The packages are small (about 4 MB). A single package holding every binary
-would be about 40 MB, too big for most flash. Arches without a matching binary
+would take about 50 MB unpacked, too big for most flash. Arches without a matching binary
 (ARMv5/v6, ARM cores without an FPU, mips64, i386) are skipped. Use the SDK route for
 those.
 

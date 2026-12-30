@@ -10,7 +10,7 @@
 # /etc/apk/arch, so there is one package per OpenWrt arch (cat /etc/apk/arch
 # on the device to see it). Many OpenWrt arches share one Go binary; the table
 # in go_bin() picks it. A single "noarch" package with every binary would be
-# ~40 MB, too big for most flash.
+# ~50 MB unpacked, too big for most flash.
 #
 # Environment: APK (apk-tools v3 binary with mkpkg), VERSION (default from
 # packaging/openwrt/unifi-openwrt/Makefile), OUT (default dist/apk),
