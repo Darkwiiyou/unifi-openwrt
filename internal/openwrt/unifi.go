@@ -906,8 +906,8 @@ func (s *Snapshot) Neighbours() map[string]string {
 // b[4], b[5] at most one differs, raised by 1-15 (mod 256). As a
 // controller's vap_table lists them (addresses made up, patterns kept):
 //
-//	UAP-AC-Pro 48:a1:01:13:27:5c: 48:a1:01:14:27:5c, 52:a1:01:14:27:5c (b[3])
-//	U7 Lite    70:e5:f6:47:9c:3a: 76:e5:f6:47:9c:3b, 7a:e5:f6:47:9c:3b (b[5])
+//	UAP-AC-Pro 48:a1:01:20:00:10: 48:a1:01:21:00:10, 52:a1:01:21:00:10 (b[3])
+//	U7 Lite    70:e5:f6:30:00:10: 76:e5:f6:30:00:11, 7a:e5:f6:30:00:11 (b[5])
 //	OpenWrt    08:7a:6b:5c:4d:e1: 08:7a:6b:5c:4d:e2, 0a:7a:6b:5c:4d:e3 (b[5])
 func bssidOfDevice(bssid, mac string) bool {
 	b, err1 := net.ParseMAC(bssid)

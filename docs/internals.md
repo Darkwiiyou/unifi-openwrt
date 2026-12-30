@@ -2144,8 +2144,8 @@ From the decompiled controller (`UQKIrjV`, `DRUVu`, `gliBtHTTrWRd`):
   it cannot match to a LAN device. A BSSID belongs to a device when its
   second and third bytes are the device MAC's and of the last three bytes
   at most one differs, higher by 1-15. The first byte does not count
-  (UAP-AC-Pro `48:a1:01:13:27:5c` has `52:a1:01:14:27:5c`, U7 Lite
-  `70:e5:f6:47:9c:3a` has `76:e5:f6:47:9c:3b`). The LAN devices are the
+  (UAP-AC-Pro `48:a1:01:20:00:10` has `52:a1:01:21:00:10`, U7 Lite
+  `70:e5:f6:30:00:10` has `76:e5:f6:30:00:11`). The LAN devices are the
   MACs in the ARP table and the br-lan FDB: The ARP table holds only the
   hosts the AP talks to itself, so it rarely has the other APs.
 - `radio_table[i].spectrum_table`: `[{channel, width, center_freq,
