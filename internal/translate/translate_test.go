@@ -131,7 +131,7 @@ func TestPlanRenameWLAN(t *testing.T) {
 		c["wireless.1.status"] = status
 		var renamed, removed bool
 		var disabled []string
-		for _, op := range Plan(c, u, Features{}).Ops {
+		for _, op := range Plan(c, u, Features{Sections: map[string]string{"wifi0": "radio0", "wifi1": "radio1"}}).Ops {
 			switch op.Key {
 			case section:
 				t.Errorf("%s: recreated existing section", status)
@@ -139,8 +139,8 @@ func TestPlanRenameWLAN(t *testing.T) {
 				renamed = op.Value == "renamed"
 			case section + ".disabled":
 				disabled = append(disabled, op.Value)
-			case "wireless.unifi_radio0_3.disabled":
-				removed = op.Value == "1"
+			case "wireless.unifi_radio0_3":
+				removed = op.Del
 			}
 		}
 		if !renamed || !removed || !reflect.DeepEqual(disabled, wantDisabled) {

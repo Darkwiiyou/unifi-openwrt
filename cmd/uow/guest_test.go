@@ -244,6 +244,17 @@ func TestGuestDueInMainLoop(t *testing.T) {
 	}
 }
 
+// A guest WLAN in a section without a name is switched off before a section
+// ahead of it is deleted, as that changes its number.
+func TestGuestKeptOffBeforeDeletion(t *testing.T) {
+	r, ap := guestTest(t, "unifi_radio0_1 Home phy0-ap0", "@wifi-iface[1] Guests phy0-ap1")
+	ap.setErr = openwrt.ErrGuestOpen
+	p := plan1(translate.Op{Key: "wireless.unifi_radio0_1", Del: true})
+	if !r.before(p) || len(p.Ops) != 2 || p.Ops[0].Key != "wireless.@wifi-iface[1].disabled" {
+		t.Errorf("%v", p.Ops)
+	}
+}
+
 // Rules that fail to load are tried again: With the next reading during an
 // apply, and every 30 seconds after it, also when nothing could be cut off.
 func TestGuestLoadRetry(t *testing.T) {

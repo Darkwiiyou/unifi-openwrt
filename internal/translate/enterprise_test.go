@@ -166,6 +166,15 @@ func TestEnterpriseConflictsStayOff(t *testing.T) {
 			t.Errorf("BSS still active with %s", option)
 		}
 	}
+	// also under a new name: Without the section the next plan would see no
+	// conflict
+	f.Sections = map[string]string{"wifi0": "radio0"}
+	u := ParseUCI(strings.ReplaceAll(cur, "wireless.ap0", "wireless.unifi_radio0_1"))
+	u["wireless.unifi_radio0_1.ssid"], u["wireless.unifi_radio0_1.eap_server"] = "old", "1"
+	applyOps(t, u, Plan(ParseCfg(enterpriseCfg), u, f).Ops)
+	if u["wireless.unifi_radio0_1.eap_server"] != "1" || u["wireless.unifi_radio0_1.disabled"] != "1" {
+		t.Error("renamed: The section with the local settings is not just switched off")
+	}
 }
 
 func TestEnterpriseVLANPolicy(t *testing.T) {

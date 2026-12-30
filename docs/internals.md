@@ -472,8 +472,18 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    confirm (the timer exits, backups are removed); not OK -> roll back at
    once. A radio left with no interfaces (Disable device) is fine.
 
-The translator disables AP interfaces the controller no longer lists and
-keeps their UCI sections. When a WLAN is renamed and keeps the same radio
+When the controller no longer lists a WLAN, the translator deletes the
+sections it made for it (`unifi_<radio>_<N>`), as they hold the WLAN's key. It
+does so only while the AP reports the section's radio. Otherwise the section is
+disabled, and deleted at the first plan after the radio is back. A section made
+by hand is only disabled. So is one of the translator's own whose WLAN is
+listed for a radio that the AP does not report, and one with local
+authentication settings that keep an Enterprise WLAN off. A WLAN that is listed
+but off, on a schedule or unsupported keeps its section. The key leaves
+`/etc/config/wireless` only: The last versions of the controller's settings in
+the state directory still hold it, and so does the backup of the apply for
+about 5 minutes. A rollback brings the section back from that backup.
+When a WLAN is renamed and keeps the same radio
 and `wireless.N` index, the translator reuses its `unifi_<radio>_<N>`
 section. Cleanup skips that section even though it still has the old SSID.
 When another wanted WLAN already has that section (the controller renumbers
@@ -502,9 +512,6 @@ Known limits:
 - After a downgrade to a version without `uow_duplicate` and an update again,
   a marked section can hold newer settings than the used one until the next
   apply.
-- A scheduled WLAN that is renamed while it is off, and whose
-  `unifi_<radio>_<N>` another WLAN holds, gets a new section each time. The
-  old ones stay behind, switched off.
 - On the update from 0.5.2 with a `unifi_` section and one made by hand both
   enabled for one WLAN without a schedule, the `unifi_` one is used and gets
   the controller's settings. The other is switched off, and clients reconnect

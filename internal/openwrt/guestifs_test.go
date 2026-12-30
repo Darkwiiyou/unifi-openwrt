@@ -94,6 +94,8 @@ func TestGuestIfnames(t *testing.T) {
 		// the others are now those of other interfaces
 		{"an ordinary one has a guest's number", []string{"@wifi-iface[0] radio0 Guest phy0-ap0 Home", "gone:cfg093579 radio0 Guest phy0-ap1"}, testGuest, []string{"phy0-ap1"}, nil, false},
 		{"an ordinary one's section gone", []string{"gone:a radio0 Home phy0-ap0", "g radio0 Guest off"}, sched, nil, numbered(0), false},
+		// Plan deleted it with its WLAN: The guest WLAN gets its name
+		{"a deleted WLAN is still on the air", []string{"gone:unifi_radio0_1 radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, testGuest, []string{"phy0-ap1"}, []string{"phy0-ap0"}, false},
 		// the section number Plan would take for the guest WLAN
 		{"an ordinary one in a guest's section", []string{"unifi_radio0_2 radio0 IoT phy0-ap0"}, testGuest, nil, nil, true},
 		{"an apostrophe", []string{"unifi_radio0_7 radio0 Joe's phy0-ap0"}, joe, []string{"phy0-ap0"}, nil, true},
@@ -126,6 +128,8 @@ func TestGuestIfnamesAfter(t *testing.T) {
 		{"in place of an ordinary one", "", []string{"a radio0 Home phy0-ap0", "b radio0 IoT phy0-ap1"}, append(slices.Clone(add), op("b.disabled", "1")), []string{"phy0-ap1"}},
 		{"on before an ordinary one", "", []string{"g radio0 Guest off", "b radio0 IoT phy0-ap0"}, []translate.Op{op("g.disabled", "0")}, []string{"phy0-ap0"}},
 		{"an ordinary one before it goes", "", []string{"a radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, []translate.Op{op("a.disabled", "1")}, []string{"phy0-ap0"}},
+		{"an ordinary one before it is deleted", "", []string{"a radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, []translate.Op{{Key: "wireless.a", Del: true}}, []string{"phy0-ap0"}},
+		{"deleted", "", []string{"g radio0 Guest phy0-ap0"}, []translate.Op{{Key: "wireless.g", Del: true}}, nil},
 		{"nothing moves", "", []string{"a radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, []translate.Op{op("a.isolate", "1")}, []string{"phy0-ap1"}},
 		{"switched off", "", []string{"g radio0 Guest phy0-ap0"}, []translate.Op{op("g.disabled", "1")}, nil},
 		{"an ordinary one takes the new SSID", "", []string{"g radio0 IoT phy0-ap0"}, []translate.Op{op("g.ssid", "Guest")}, []string{"phy0-ap0"}},
@@ -155,6 +159,7 @@ func TestUncovered(t *testing.T) {
 		{"its name is covered", []string{"a radio0 Home phy0-ap0", "g radio0 Guest off"}, []translate.Op{op("g.disabled", "0")}, []string{"phy0-ap1"}, nil},
 		{"keeps its name", []string{"g radio0 Guest phy0-ap0"}, []translate.Op{op("g.isolate", "1")}, nil, nil},
 		{"gets another name", []string{"a radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, []translate.Op{op("a.disabled", "1")}, []string{"phy0-ap1"}, []string{"g"}},
+		{"gets the name of a deleted one", []string{"a radio0 Home phy0-ap0", "g radio0 Guest phy0-ap1"}, []translate.Op{{Key: "wireless.a", Del: true}}, []string{"phy0-ap1"}, []string{"g"}},
 		{"off by its schedule", []string{"h radio0 Guest2 off"}, nil, nil, []string{"h"}},
 		{"the first stays off, the second keeps its name", []string{"g radio0 Guest off", "h radio0 Guest2 phy0-ap0"}, []translate.Op{op("g.disabled", "0")}, nil, []string{"g"}},
 		{"an ordinary one", []string{"a radio0 Home off"}, []translate.Op{op("a.disabled", "0")}, nil, nil},

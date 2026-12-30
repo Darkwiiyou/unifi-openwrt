@@ -313,6 +313,8 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	wanted := map[iface]int{} // -> index in wlans
 	held := map[string]bool{} // sections taken by a wanted WLAN
 	reused := map[string]bool{}
+	unplaced := map[string]bool{} // SSIDs listed for a radio that is not here now
+	conflict := map[string]bool{} // sections with local settings that keep a WLAN off
 	keepSections := map[string]bool{}
 	vlanNet, requested := vlanNetworks(cfg, f)
 	var vlanPlan Result
@@ -336,6 +338,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		}
 		if !known || !ok {
 			r.Notes = append(r.Notes, fmt.Sprintf("wireless.%s (%q on %s): radio not on this AP, ignored", n, wlanSSID(cfg, n), cfg[w+"parent"]))
+			unplaced[wlanSSID(cfg, n)] = true
 			continue
 		}
 		ssid := wlanSSID(cfg, n)
@@ -429,6 +432,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		// A renamed WLAN may reuse the section for the same wireless.N.
 		if radius != nil && radiusConflict(cur, target, radius) {
 			enc, note = "", "local authentication settings conflict with external RADIUS"
+			conflict[target] = true
 		}
 		if enc == "" {
 			// Never broadcast a WLAN with a different security type than
@@ -621,7 +625,15 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	r.Ops = append(r.Ops, planStamgr(cfg, cur, &r)...)
 	r.Ops = append(r.Ops, planOutdoor(cfg, cur, &r)...)
 
-	// AP interfaces the controller no longer wants are disabled, not deleted.
+	// AP interfaces the controller no longer wants: The daemon's own sections
+	// are deleted, as they hold the WLAN's key. Those of the user are disabled.
+	// So are those of a radio that is not reported now: The names wifiN are
+	// positions, so its WLANs can count for another radio.
+	reported := map[string]bool{}
+	for _, dev := range f.Sections {
+		reported[dev] = true
+	}
+	removed := map[string]bool{}
 	for key, v := range cur {
 		if v != "wifi-iface" {
 			continue
@@ -632,6 +644,11 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		}
 		i, ok := wanted[iface{cur[key+".ssid"], cur[key+".device"]}]
 		why := "is not in the controller's config"
+		if !ok && ownSection(s, cur[key+".device"]) && reported[cur[key+".device"]] && !unplaced[cur[key+".ssid"]] && !conflict[s] {
+			removed[s] = true
+			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) %s: would be deleted", s, cur[key+".ssid"], why))
+			continue
+		}
 		if !ok && cur[key+".uow_radius"] != "" {
 			r.radiusOptions(cur, key+".", nil)
 		}
@@ -648,6 +665,15 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 			r.Ops = append(r.Ops, Op{Key: key + ".disabled", Value: "1", Old: cur[key+".disabled"]})
 			r.Notes = append(r.Notes, fmt.Sprintf("%s (%q) %s: would be disabled", s, cur[key+".ssid"], why))
 		}
+	}
+
+	// uci refuses an option of a section that is gone.
+	r.Ops = slices.DeleteFunc(r.Ops, func(op Op) bool {
+		s, _, _ := strings.Cut(strings.TrimPrefix(op.Key, "wireless."), ".")
+		return removed[s]
+	})
+	for s := range removed {
+		r.Ops = append(r.Ops, Op{Del: true, Key: "wireless." + s, Old: "wifi-iface"})
 	}
 
 	r.Ops = append(r.Ops, planSystem(cfg, cur, &r)...)
@@ -669,7 +695,7 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 		}
 	}
 	sort.Strings(r.Skipped)
-	sort.SliceStable(r.Ops, func(i, j int) bool { return r.Ops[i].Key < r.Ops[j].Key })
+	SortOps(r.Ops)
 	return r
 }
 
@@ -680,6 +706,22 @@ func hasWireless(cur UCI) bool {
 		}
 	}
 	return false
+}
+
+// SortOps puts a new section before its options, and the sections without a
+// name (@wifi-iface[0]) before the named ones: Deleting a section changes the
+// numbers of those behind it.
+func SortOps(ops []Op) {
+	sort.SliceStable(ops, func(i, j int) bool { return ops[i].Key < ops[j].Key })
+}
+
+var ownNumber = regexp.MustCompile(`^[0-9]+(x[0-9]+)?$`)
+
+// ownSection: Plan made this section, unifi_<radio>_<N> or
+// unifi_<radio>_<N>x<M>.
+func ownSection(s, device string) bool {
+	n, ok := strings.CutPrefix(s, "unifi_"+device+"_")
+	return ok && device != "" && ownNumber.MatchString(n)
 }
 
 // defaultOn: wifi-iface boolean options that OpenWrt treats as 1 when absent.

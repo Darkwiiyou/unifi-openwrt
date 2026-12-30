@@ -162,11 +162,13 @@ func (w *WifiState) sections() []string {
 }
 
 // ordinary: The names that WLANs other than guests' hold now, without those
-// that next switches off or makes guests'.
+// that next switches off or makes guests'. An interface whose section is gone
+// can be one without a section name that got another number, so it counts. Not
+// one of the daemon's own sections: Plan deleted that with its WLAN.
 func (w *WifiState) ordinary(next *WifiState, guests []translate.VAP) map[string]bool {
 	m := map[string]bool{}
 	for sec, i := range w.up {
-		if i.name != "" && w.guest(guests, sec) == nil && next.guest(guests, sec) == nil && (next.on(sec) || !slices.Contains(w.order, sec)) {
+		if i.name != "" && w.guest(guests, sec) == nil && next.guest(guests, sec) == nil && (next.on(sec) || !slices.Contains(w.order, sec) && !strings.HasPrefix(sec, "unifi_")) {
 			m[i.name] = true
 		}
 	}
@@ -231,6 +233,9 @@ func (w *WifiState) after(ops []translate.Op) *WifiState {
 	for _, op := range ops {
 		if op.Value == "wifi-iface" {
 			next.order = append(next.order, strings.TrimPrefix(op.Key, "wireless."))
+		}
+		if op.Del {
+			next.order = slices.DeleteFunc(next.order, func(sec string) bool { return "wireless."+sec == op.Key })
 		}
 		next.uci[op.Key] = op.Value // "" for an option that goes
 	}

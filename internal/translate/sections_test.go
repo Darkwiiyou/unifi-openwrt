@@ -231,7 +231,8 @@ func checkAir(u UCI, ws []testWLAN) error {
 	return nil
 }
 
-var testFeatures = Features{K: true, V: true, R: true, APVLAN: map[string]bool{"wifi0": true, "wifi1": true}}
+var testFeatures = Features{K: true, V: true, R: true, APVLAN: map[string]bool{"wifi0": true, "wifi1": true},
+	Phys: map[string]string{"wifi0": "2g", "wifi1": "5g"}, Sections: map[string]string{"wifi0": "radio0", "wifi1": "radio1"}}
 
 // step plans and applies ws, checks the result, and checks that a second
 // plan has nothing left to do.
@@ -244,6 +245,13 @@ func step(t *testing.T, u UCI, ws []testWLAN) error {
 	}
 	if r := Plan(c, u, testFeatures); len(r.Ops) > 0 {
 		return fmt.Errorf("second plan: %v", r.Ops)
+	}
+	for s, v := range u {
+		if v == "wifi-iface" && ownSection(strings.TrimPrefix(s, "wireless."), u[s+".device"]) && !slices.ContainsFunc(ws, func(w testWLAN) bool {
+			return w.ssid == u[s+".ssid"] && fmt.Sprintf("radio%d", w.radio) == u[s+".device"]
+		}) {
+			return fmt.Errorf("%s is left of the deleted WLAN %q", s, u[s+".ssid"])
+		}
 	}
 	return nil
 }
@@ -268,7 +276,7 @@ func TestSectionOfAnotherWLAN(t *testing.T) {
 		"guest VLAN after plain": {[][]testWLAN{{wpa("a"), wpa("b")}, {wpa("b")}, {wpa("b"), guest}},
 			map[string]string{s2: "b", s2x: "guest"}},
 		"three shift at once": {[][]testWLAN{{wpa("a"), wpa("b"), open("c"), guest}, {open("b"), wpa("c"), guest, wpa("d")}},
-			map[string]string{"wireless.unifi_radio0_1": "a", s2: "b", "wireless.unifi_radio0_3": "c", "wireless.unifi_radio0_4": "guest", "wireless.unifi_radio0_4x2": "d"}},
+			map[string]string{"wireless.unifi_radio0_1": "", s2: "b", "wireless.unifi_radio0_3": "c", "wireless.unifi_radio0_4": "guest", "wireless.unifi_radio0_4x2": "d"}},
 		"rename in the extra section": {[][]testWLAN{{wpa("a"), wpa("b")}, {wpa("b"), wpa("c")}, {wpa("b"), open("d")}},
 			map[string]string{s2: "b", s2x: "d"}},
 		"extra section held too": {[][]testWLAN{{wpa("a"), wpa("b")}, {wpa("b"), wpa("c")}, {wpa("b"), open("d"), wpa("c")}},
@@ -734,29 +742,171 @@ func TestOldSectionReused(t *testing.T) {
 	}
 }
 
-// Known limit, not a goal: A scheduled WLAN that is renamed while it is off,
-// and whose section number another WLAN holds, gets the next free name each
-// time. The old sections stay behind, switched off.
-func TestScheduledRenamesLeaveSections(t *testing.T) {
+// A scheduled WLAN that is renamed while it is off, and whose section number
+// another WLAN holds, gets another section each time. The old one goes.
+func TestScheduledRenames(t *testing.T) {
 	u := testUCI()
 	const base = "wireless.unifi_radio0_2"
 	u[base], u[base+".mode"], u[base+".device"], u[base+".ssid"] = "wifi-iface", "ap", "radio0", "b"
 	ws := []testWLAN{{ssid: "b", sec: "open"}, {sec: "wpa2", key: "password-one", scheduled: true}}
 	for i, ssid := range []string{"c", "d", "e"} {
 		ws[1].ssid = ssid
+		s, old := base+"x2", base+"x3"
+		if i == 1 {
+			s, old = old, s
+		}
 		if err := step(t, u, ws); err != nil {
 			t.Fatalf("%s: %v", ssid, err)
 		}
-		s := fmt.Sprintf("%sx%d", base, i+2)
-		if u[s+".ssid"] != ssid {
+		if u[s+".ssid"] != ssid || u[old] != "" {
 			t.Errorf("%s is not in %s: %v", ssid, s, u)
 		}
 		u[s+".disabled"] = "1" // outside the window
 	}
-	for s, ssid := range map[string]string{base + "x2": "c", base + "x3": "d"} {
-		if u[s+".ssid"] != ssid || u[s+".disabled"] != "1" {
-			t.Errorf("%s: SSID %q, disabled %q", s, u[s+".ssid"], u[s+".disabled"])
+}
+
+// The sections of a deleted WLAN go with everything in them, those of its
+// private keys too, and nothing else is written to them. Neither a section
+// that the user made nor one of a WLAN that is only off is deleted.
+func TestDeletedWLAN(t *testing.T) {
+	wpa := func(ssid string) testWLAN { return testWLAN{ssid: ssid, sec: "wpa2", key: "password-of-" + ssid} }
+	const own = "wireless.unifi_radio0_2"
+	left := func(u UCI, s string) (out []string) {
+		for k := range u {
+			if strings.HasPrefix(k+".", s+".") || strings.HasPrefix(k, "wireless.uowppsk_") {
+				out = append(out, k)
+			}
 		}
+		return out
+	}
+	gone := wpa("gone")
+	ppsk, eap, vlan, off, sched := gone, gone, gone, gone, gone
+	ppsk.sec, eap.sec, vlan.vlan, off.disabled, sched.scheduled = "ppsk", "eap", "77", true, true
+	for name, w := range map[string]testWLAN{"password": gone, "private keys": ppsk, "VLAN": vlan, "off": off, "schedule": sched} {
+		t.Run(name, func(t *testing.T) {
+			u := testUCI()
+			if err := step(t, u, []testWLAN{wpa("home"), w}); err != nil {
+				t.Fatal(err)
+			}
+			u[own+".disabled"], u[own+".maxassoc"] = "1", "9"
+			if r := Plan(testCfg([]testWLAN{wpa("home"), w}), u, testFeatures); slices.ContainsFunc(r.Ops, func(op Op) bool { return op.Del && op.Key == own }) {
+				t.Fatal("deleted while the controller lists it")
+			}
+			c := testCfg([]testWLAN{wpa("home")})
+			for _, op := range Plan(c, u, testFeatures).Ops {
+				if strings.HasPrefix(op.Key, own+".") {
+					t.Errorf("%s in a section that goes", op)
+				}
+				if strings.Contains(op.String(), w.key) {
+					t.Errorf("secret leaked: %s", op)
+				}
+			}
+			if err := step(t, u, []testWLAN{wpa("home")}); err != nil {
+				t.Fatal(err)
+			}
+			if l := left(u, own); len(l) > 0 {
+				t.Errorf("left behind: %v", l)
+			}
+			if err := step(t, u, []testWLAN{wpa("home"), w}); err != nil {
+				t.Errorf("the WLAN comes back: %v", err)
+			}
+		})
+	}
+
+	// listed, but it cannot be set up
+	u := testUCI()
+	if err := step(t, u, []testWLAN{wpa("home"), gone}); err != nil {
+		t.Fatal(err)
+	}
+	applyOps(t, u, Plan(testCfg([]testWLAN{wpa("home"), eap}), u, testFeatures).Ops)
+	if u[own+".ssid"] != "gone" || u[own+".disabled"] != "1" {
+		t.Errorf("unsupported security: %v", left(u, own))
+	}
+
+	// not made by the daemon
+	for _, s := range []string{"wireless.ap0", "wireless.unifi_guest", "wireless.unifi_radio0_2b", "wireless.unifi_radio1_2", "wireless.@wifi-iface[0]"} {
+		u := testUCI()
+		u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"], u[s+".key"] = "wifi-iface", "ap", "radio0", "gone", "password-old"
+		if err := step(t, u, []testWLAN{wpa("home")}); err != nil {
+			t.Fatal(err)
+		}
+		if u[s+".key"] != "password-old" || u[s+".disabled"] != "1" {
+			t.Errorf("%s: %v", s, left(u, s))
+		}
+	}
+}
+
+// A radio is away, or the radios could not be read. The reported names are
+// positions, so without radio0 the WLANs of wifi0 go to radio1. No section of a
+// WLAN that is still listed is deleted, and one of a deleted WLAN goes when its
+// radio is back.
+func TestDeletedWLANRadioAway(t *testing.T) {
+	wpa := func(ssid string, radio int) testWLAN {
+		return testWLAN{ssid: ssid, sec: "wpa2", key: "password-of-" + ssid, radio: radio}
+	}
+	without0, unread, three := testFeatures, testFeatures, testFeatures
+	without0.Phys, without0.Sections = map[string]string{"wifi0": "5g"}, map[string]string{"wifi0": "radio1"}
+	unread.Phys, unread.Sections = nil, nil
+	three.Phys = map[string]string{"wifi0": "2g", "wifi1": "5g", "wifi2": "5g"}
+	three.Sections = map[string]string{"wifi0": "radio0", "wifi1": "radio1", "wifi2": "radio2"}
+	ws := []testWLAN{wpa("O1", 0), wpa("O1", 1), wpa("O2", 0), wpa("O3", 1)}
+	for name, tc := range map[string]struct {
+		all, now     Features
+		before, ws   []testWLAN
+		sec          string
+		goesInTheEnd bool
+	}{
+		"radio0 off, listed for it":         {testFeatures, without0, ws, ws, "wireless.unifi_radio0_3", false},
+		"radio0 off, listed for the other":  {testFeatures, without0, ws, ws, "wireless.unifi_radio1_4", false},
+		"radio0 off, deleted meanwhile":     {testFeatures, without0, ws, ws[:2], "wireless.unifi_radio0_3", true},
+		"two 5 GHz radios, radios not read": {three, unread, []testWLAN{wpa("home", 1), wpa("home", 2)}, []testWLAN{wpa("home", 1), wpa("home", 2)}, "wireless.unifi_radio2_2", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := testUCI()
+			u["wireless.radio2"], u["wireless.radio2.band"] = "wifi-device", "5g"
+			plan := func(ws []testWLAN, f Features) {
+				c := testCfg(ws)
+				c["radio.3.phyname"], c["radio.3.ieee_mode"], c["radio.3.channel"] = "wifi2", "11naht80", "149"
+				applyOps(t, u, Plan(c, u, f).Ops)
+			}
+			plan(tc.before, tc.all)
+			key := u[tc.sec+".key"]
+			if key == "" {
+				t.Fatalf("no %s: %v", tc.sec, u)
+			}
+			u[tc.sec+".local"] = "kept"
+			plan(tc.ws, tc.now)
+			if u[tc.sec+".key"] != key || u[tc.sec+".local"] != "kept" || u[tc.sec+".disabled"] != "1" {
+				t.Errorf("while the radio is not reported: %v", u)
+			}
+			plan(tc.ws, tc.all)
+			if tc.goesInTheEnd {
+				if u[tc.sec] != "" {
+					t.Error("still there when the radio is back")
+				}
+			} else if u[tc.sec+".local"] != "kept" || u[tc.sec+".disabled"] == "1" {
+				t.Errorf("when the radio is back: %v", u)
+			}
+		})
+	}
+}
+
+// Deleting a section gives those without a name behind it other numbers.
+func TestDeletedAfterUnnamed(t *testing.T) {
+	u := testUCI()
+	for s, ssid := range map[string]string{"unifi_radio0_1": "gone", "@wifi-iface[1]": "home"} {
+		s = "wireless." + s
+		u[s], u[s+".mode"], u[s+".device"], u[s+".ssid"] = "wifi-iface", "ap", "radio0", ssid
+	}
+	deleted := false
+	for _, op := range Plan(testCfg([]testWLAN{{ssid: "home", sec: "open", isolate: true}}), u, testFeatures).Ops {
+		deleted = deleted || op.Del && op.Key == "wireless.unifi_radio0_1"
+		if deleted && strings.Contains(op.Key, "@wifi-iface[") {
+			t.Errorf("%s after the deletion", op)
+		}
+	}
+	if !deleted {
+		t.Error("not deleted")
 	}
 }
 

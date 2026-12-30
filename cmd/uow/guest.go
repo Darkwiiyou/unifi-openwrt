@@ -387,6 +387,7 @@ func (r *guestRuntime) before(p *translate.Result) (kept bool) {
 	}
 	kept = len(secs) > 0
 	if kept {
+		translate.SortOps(p.Ops)
 		r.waiting, r.nextDue = true, time.Time{}
 	}
 	if kept && !slices.Equal(secs, r.keptOff) {

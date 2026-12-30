@@ -381,6 +381,8 @@ func (s *simAP) command(cmd string, in []byte) ([]byte, error) {
 				x.opt[opt] = strings.Trim(val, "'")
 			case isOpt && x != nil:
 				delete(x.opt, opt)
+			case x != nil && strings.HasPrefix(l, "delete "):
+				s.uci = slices.DeleteFunc(s.uci, func(x simSection) bool { return x.name == sec })
 			}
 		}
 		sleep(time.Duration(s.applyTime) * time.Second)
@@ -1264,23 +1266,34 @@ func TestGuestSequences(t *testing.T) {
 // associated, and the kernel has the old name for 4 seconds after netifd
 // reports the new one.
 func TestGuestRenameSurvived(t *testing.T) {
-	s := newSim(t, 1)
-	s.survive = true
-	s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
-	s.idle(60)
-	s.kicks, s.late, s.open = nil, []int{2, 3, 7}, 0
-	clearings := s.clearings
-	s.send(simOn("O1", 0), simOn("G1", 2))
-	s.idle(300)
-	if s.clearings != clearings+1 || !slices.Equal(s.kicks, []string{"phy0-ap1 G1"}) || s.bad != nil || s.open > 0 || len(s.unbound) > 0 || !slices.Equal(s.ifs, []string{"phy0-ap1"}) {
-		t.Errorf("%d clearings, disconnected %v %v, without rules for %d s, without a binding %v, rules on %v", s.clearings-clearings, s.kicks, s.bad, s.open, s.unbound, s.ifs)
-	}
-	// the other direction clears nothing
-	s.kicks = nil
-	s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
-	s.idle(300)
-	if s.clearings != clearings+1 || s.kicks != nil || s.open > 0 || !slices.Equal(s.ifs, []string{"phy0-ap2"}) {
-		t.Errorf("back: %d clearings, disconnected %v, without rules for %d s, rules on %v", s.clearings-clearings, s.kicks, s.open, s.ifs)
+	off := simOn("O2", 1)
+	off.on = false
+	for name, tc := range map[string]struct {
+		without []simWLAN
+		back    string // G1's name when O2 is on again
+	}{
+		"off": {[]simWLAN{simOn("O1", 0), off, simOn("G1", 2)}, "phy0-ap2"},
+		// its section comes back behind that of G1
+		"deleted": {[]simWLAN{simOn("O1", 0), simOn("G1", 2)}, "phy0-ap1"},
+	} {
+		s := newSim(t, 1)
+		s.survive = true
+		s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
+		s.idle(60)
+		s.kicks, s.late, s.open = nil, []int{2, 3, 7}, 0
+		clearings := s.clearings
+		s.send(tc.without...)
+		s.idle(300)
+		if s.clearings != clearings+1 || !slices.Equal(s.kicks, []string{"phy0-ap1 G1"}) || s.bad != nil || s.open > 0 || len(s.unbound) > 0 || !slices.Equal(s.ifs, []string{"phy0-ap1"}) {
+			t.Errorf("%s: %d clearings, disconnected %v %v, without rules for %d s, without a binding %v, rules on %v", name, s.clearings-clearings, s.kicks, s.bad, s.open, s.unbound, s.ifs)
+		}
+		// the other direction clears nothing
+		s.kicks = nil
+		s.send(simOn("O1", 0), simOn("O2", 1), simOn("G1", 2))
+		s.idle(300)
+		if s.clearings != clearings+1 || s.kicks != nil || s.open > 0 || !slices.Equal(s.ifs, []string{tc.back}) {
+			t.Errorf("%s, back: %d clearings, disconnected %v, without rules for %d s, rules on %v", name, s.clearings-clearings, s.kicks, s.open, s.ifs)
+		}
 	}
 }
 
