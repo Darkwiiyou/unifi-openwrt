@@ -845,17 +845,26 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		removeMesh(ap, apply)
 		return
 	}
-	defer syncSteering(ap, cfgPath, apply)
-	defer syncLimits(ap, cfgPath, apply)
+	if !r.WiredOnly {
+		defer syncSteering(ap, cfgPath, apply)
+		defer syncLimits(ap, cfgPath, apply)
+		defer removeMesh(ap, apply)
+	}
 	if apply {
 		defer syncSNMP(ap, cfgPath)
 	}
-	defer removeMesh(ap, apply)
 	if err != nil {
 		log.Printf("plan: %v", err)
 		return
 	}
-	noteEnterprise(r.EnterpriseDeferred)
+	follow := guests.follow
+	if r.WiredOnly {
+		wiredPlanned = true
+		follow = sleep
+		log.Print("PLAN: No wireless devices configured, planning system and IP settings only")
+	} else {
+		noteEnterprise(r.EnterpriseDeferred)
+	}
 	// IP settings that cut the AP off from the controller last time are
 	// not tried again: every later change (a new WLAN) would take the AP
 	// off the network for a minute and be rolled back with them.
@@ -883,7 +892,7 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		log.Printf("  note: MAC lists only: would be applied without a Wi-Fi reload")
 	}
 	kept := false // guest WLANs stay off for now
-	if apply {
+	if apply && !r.WiredOnly {
 		if len(r.Ops)+len(r.Schedules) > 0 {
 			kept = guests.before(&r)
 		}
@@ -897,6 +906,9 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		syncACLs(ap, r, blocked)
 	}
 	if nothingToApply(apply, len(r.Ops)) {
+		if r.WiredOnly {
+			return
+		}
 		guests.waiting = kept
 		if apply {
 			syncMesh(ap, cfgPath)
@@ -905,20 +917,26 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 	}
 	guestIfs := guests.guests // also what a rollback brings back
 	ll := openwrt.LiveLists{ACLs: r.ACLs, Keep: blocked}
-	if up, _ := ap.WifiHealthy(); !up {
+	if !r.WiredOnly {
 		// a radio that is down already would fail the 2 s health check of a
 		// live apply and roll the MAC change back: reload as before
-		ll = openwrt.LiveLists{}
+		if up, _ := ap.WifiHealthy(); !up {
+			ll = openwrt.LiveLists{}
+		}
 	}
 	id, how, err := ap.Apply(r.Ops, ll, 5*time.Minute)
-	guests.reloading()
+	if !r.WiredOnly {
+		guests.reloading()
+	}
 	if err != nil {
 		log.Printf("APPLY FAILED (rollback armed if it got that far): %v", err)
 		if id != "" {
 			// the rules still have all names from before the apply
-			ap.RollbackNow(id)
-			guests.reloading()
-			guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
+			ap.RollbackNow(id, r.WiredOnly)
+			if !r.WiredOnly {
+				guests.reloading()
+			}
+			follow(10 * time.Second) // the rollback's wifi restarts BSSes
 			syncACLs(ap, r, blocked)
 		}
 		return
@@ -928,19 +946,30 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 	if how == "live" {
 		wait = 2 * time.Second // no reload to wait for
 	}
-	guests.follow(wait)
+	follow(wait)
 	// A network reload drops the SSH session: three more looks. A WLAN that
 	// is still starting (ACS, HT_SCAN, COUNTRY_UPDATE, or siblings waiting on
 	// DFS CAC) gets up to 2.5 minutes more, leaving headroom before the
 	// 5-minute rollback.
-	ok, why := waitWifiHealth(ap.WifiHealth, guests.follow)
+	check := ap.WifiHealth
+	if r.WiredOnly {
+		// A wired device may have no network.wireless ubus object.
+		// Still require the AP to answer again after a network reload.
+		check = func() (bool, bool, string) {
+			if _, err := ap.Run("ubus call system board >/dev/null"); err != nil {
+				return false, false, err.Error()
+			}
+			return true, false, "wired AP reachable"
+		}
+	}
+	ok, why := waitWifiHealth(check, follow)
 	if ok && ap.IsLocal() {
 		// The radios say nothing about the wired side: a change to the
 		// address (static to DHCP on a network without a DHCP server) can
 		// leave the AP with healthy radios and no way to the controller.
 		err := reachable(informURL)
 		for try := 0; err != nil && try < 3; try++ { // DHCP may still be asking
-			guests.follow(10 * time.Second)
+			follow(10 * time.Second)
 			err = reachable(informURL)
 		}
 		if err != nil {
@@ -965,14 +994,18 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		// A radio on "auto" whose channel selection failed: the daemon takes
 		// a channel for it now, before the rollback removes the evidence, and
 		// the same config is tried once more with that channel.
-		again := !acsRetry && pickACS(ap, 0)
+		again := !r.WiredOnly && !acsRetry && pickACS(ap, 0)
 		log.Printf("apply %s: NOT healthy (%s): rolling back now", id, why)
-		guests.restore(guestIfs)
-		if err := ap.RollbackNow(id); err != nil {
+		if !r.WiredOnly {
+			guests.restore(guestIfs)
+		}
+		if err := ap.RollbackNow(id, r.WiredOnly); err != nil {
 			log.Printf("rollback %s: %v (the timed rollback will still fire)", id, err)
 		}
-		guests.reloading()
-		guests.follow(10 * time.Second) // the rollback's wifi restarts BSSes
+		if !r.WiredOnly {
+			guests.reloading()
+		}
+		follow(10 * time.Second) // the rollback's wifi restarts BSSes
 		syncACLs(ap, r, blocked)
 		if again {
 			acsRetry = true
@@ -985,18 +1018,25 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 		log.Printf("apply %s: confirm failed: %v (it will roll back in 5 min)", id, err)
 		return
 	}
-	guests.waiting = kept
 	log.Printf("apply %s: confirmed (%s)", id, why)
-	syncMesh(ap, cfgPath)
+	if !r.WiredOnly {
+		guests.waiting = kept
+		syncMesh(ap, cfgPath)
+	}
 	// A live apply changed only the sections it touched: sync the rest too
 	// while an earlier sync is still owed.
 	if how != "live" || !aclsSynced {
 		syncACLs(ap, r, blocked)
 	}
 	if r2, err := plan(ap, cfgPath); err == nil {
+		if r.WiredOnly && !r2.WiredOnly {
+			// A complete wireless plan is still due on the next probe.
+			return
+		}
 		if r2.NoRadios {
 			waitForRadios()
 			afterApplyWait = true
+			wiredPlanned = false
 			return
 		}
 		log.Printf("after apply: %d change(s) left", len(r2.Ops))
@@ -1080,6 +1120,7 @@ func plan(ap *openwrt.Client, cfgPath string) (translate.Result, error) {
 	if waitingForRadios && f.Phys == nil {
 		return translate.Result{NoRadios: true}, nil
 	}
+	f.AllowWiredOnly = waitingForRadios && !now().Before(radioWaitUntil)
 	f.FTRelay = ftRelay != nil
 	f.NoFTPSK, f.NoFTSAE = scans.peers.FTLimits()
 	f.AutoChannel = acsPicks

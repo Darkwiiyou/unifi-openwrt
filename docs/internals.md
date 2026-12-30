@@ -1476,6 +1476,14 @@ the daemon the rules that are there are neither replaced nor removed before the
 plan, which runs as soon as a read shows the radios. The portal grants are not
 refreshed in that time. They lapse after a few seconds, and the logins are kept.
 
+After at least 90 seconds with no radios, a device with no wifi-device or wifi-iface
+in UCI can still take its management address, time zone, NTP and syslog
+settings. After this apply the daemon checks that `ubus call system board`
+answers, since the device may have no `network.wireless` object. The checks
+of the controller and console and the rollback timer still apply. Neither
+the wired apply nor its rollback requests a Wi-Fi restart. The daemon keeps
+checking for radios and plans the WLANs when they appear.
+
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies
 one accounting server. Use IP addresses and explicit ports. Secrets with

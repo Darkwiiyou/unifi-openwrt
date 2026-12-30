@@ -267,21 +267,28 @@ for p in wireless system network; do ls -1 /etc/config/$p.pre-unifi-* 2>/dev/nul
 }
 
 // rollbackNowScript builds the immediate rollback script for apply id.
-func rollbackNowScript(id string) string {
+func rollbackNowScript(id string, wiredOnly bool) string {
+	reload := `if [ -f /etc/config/network.pre-unifi-%[1]s ]; then
+	(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; wifi) </dev/null >/dev/null 2>&1 &
+else
+	wifi
+fi`
+	if wiredOnly {
+		reload = `if [ -f /etc/config/network.pre-unifi-%[1]s ]; then
+	(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload) </dev/null >/dev/null 2>&1 &
+fi`
+	}
 	return fmt.Sprintf(runDirScript+`
 touch /var/run/unifi-openwrt/ok-%[1]s
 for p in wireless system network; do [ -f /etc/config/$p.pre-unifi-%[1]s ] && cp -p /etc/config/$p.pre-unifi-%[1]s /etc/config/$p; done
 [ -f /etc/config/system.pre-unifi-%[1]s ] && { /etc/init.d/system reload; /etc/init.d/sysntpd restart; }
-if [ -f /etc/config/network.pre-unifi-%[1]s ]; then
-	(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; wifi) </dev/null >/dev/null 2>&1 &
-else
-	wifi
-fi`, id)
+`+reload, id)
 }
 
-// RollbackNow restores the config saved by apply id right away.
-func (cl *Client) RollbackNow(id string) error {
-	_, err := cl.Run(rollbackNowScript(id))
+// RollbackNow restores the config saved by apply id right away. A wired-only
+// plan never touched the bridge or Wi-Fi, so it needs no Wi-Fi restart.
+func (cl *Client) RollbackNow(id string, wiredOnly bool) error {
+	_, err := cl.Run(rollbackNowScript(id, wiredOnly))
 	return err
 }
 

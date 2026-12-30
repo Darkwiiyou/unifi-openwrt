@@ -197,7 +197,7 @@ func TestRuntimeDirectory(t *testing.T) {
 	if !strings.Contains(runDirScript, "chmod 700 /var/run/unifi-openwrt") {
 		t.Errorf("the runtime directory is not made root-only: %s", runDirScript)
 	}
-	if !strings.HasPrefix(rollbackNowScript("ID1"), runDirScript+"\n") {
+	if !strings.HasPrefix(rollbackNowScript("ID1", false), runDirScript+"\n") {
 		t.Error("the rollback script does not make the runtime directory first")
 	}
 }

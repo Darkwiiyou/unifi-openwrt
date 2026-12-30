@@ -16,11 +16,17 @@ import (
 // the time, up to enterpriseWaitMax.
 const enterpriseWaitMax = 5 * time.Minute
 
+// Allow a device with no wireless configuration to take its wired settings
+// after two normal retries. Keep looking for radios in case they appear later.
+const radioWaitMax = 90 * time.Second
+
 var (
 	enterpriseWaitMin = 30 * time.Second // a variable for the tests
 	enterpriseWait    time.Duration      // 0 = no WLAN is waiting
 	enterpriseNext    time.Time          // the next retry
 	waitingForRadios  bool
+	radioWaitUntil    time.Time
+	wiredPlanned      bool
 	afterApplyWait    bool // the missing read was a check of a confirmed apply
 )
 
@@ -35,6 +41,8 @@ func waitForRadios() {
 	if !waitingForRadios {
 		log.Print("PLAN: The AP reported no radios, waiting to plan again")
 		waitingForRadios = true
+		radioWaitUntil = now().Add(radioWaitMax)
+		enterpriseWait = 0
 		startRetry()
 	}
 }
@@ -45,7 +53,7 @@ func noteEnterprise(deferred string) {
 	if waitingForRadios {
 		log.Print("PLAN: The AP reports radios again")
 		waitingForRadios = false
-		afterApplyWait = false
+		wiredPlanned, afterApplyWait = false, false
 		enterpriseWait = 0
 	}
 	switch {
@@ -68,15 +76,19 @@ func checkEnterprise(ap *openwrt.Client, cfgPath string, guests *guestRuntime) b
 	r, err := plan(ap, cfgPath)
 	enterpriseWait = min(2*enterpriseWait, enterpriseWaitMax)
 	enterpriseNext = time.Now().Add(enterpriseWait)
-	if err != nil || r.NoRadios {
+	if err != nil || r.NoRadios || (r.WiredOnly && wiredPlanned) {
 		return false
 	}
 	if afterApplyWait {
 		// This is the missing check, not a new configuration. Leftover
 		// changes still have to go through the two-try limit.
 		afterApplyWait = false
-		noteEnterprise(r.EnterpriseDeferred)
-		guests.synced()
+		if r.WiredOnly {
+			wiredPlanned = true
+		} else {
+			noteEnterprise(r.EnterpriseDeferred)
+			guests.synced()
+		}
 		replanAfter(len(r.Ops))
 		return false
 	}

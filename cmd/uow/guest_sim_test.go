@@ -897,6 +897,122 @@ func TestGuestNoRadiosSequences(t *testing.T) {
 	}
 }
 
+// A wired-only apply must not touch schedules, guest policy or Wi-Fi, even
+// when the device does not answer the health check and we roll back.
+func TestWiredOnlyApply(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "confirm", true: "rollback"}[fail], func(t *testing.T) {
+			s := newSim(t, 1)
+			s.run.loaded, s.run.waiting = true, true
+			s.run.guests = []string{"phy0-ap0"}
+			s.noRadios = true
+			if err := os.WriteFile(s.path, []byte(s.config()+"system.timezone=UTC0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			waitForRadios()
+			s.t += int(radioWaitMax / time.Second)
+			var applied, confirmed, rolledBack bool
+			checks := 0
+			ap := openwrt.NewFuncClient(func(cmd string, in []byte) ([]byte, error) {
+				switch {
+				case strings.HasPrefix(cmd, "uci show wireless"):
+					uci := "system.@system[0]=system\n"
+					if applied {
+						uci += "system.@system[0].timezone='UTC0'\n"
+					}
+					return []byte(uci), nil
+				case strings.Contains(cmd, "uci batch"):
+					if strings.TrimSpace(string(in)) != "set system.@system[0].timezone='UTC0'" || strings.Contains(cmd, "wifi reload") || !strings.Contains(cmd, "sleep 300") {
+						t.Errorf("unexpected wired apply: %q\n%s", in, cmd)
+					}
+					applied = true
+					return []byte("applied\n"), nil
+				case cmd == "ubus call system board >/dev/null":
+					checks++
+					if fail {
+						return nil, errors.New("no answer")
+					}
+				case strings.Contains(cmd, "for p in wireless system network"):
+					rolledBack = true
+					if strings.Contains(cmd, "wifi") || !strings.Contains(cmd, "/etc/init.d/network reload") {
+						t.Errorf("unexpected wired rollback: %s", cmd)
+					}
+				case strings.Contains(cmd, "touch /var/run/unifi-openwrt/ok-"):
+					confirmed = true
+				case strings.Contains(cmd, `echo "=== hostapd"`), strings.Contains(cmd, "schedule.sh"), strings.Contains(cmd, "nft "), strings.Contains(cmd, "wifi reload"):
+					t.Errorf("unexpected wireless or guest command: %s", cmd)
+				default:
+					return s.command(cmd, in)
+				}
+				return nil, nil
+			})
+			s.run.ap = ap
+			syncAP(ap, s.run, s.path, true, nil, unifiapi.Health{}, "", nil)
+			s.run.synced()
+			if !applied || confirmed == fail || rolledBack != fail || checks != map[bool]int{true: 4, false: 1}[fail] ||
+				!s.run.waiting || !s.run.loaded || !slices.Equal(s.run.guests, []string{"phy0-ap0"}) {
+				t.Fatalf("applied %v, confirmed %v, rolled back %v, checks %d, guests %v\n%s", applied, confirmed, rolledBack, checks, s.run.guests, s.log.String())
+			}
+		})
+	}
+}
+
+// A wired-only change from a static address to DHCP goes through apply. The
+// device does not answer after it, so the old address comes back, all without
+// a Wi-Fi reload.
+func TestWiredOnlyAddressRollback(t *testing.T) {
+	s := newSim(t, 1)
+	s.noRadios = true
+	if err := os.WriteFile(s.path, []byte(s.config()+"netconf.status=enabled\nnetconf.1.devname=br0\ndhcpc.1.devname=br0\ndhcpc.1.status=enabled\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForRadios()
+	s.t += int(radioWaitMax / time.Second)
+	const static = "network.lan=interface\nnetwork.lan.proto='static'\nnetwork.lan.ipaddr='192.0.2.10'\nnetwork.lan.netmask='255.255.255.0'\n"
+	uci := static
+	applies, checks, rollbacks := 0, 0, 0
+	ap := openwrt.NewFuncClient(func(cmd string, in []byte) ([]byte, error) {
+		if regexp.MustCompile(`(^|[^/\w.-])wifi($|[^/\w.-])`).MatchString(cmd) {
+			t.Errorf("unexpected Wi-Fi command: %s", cmd)
+		}
+		switch {
+		case strings.HasPrefix(cmd, "uci show wireless"):
+			return []byte(uci), nil
+		case strings.Contains(cmd, "uci batch"):
+			applies++
+			for _, want := range []string{"cp -p /etc/config/network /etc/config/network.pre-unifi-", "/etc/init.d/network reload", "sleep 300"} {
+				if !strings.Contains(cmd, want) {
+					t.Errorf("the apply lacks %q: %s", want, cmd)
+				}
+			}
+			if got := strings.Split(strings.TrimSpace(string(in)), "\n"); !slices.Equal(got, []string{"delete network.lan.ipaddr", "delete network.lan.netmask", "set network.lan.proto='dhcp'"}) {
+				t.Errorf("batch: %q", got)
+			}
+			uci = "network.lan=interface\nnetwork.lan.proto='dhcp'\n"
+			return []byte("applied\n"), nil
+		case cmd == "ubus call system board >/dev/null":
+			checks++
+			return nil, errors.New("no answer")
+		case strings.Contains(cmd, "for p in wireless system network"):
+			rollbacks++
+			if !strings.Contains(cmd, "/etc/init.d/network reload") {
+				t.Errorf("the rollback does not reload the network: %s", cmd)
+			}
+			uci = static
+		case strings.Contains(cmd, "touch /var/run/unifi-openwrt/ok-"):
+			t.Error("confirmed a failed check")
+		default:
+			return s.command(cmd, in)
+		}
+		return nil, nil
+	})
+	s.run.ap = ap
+	syncAP(ap, s.run, s.path, true, nil, unifiapi.Health{}, "", nil)
+	if applies != 1 || checks != 4 || rollbacks != 1 || uci != static {
+		t.Fatalf("%d applies, %d checks, %d rollbacks, uci %q\n%s", applies, checks, rollbacks, uci, s.log.String())
+	}
+}
+
 // The read after an apply shows no radios: The check is tried again.
 func TestGuestNoRadiosAfterApply(t *testing.T) {
 	s := newSim(t, 1)

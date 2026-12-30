@@ -138,7 +138,7 @@ func TestApplyScriptSyntax(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{sc, sc[strings.Index(sc, "<<'RB'\n")+7 : strings.Index(sc, "\nRB\n")], rollbackNowScript("ID2")} {
+	for _, s := range []string{sc, sc[strings.Index(sc, "<<'RB'\n")+7 : strings.Index(sc, "\nRB\n")], rollbackNowScript("ID2", false), rollbackNowScript("ID2", true)} {
 		c := exec.Command("sh", "-n")
 		c.Stdin = strings.NewReader(s)
 		if out, err := c.CombinedOutput(); err != nil {
@@ -204,7 +204,7 @@ func TestApplyScriptNetworkReloadsWifiAfterNetifd(t *testing.T) {
 	}
 
 	// RollbackNow must also wait for network reload before restarting wifi when network was backed up.
-	rbNow := rollbackNowScript("NET3")
+	rbNow := rollbackNowScript("NET3", false)
 	if !strings.Contains(rbNow, `(trap "" HUP; set +e; sleep 1; /etc/init.d/network reload; sleep 3; wifi) </dev/null >/dev/null 2>&1 &`) {
 		t.Fatalf("RollbackNow missing post-network wifi restart:\n%s", rbNow)
 	}

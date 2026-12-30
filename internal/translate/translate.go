@@ -101,6 +101,7 @@ type Result struct {
 	// when no WLAN is waiting for them.
 	EnterpriseDeferred string
 	NoRadios           bool // no plan, including schedules and ACLs
+	WiredOnly          bool // system and management IP settings only
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -143,6 +144,8 @@ type Features struct {
 	// two radios in one band (5 GHz low and high) each name keeps its own
 	// device; without it a band maps to its first wifi-device.
 	Sections map[string]string
+	// AllowWiredOnly after the daemon has waited for radio discovery.
+	AllowWiredOnly bool
 	// TxPower: the {min, max} dBm the hardware offers per reported radio
 	// name for the current country; the controller's medium/low modes are
 	// relative to the max. Unknown radios keep the maximum (and a note).
@@ -191,6 +194,13 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	// During a netifd restart no radio may be visible. An empty wanted
 	// set would disable every WLAN and remove its managed RADIUS options.
 	if f.NoRadios {
+		if f.AllowWiredOnly && !hasWireless(cur) {
+			r := Result{WiredOnly: true}
+			r.Ops = append(r.Ops, planSystem(cfg, cur, &r)...)
+			r.Ops = append(r.Ops, planNetwork(cfg, cur, f.APAddr, &r)...)
+			sort.SliceStable(r.Ops, func(i, j int) bool { return r.Ops[i].Key < r.Ops[j].Key })
+			return r
+		}
 		return Result{NoRadios: true, Notes: []string{"AP reported no radios, skipping plan"}}
 	}
 	var r Result
@@ -657,6 +667,15 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	sort.Strings(r.Skipped)
 	sort.SliceStable(r.Ops, func(i, j int) bool { return r.Ops[i].Key < r.Ops[j].Key })
 	return r
+}
+
+func hasWireless(cur UCI) bool {
+	for key, kind := range cur {
+		if strings.HasPrefix(key, "wireless.") && (kind == "wifi-device" || kind == "wifi-iface") {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultOn: wifi-iface boolean options that OpenWrt treats as 1 when absent.

@@ -63,7 +63,7 @@ aaa.1.radius.auth.1.secret=example-auth
 
 func resetWait() {
 	enterpriseWait, enterpriseNext, waitingForRadios = 0, time.Time{}, false
-	afterApplyWait = false
+	radioWaitUntil, wiredPlanned, afterApplyWait = time.Time{}, false, false
 }
 
 // ubusRadio answers every call and shows one 2.4 GHz radio.
@@ -210,6 +210,36 @@ func TestNoRadios(t *testing.T) {
 	sync()
 	if enterpriseWait != 0 || !strings.Contains(out.String(), ".auth_server") {
 		t.Errorf("did not resume planning:\n%s", out.String())
+	}
+}
+
+func TestWiredOnlyRetry(t *testing.T) {
+	command, state := enterpriseAP(t)
+	command("uci", "echo 'system.@system[0]=system'")
+	command("ubus", "echo '{}'")
+	cfg := filepath.Join(state, "system_cfg.txt")
+	ap := openwrt.NewClient(openwrt.Target{Addr: "local"})
+	guests, _ := newGuestRuntime(t, false)
+	sync := func() { syncAP(ap, guests, cfg, false, nil, unifiapi.Health{}, "", nil) }
+	retry := func() bool {
+		enterpriseNext = time.Now()
+		return checkEnterprise(ap, cfg, guests)
+	}
+	sync()
+	if !waitingForRadios || retry() {
+		t.Fatal("did not wait for radio discovery")
+	}
+	radioWaitUntil = now().Add(-time.Second)
+	if !retry() {
+		t.Fatal("no wired plan after timeout")
+	}
+	sync()
+	if !wiredPlanned || !waitingForRadios || retry() {
+		t.Fatal("wired plan repeated or stopped checking for radios")
+	}
+	command("ubus", ubusRadio)
+	if !retry() {
+		t.Fatal("did not resume wireless planning")
 	}
 }
 

@@ -230,6 +230,38 @@ func TestNoRadios(t *testing.T) {
 	check(liveEnterprise())
 }
 
+func TestWiredOnly(t *testing.T) {
+	c := ParseCfg(cfg + `
+system.timezone=UTC0
+ntpclient.status=enabled
+ntpclient.1.server=192.0.2.1
+syslog.status=enabled
+syslog.remote.status=enabled
+syslog.remote.ip=192.0.2.2
+netconf.status=enabled
+netconf.1.devname=br0
+dhcpc.1.devname=br0
+dhcpc.1.status=enabled
+`)
+	u := ParseUCI("system.@system[0]=system\nsystem.ntp=timeserver\nnetwork.lan=interface\nnetwork.lan.proto='static'\n")
+	f := Features{Phys: map[string]string{}, NoRadios: true, AllowWiredOnly: true}
+	r := Plan(c, u, f)
+	var keys []string
+	for _, op := range r.Ops {
+		keys = append(keys, op.Key)
+	}
+	want := []string{"network.lan.proto", "system.@system[0].log_ip", "system.@system[0].log_port", "system.@system[0].log_proto", "system.@system[0].timezone", "system.ntp.server"}
+	if !r.WiredOnly || r.NoRadios || len(r.ACLs)+len(r.Schedules) != 0 || !reflect.DeepEqual(keys, want) {
+		t.Fatalf("wired plan: %+v", r)
+	}
+	for _, kind := range []string{"wifi-device", "wifi-iface"} {
+		u["wireless.saved"] = kind
+		if r := Plan(c, u, f); !r.NoRadios || r.WiredOnly || len(r.Ops) != 0 {
+			t.Errorf("ignored existing %s: %+v", kind, r)
+		}
+	}
+}
+
 func TestUnknownRadioIgnored(t *testing.T) {
 	c := cfg + "radio.3.phyname=wifi2\nradio.3.ieee_mode=11naht40\nradio.3.channel=auto\nwireless.9.ssid=x\nwireless.9.parent=wifi2\n"
 	r := Plan(ParseCfg(c), ParseUCI(cur), Features{Phys: map[string]string{"wifi0": "2g", "wifi1": "5g"}})
