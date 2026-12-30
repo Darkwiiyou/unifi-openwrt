@@ -339,7 +339,7 @@ func TestRadarFollowsReadings(t *testing.T) {
 	scans = &scanner{}
 	defer func() { scans = old }()
 	w := newRadarWatch(t.TempDir())
-	apFields(radarSnapshot(52), nil, openwrt.CfgInfo{}, nil, w)
+	apFields(radarSnapshot(52), nil, openwrt.CfgInfo{}, nil, w, nil)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.vaps) != 2 {

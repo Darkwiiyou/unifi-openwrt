@@ -35,6 +35,8 @@ start_service() {
 	local ft_relay ft_verbose
 	config_get_bool ft_relay main ft_relay 1
 	config_get_bool ft_verbose main ft_verbose 0
+	local experience_checks
+	config_get_bool experience_checks main experience_checks 0
 	mkdir -p "$STATE"; chmod 700 /etc/unifi-openwrt "$STATE"
 
 	procd_open_instance
@@ -57,6 +59,7 @@ start_service() {
 	[ "$discovery" = 1 ] && [ -n "$discovery_from" ] && procd_append_param command -discovery-from "$discovery_from"
 	[ "$ft_relay" = 0 ] && procd_append_param command -ft-relay=false
 	[ "$ft_verbose" = 1 ] && procd_append_param command -ft-verbose
+	[ "$experience_checks" = 1 ] && procd_append_param command -experience-checks
 	procd_set_param respawn 3600 10 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1

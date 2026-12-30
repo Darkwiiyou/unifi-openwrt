@@ -4,14 +4,10 @@ package main
 
 import (
 	"log"
-	"net"
-	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/antoniocosta/unifi-openwrt/internal/ftrelay"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 )
 
@@ -19,10 +15,6 @@ import (
 // or by the driver). A channel with radar stays blocked for 30 minutes, so a
 // second detection on it within a minute is not a new one.
 const radarRepeat = time.Minute
-
-// radarAttempts: the attempts at a subscription (one per inform) before the
-// failure is logged. The socket is gone for a moment at every Wi-Fi reload.
-const radarAttempts = 10
 
 // radarFound is one radar detection.
 type radarFound struct {
@@ -44,39 +36,25 @@ func (r radarFound) payload() map[string]string {
 
 type radarVAP struct{ radio, name string }
 
-type radarSub struct {
-	bssid  ftrelay.MAC
-	conn   *net.UnixConn // nil while attaching
-	socket os.FileInfo
-}
-
 // radarWatch listens to hostapd's control sockets on radios that use a
 // channel with radar detection. A nil radarWatch does nothing.
 type radarWatch struct {
-	dir    string
+	bssEvents
 	now    func() time.Time
-	addr   func(iface string) ftrelay.MAC // zero if unknown
 	events chan radarFound
 
-	mu     sync.Mutex
-	vaps   map[string]radarVAP // by interface
-	subs   map[string]*radarSub
-	last   map[string]time.Time // by radio and frequency
-	failed map[string]int       // attempts in a row without a subscription
+	vaps map[string]radarVAP  // by interface
+	last map[string]time.Time // by radio and frequency
 }
 
 func newRadarWatch(dir string) *radarWatch {
-	return &radarWatch{dir: dir, now: time.Now, addr: ifaceAddr, events: make(chan radarFound, 16),
-		vaps: map[string]radarVAP{}, subs: map[string]*radarSub{}, last: map[string]time.Time{}, failed: map[string]int{}}
-}
-
-// ifaceAddr is the address on the air. OpenWrt can rename an interface and
-// leave hostapd's socket with the old name, so the socket is found by it.
-func ifaceAddr(iface string) (mac ftrelay.MAC) {
-	if i, err := net.InterfaceByName(iface); err == nil && len(i.HardwareAddr) == len(mac) {
-		copy(mac[:], i.HardwareAddr)
-	}
-	return mac
+	w := &radarWatch{now: time.Now, events: make(chan radarFound, 16), vaps: map[string]radarVAP{}, last: map[string]time.Time{}}
+	w.bssEvents = newBSSEvents(dir, "DFS: no radar events", func(iface, msg string) {
+		if freq, ok := parseRadar(msg); ok {
+			w.detected(iface, freq)
+		}
+	})
+	return w
 }
 
 func (w *radarWatch) found() <-chan radarFound {
@@ -119,57 +97,11 @@ func (w *radarWatch) follow(s *openwrt.Snapshot) {
 			}
 		}
 	}
-	for iface, sub := range w.subs {
-		if sub.conn == nil {
-			continue
-		}
-		if _, ok := w.vaps[iface]; !ok || sub.bssid != w.addr(iface) || !ftrelay.Subscribed(w.dir, sub.socket) {
-			ftrelay.Unsubscribe(sub.conn)
-			delete(w.subs, iface)
-		}
-	}
+	want := map[string]bool{}
 	for iface := range w.vaps {
-		if w.subs[iface] == nil {
-			sub := &radarSub{bssid: w.addr(iface)}
-			w.subs[iface] = sub
-			go w.listen(iface, sub)
-		}
+		want[iface] = true
 	}
-}
-
-func (w *radarWatch) listen(iface string, sub *radarSub) {
-	conn, socket, err := ftrelay.Subscribe(w.dir, iface, sub.bssid)
-	w.mu.Lock()
-	if err != nil {
-		if w.failed[iface]++; w.failed[iface] == radarAttempts {
-			log.Printf("DFS: no radar events from %s: %v", iface, err)
-		}
-		delete(w.subs, iface) // the next follow tries again
-		w.mu.Unlock()
-		return
-	}
-	delete(w.failed, iface)
-	sub.conn, sub.socket = conn, socket
-	w.mu.Unlock()
-	var buf [2049]byte
-	for {
-		n, err := conn.Read(buf[:])
-		if err != nil {
-			break
-		}
-		if n == len(buf) {
-			continue // cut off
-		}
-		if freq, ok := parseRadar(string(buf[:n])); ok {
-			w.detected(iface, freq)
-		}
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.subs[iface] == sub { // ended by hostapd, not by follow
-		ftrelay.Unsubscribe(conn)
-		delete(w.subs, iface)
-	}
+	w.subscribe(want)
 }
 
 func (w *radarWatch) detected(iface string, freq int) {

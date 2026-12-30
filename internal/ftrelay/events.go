@@ -255,6 +255,10 @@ func Subscribed(dir string, socket os.FileInfo) bool {
 	return err == nil && os.SameFile(socket, now) && socket.ModTime().Equal(now.ModTime())
 }
 
+// StationEvent reads a message of a subscription that says a client joined or
+// left the BSS. hostapd gives no reason for a leave.
+func StationEvent(msg string) (client MAC, joined, ok bool) { return parseEvent(msg) }
+
 // Unsubscribe ends a subscription.
 func Unsubscribe(c *net.UnixConn) { detachStations(c) }
 

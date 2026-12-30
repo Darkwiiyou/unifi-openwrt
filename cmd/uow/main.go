@@ -51,6 +51,7 @@ import (
 	"github.com/antoniocosta/unifi-openwrt/internal/device"
 	"github.com/antoniocosta/unifi-openwrt/internal/discovery"
 	"github.com/antoniocosta/unifi-openwrt/internal/inform"
+	"github.com/antoniocosta/unifi-openwrt/internal/netcheck"
 	"github.com/antoniocosta/unifi-openwrt/internal/openwrt"
 	"github.com/antoniocosta/unifi-openwrt/internal/translate"
 	"github.com/antoniocosta/unifi-openwrt/internal/unifiapi"
@@ -101,6 +102,7 @@ func main() {
 	anon := flag.Bool("anon", false, "with -doctor: Replace MAC and IPv4 addresses and the controller's name (for a bug report)")
 	ftOn := flag.Bool("ft-relay", true, "relay 802.11r key exchange and roam announcements between this AP and UniFi APs (daemon on the AP, kernel veth driver)")
 	ftVerbose := flag.Bool("ft-verbose", false, "log every relayed 802.11r frame and roam announcement")
+	experienceChecks := flag.Bool("experience-checks", false, "watch the clients' DHCP, ARP, DNS and ping frames for their Wi-Fi experience score: Listens only (daemon on the AP)")
 	maxErrors := flag.Int("max-errors", 0, "stop after this many bad answers in a row (0 = never: keep trying, up to a minute apart)")
 	flag.Parse()
 	overrides, err := parseWLANIDs(*wlanIDs)
@@ -244,10 +246,19 @@ func main() {
 		}
 	}
 	var radar *radarWatch
+	var clients *clientWatch
 	if *apAddr == "local" { // the daemon runs on the AP: logread is ours
 		go syslogForwarder(x, *stateDir)
 		radar = newRadarWatch("/var/run/hostapd")
 		defer radar.close()
+		clients = newClientWatch("/var/run/hostapd", openwrt.Stations())
+		defer clients.close()
+		if *experienceChecks {
+			clients.taps = netcheck.NewTaps(log.Printf)
+			openwrt.SetChecks(clients.taps.Check, log.Printf)
+		}
+	} else if *experienceChecks {
+		log.Printf("EXPERIENCE: -experience-checks needs the daemon on the AP (-ap local)")
 	}
 	if portalListen != "" {
 		if x.S.GuestToken == "" {
@@ -309,7 +320,7 @@ func main() {
 			shapeReconcile(ap, s)
 			minRSSIKick(ap, s)
 			roamAssist(ap, s)
-			f := apFields(s, prev, info, radioCaps, radar)
+			f := apFields(s, prev, info, radioCaps, radar, clients)
 			prev = s
 			return f
 		}
@@ -574,8 +585,9 @@ func main() {
 }
 
 // apFields returns the inform fields of a reading of the AP, and has the scans
-// and the radar watch follow it.
-func apFields(s, prev *openwrt.Snapshot, info openwrt.CfgInfo, caps map[string]openwrt.RadioCaps, radar *radarWatch) map[string]any {
+// and the watches of radar and clients follow it.
+func apFields(s, prev *openwrt.Snapshot, info openwrt.CfgInfo, caps map[string]openwrt.RadioCaps, radar *radarWatch, clients *clientWatch) map[string]any {
+	clients.follow(s)
 	f := s.Fields(prev, info, caps)
 	scans.fields(f, s, info)
 	radar.follow(s)

@@ -630,7 +630,8 @@ right before the first adoption).
 
 What the daemon reads on the AP and where the controller expects it. Code:
 `internal/openwrt/collect.go` (reading), `internal/openwrt/unifi.go` (inform
-fields), `internal/openwrt/satisfaction.go`.
+fields), `internal/openwrt/satisfaction.go`, `satisfaction_leaves.go`,
+`internal/netcheck` (connection checks).
 
 ### Reading the AP
 
@@ -987,7 +988,7 @@ Sub-scores actually computed in 6.8.2 (bits 1, 4, 32, 64, 128 are never set. The
 | 4096 | ICMP RTT | 100 if rtt <= 99; else `max(0, 100 - (rtt - 100) / 15)`. |
 | 8192 | Disconnects | `max(0, 100 - 10 * max(0, count - 1))` (field +1492): 1 leave -> 100, 2 -> 90, 3 -> 80, 4 -> 70. See [the count](#disconnect-count---verified). |
 
-Field names for `tx_rate_mov` (+376), `wifi_tx_attempts_mov` (+328), `tx_retries_mov` (+336), `wifi_tx_dropped_mov` (+344), `dns_avg_latency` (+1228), `skip_satisfaction` (+516) are VERIFIED from mcad's JSON writer (0x36a38-0x37100). Frequency at +48 is copied from offset 2 of the driver's station record (`isi_freq`): INFERRED from the QCA struct layout. The meaning of +1216/+1220 as "has IP / ARP ok" flags is INFERRED from the 0/100 logic.
+Field names for `tx_rate_mov` (+376), `wifi_tx_attempts_mov` (+328), `tx_retries_mov` (+336), `wifi_tx_dropped_mov` (+344), `dns_avg_latency` (+1228), `skip_satisfaction` (+516) are VERIFIED from mcad's JSON writer (0x36a38-0x37100). Frequency at +48 is copied from offset 2 of the driver's station record (`isi_freq`): INFERRED from the QCA struct layout. +1216 and +1220 are the results of the driver's DHCP and ARP checks, +1224 the DNS timeouts (`ubnt_stainfo_calc_ip_status`, `_arp_status` and `_dns_status` in `ubnt_common`). The timing is in [part (b)](#b-what-this-means-for-unifi-openwrt).
 
 #### Chip-type gate - VERIFIED
 
@@ -1040,15 +1041,16 @@ Two searches found no Ubiquiti page or community write-up with the formula. The 
 
 ### (b) What this means for unifi-openwrt
 
-A signal-based estimate does not match: Signal is not an input in 6.8.2, and the reported value never goes below 60. `internal/openwrt/satisfaction.go` computes three sub-scores per client and AP interface, with the firmware's smoothing, minimum, anomaly bits (average <= 79) and clamp:
+A signal-based estimate does not match: Signal is not an input in 6.8.2, and the reported value never goes below 60. `internal/openwrt/satisfaction.go` computes these sub-scores per client and AP interface, with the firmware's smoothing, minimum, anomaly bits (average <= 79) and clamp:
 
 - **PHY rate**: As the firmware, from the mean of the non-zero values among the last 6 rate samples. It goes by the frequency of the client's interface, as the table does, so 6 GHz clients are scored like 5 GHz ones. An interface that reports no frequency is taken for its band.
-- **Disconnects**: As the firmware, from the leaves the daemon can see (below).
+- **Disconnects**: As the firmware, but a move to another AP or interface, and a leave the daemon caused, are no drop (below).
 - **Retries**: For every model. This goes beyond what an AC HD scores, and by inference an AC Pro (always 100 there), and is kept because it is a useful signal. The formula is the one the firmware applies to chip types 17, 18 and 23, with one deliberate deviation: It needs 180 attempts in the window, not 30. With 30 in 61 s, an idle client with a few lost frames a minute would score as a bad one. 180 is 30 per 10 s.
+- **Connection checks**: No address, no DHCP answer, ARP, DNS timeouts, DNS latency and ping, only with `option experience_checks '1'` (below).
 
 Each client row carries the three scores, `satisfaction_reason`, `satisfaction_reason_now`, `anomalies` and `anomalies_now`, and each VAP row except a mesh uplink `anomalies_bar_chart`, in the firmware's form. The names of sub-scores that are not built stay at 0 there. Not sent: `anomalies_bar_chart_now`, `reasons_bar_chart`, `reasons_bar_chart_now`, `satisfaction_subscores_now` and `skip_satisfaction`.
 
-Not built: The drop sub-score, and the DHCP, ARP, DNS, ICMP and TCP sub-scores, which need packet inspection.
+Not built: The drop sub-score and TCP latency.
 
 **Timing.** The daemon scores once per inform, from the reading it makes for that inform: By default the controller's interval of 10 s plus the time the reading and the inform take, 1 s while someone watches the device, up to a minute or more while the controller does not answer.
 
@@ -1056,21 +1058,42 @@ Not built: The drop sub-score, and the DHCP, ARP, DNS, ICMP and TCP sub-scores, 
 - With readings more than 10 s apart, every reading is a rate sample, and the 6 samples cover more than 60 s. With readings more than 15 s apart, every reading is a history sample.
 - Retries and attempts are the movement since the oldest counter sample not older than 61 s, which is 40 to 61 s back with readings up to 20 s apart, and 31 to 61 s with readings 21 to 61 s apart, depending on how the interval divides the window (42 s at 21 s, 31 s at 31 s, 45 s at 45 s). It is less while the client is new. With readings more than 61 s apart it is the movement since the last sample.
 
-**Leaves.** They come from the station lists of two readings in a row, which every WLAN has. hostapd's own events reach the daemon only for WLANs the 802.11r relay serves. A leave is:
+**Leaves.** They come from hostapd's `AP-STA-DISCONNECTED` events, one by one, on every AP interface whose control socket the daemon can use. The event has no reason, so the daemon cannot say why a client left. Without the socket, and between two subscriptions, the station lists of two readings in a row decide:
 
-- A client that is no longer on an interface the reading contains. An interface missing from a reading says nothing. If the client is back with a connected time longer than its absence, it never left, and the leave is taken back.
-- A client on both lists whose connected time went back, or grew at least 6 s less than the clock. A connected time more than 5 s longer than the time between the readings rules a leave out: A slow reading makes it lag the clock too.
+- A client that is no longer on an interface the reading contains has left. An interface missing from a reading says nothing. If the client is back with a connected time longer than its absence, it never left, and the leave is taken back.
+- So has a client on both lists whose connected time went back, or grew at least 6 s less than the clock. A connected time more than 5 s longer than the time between the readings rules a leave out: A slow reading makes it lag the clock too.
 
-What differs from the firmware's count of every leave:
+With the lists, several leaves between two readings count as one, and a client that joins and leaves between two readings is not seen.
 
-- Leaves are found by comparing readings, so several leaves of one client between two readings count as one.
-- A client that joins and leaves between two readings is not seen.
-- A client that was connected for only a few seconds and is back at once can be missed (the 6 s above).
-- A client that joined only a few seconds before a slow or incomplete reading can get a leave it did not make.
-- A driver that reports no connected time shows only absences.
-- A leave found in the reading that ends a 60 s window still counts in that reading. Whether the firmware shows it there too is not determined.
+The firmware counts every leave, roams included. The daemon deliberately does not count these:
 
-No difference: The daemon's own kicks (minimum RSSI, blocked clients) and Wi-Fi reloads count as leaves, as every leave does on the firmware.
+- The client is on another AP: `br-lan` has learned its address behind another port than before while it was away. A client that is back before the next reading, or whose WLAN is on another bridge, is not recognised and counts.
+- The client joins another interface of this AP within 10 s, or is newly on its list.
+- The daemon disconnected it in the last 10 s (the 802.11r relay after a roam, minimum RSSI, Reconnect, the guest portal), or sent it a roaming request in the last 30 s (Roaming Assistant).
+
+Wi-Fi reloads count as leaves, as on the firmware. A leave found in the reading that ends a 60 s window still counts in that reading. Whether the firmware shows it there too is not determined.
+
+**Connection checks.** `option experience_checks '1'` (flag `-experience-checks`), off by default. The daemon opens one listening packet socket per AP interface, its AP/VLAN interfaces included. A filter in the kernel passes only ARP replies, the clients' own ARP requests, DHCP, DNS and pings, all IPv4, and cuts DNS off after its 12 byte header, so no name reaches the daemon. It keeps times and outcomes, for at most 512 clients with 32 open DNS queries each, and forgets a client after 10 minutes. Clients beyond the 512 are not checked and score 100. It sends nothing. An outgoing frame costs the kernel a copy of its header while such a socket is open (INFERRED from the Linux source, load not measured).
+
+| Bit | Check | Score | Timing, from the firmware's `ubnt_common` module - VERIFIED |
+|---|---|---|---|
+| 256 | A DHCP request without its answer | 0 | 10 to 120 s after the last request, until the client has had one ACK since it joined, or up to 15 s before (the join time is not exact) |
+| 16384 | The same, and no DHCP answer at all | 0 | The same |
+| 512 | ARP for the gateway (the router of the DHCP answer) without a reply | 0 | 2 to 60 s after the last request, until the first reply since it joined, with the same 15 s |
+| 1024 | DNS queries without a reply | 100 - 10 each | After 10 s, for 30 s, at most 4 |
+| 2048 | DNS latency | As in (a) | Mean of the last full 15 s with answers. Error answers do not count |
+| 4096 | Ping | As in (a) | Mean of the last four 15 s with replies. A ping without a reply within 2 s is ignored. Only the client's own pings count |
+
+A client that asks for nothing scores 100. What differs from the firmware:
+
+- An OFFER the client does not take up, and a NAK, are answers. The firmware gives 0 there too.
+- If the kernel dropped frames of a socket, the open requests of that interface are forgotten, as the answers may have been among them.
+- The firmware also times pings to a client, where a sleeping phone answers late.
+- DNS queries sent to a client that is itself a DNS server are ignored.
+- Any host that can answer DHCP or ARP can hide a failure with a forged answer.
+- Answers that a driver or switch forwards past the kernel are not seen and would look missing.
+
+If the kernel or the daemon's rights do not allow the socket or its filter, the log says so once and the checks stay off. After any other failure, such as no memory, the interface is tried again every 15 s, with one log line. An interface that is down is not watched. `logread -e EXPERIENCE` shows the watched interfaces and, at most once a minute per client, the checks a client has begun to fail.
 
 **Mesh uplink.** The daemon sends no satisfaction field for it, neither on its station row nor on its VAP, where the firmware sends -1. It is left out of every mean, as on the firmware. The daemon serves no mesh downlink.
 
@@ -1084,7 +1107,7 @@ No difference: The daemon's own kicks (minimum RSSI, blocked clients) and Wi-Fi 
 
 - Which models have the chip types 17, 18 and 23 that the retry and drop sub-scores need.
 - Whether the U7PG2 code has the same gate, timing and disconnect count as the U7HD code. Only its data tables were read.
-- The exact semantics of the DHCP/ARP/IP flag fields (+1216, +1220, +1244..+1250) and the TCP-stat field names.
+- The TCP-stat field names.
 - The `satisfaction_exp` variant (second score block, uses `sat_xretry_metric_ranges`, whose range bounds are zero in the file and presumably set at runtime): Not followed further.
 - Whether earlier 6.x builds (or the 4.x/5.x firmware that introduced the score) used signal, CCQ or other inputs. Only 6.8.2 was read. The unused bit names (weak_signal, sleepy_client, poor_stream_eff, high_wifi_latency, high_tcp_packet_loss) suggest older or other-platform versions did.
 - The driver-side cu_* arithmetic (kernel modules not disassembled).

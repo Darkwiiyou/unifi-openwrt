@@ -178,6 +178,7 @@ func (cl *Client) BSSTransition(r BTMRequest) error {
 	if !ifaceSafe(r.Iface) || !macOK.MatchString(r.MAC) {
 		return fmt.Errorf("bss transition: bad interface %q or MAC %q", r.Iface, r.MAC)
 	}
+	satClients.sentAway(r.MAC, time.Now(), satRoamSpan)
 	if out, err := cl.Run("ubus call hostapd." + r.Iface + " bss_transition_request " + shQuote(btmRequestJSON(r))); err != nil {
 		return fmt.Errorf("bss_transition_request %s %s: %v (%s)", r.Iface, r.MAC, err, firstLine(string(out)))
 	}

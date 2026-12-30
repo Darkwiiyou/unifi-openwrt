@@ -69,6 +69,7 @@ func (cl *Client) Kick(mac string) error {
 	if err != nil {
 		return err
 	}
+	SentAway(mac)
 	_, err = cl.Run(s)
 	return err
 }

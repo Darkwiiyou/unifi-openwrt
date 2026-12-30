@@ -39,6 +39,9 @@ func kickGuests(cl guestRunner, iface, ssid string) (n int, err error) {
 	if len(macs) == 0 {
 		return 0, ErrGuestNone
 	}
+	for _, m := range macs {
+		SentAway(m)
+	}
 	out, err := cl.Run(fmt.Sprintf(`n=0; for m in %s; do ubus call hostapd.%s del_client "{\"addr\":\"$m\",\"reason\":3,\"deauth\":true,\"ban_time\":0}" >/dev/null 2>&1 && n=$((n+1)); done; echo $n`, strings.Join(macs, " "), iface))
 	if err != nil {
 		return 0, err

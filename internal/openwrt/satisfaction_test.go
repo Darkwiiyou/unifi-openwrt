@@ -144,21 +144,25 @@ func TestLeavePerInterface(t *testing.T) {
 		m[iface] = []Station{satSta(up)}
 		return m
 	}
-	a.read(0, at("ap0", 500))
-	a.read(10, at("ap1", 3)) // one leave on ap0
-	a.read(20, at("ap0", 3)) // one leave on ap1
-	if got := a.res["ap0"].Now; got != 100 {
-		t.Errorf("one leave on each interface: %d, want 100", got)
+	leaves := func(iface string, want int) {
+		t.Helper()
+		if got := a.t.states[satKey{iface, satMAC}].leaves; got != want {
+			t.Errorf("%s: %d leaves, want %d", iface, got, want)
+		}
 	}
-	a.read(30, at("ap1", 3)) // the second one on ap0
-	a.read(40, at("ap0", 3)) // the second one on ap1
+	a.read(0, at("ap0", 500))
+	for sec := 10; sec <= 40; sec += 20 { // to the other band and back is no drop
+		a.read(sec, at("ap1", 3))
+		a.read(sec+10, at("ap0", 3))
+	}
+	leaves("ap0", 0)
+	leaves("ap1", 0)
+	a.read(50, at("ap0", 3)) // a drop on one interface is none on the other
+	a.read(55, at("ap0", 2))
+	leaves("ap0", 2)
+	leaves("ap1", 0)
 	if got := a.res["ap0"].Now; got != 90 {
 		t.Errorf("two leaves on ap0: %d, want 90", got)
-	}
-	for k, c := range a.t.states {
-		if c.leaves != 2 {
-			t.Errorf("%s: %d leaves, want 2", k.iface, c.leaves)
-		}
 	}
 }
 

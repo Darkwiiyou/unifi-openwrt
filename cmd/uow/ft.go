@@ -38,6 +38,7 @@ func startFT(ap *openwrt.Client, verbose bool) {
 		if !ifaceName.MatchString(iface) {
 			return
 		}
+		openwrt.SentAway(client.String())
 		// reason 8: the client left the BSS
 		cmd := fmt.Sprintf(`ubus call hostapd.%s del_client '{"addr":"%s","reason":8,"deauth":false,"ban_time":0}'`, iface, client)
 		if _, err := ap.Run(cmd); err != nil {

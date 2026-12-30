@@ -3,8 +3,11 @@
 package openwrt
 
 import (
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/antoniocosta/unifi-openwrt/internal/netcheck"
 )
 
 // Wi-Fi experience ("satisfaction"), after UAP firmware 6.8.2
@@ -19,6 +22,15 @@ import (
 //	Wi-Fi retries (bit 16): Over the last 61 s, needs >= 180 tx attempts in them;
 //	  pct = 100*retries/attempts; <= 25 -> 100, else 100 - 51*(pct-25)/100
 //	Disconnects (bit 8192): 100 - 10*(leaves-1), leaves counted in windows of 60 s
+//	  (satisfaction_leaves.go)
+//
+// And with the connection checks on (-experience-checks, internal/netcheck):
+//
+//	No address from DHCP (bit 256), no answer to DHCP at all (16384), no answer
+//	  to ARP for the gateway (512): 0
+//	DNS timeouts (bit 1024): 100 - 10*timeouts in 30 s
+//	DNS latency (bit 2048): 100 - 40*min(ms, 1500)/1500
+//	Ping (bit 4096): <= 99 ms -> 100, else 100 - (ms-100)/15
 //
 // The firmware scores retries only on radio chip types 17, 18 and 23. The
 // AC Pro and AC HD families have others and always score 100. The daemon scores
@@ -29,9 +41,10 @@ import (
 // per 15 s. satisfaction_real = the lowest average, anomalies = bits of
 // averages <= 79, satisfaction_reason = the bit of the lowest average (0 at
 // 100), and the reported satisfaction is satisfaction_real limited to 60..100.
-// The _now fields say the same of the current values. Signal strength is not an input. Not computed here: TCP/DNS/ICMP
-// latency, DNS timeouts, DHCP/ARP (they need traffic inspection), and the
-// drop score of chip types 17 and 23.
+// The _now fields say the same of the current values. For bits 256, 512 and
+// 1024 a current 0 is the average, and an earlier 0 is left out of it. Signal
+// strength is not an input. Not computed here: TCP latency and the drop score of
+// chip types 17 and 23.
 //
 // The clock is that of the AP readings. A sample that falls due between two
 // readings is taken at the next one, and never more than one per reading.
@@ -48,16 +61,66 @@ const (
 	satCleanEvery  = 2 * time.Minute // ... by a cleanup that runs this often
 	satUptimeSlack = 5               // s between a client's connected time and the clock that mean nothing
 
-	anomalyPHYRate    = 2
-	anomalyRetries    = 16
-	anomalyDisconnect = 8192
+	satCheckLog = time.Minute // a client's failed checks are logged at most this often
+
+	anomalyPHYRate     = 2
+	anomalyRetries     = 16
+	anomalyIP          = 256
+	anomalyARP         = 512
+	anomalyDNSTimeout  = 1024
+	anomalyDNSLatency  = 2048
+	anomalyPing        = 4096
+	anomalyDisconnect  = 8192
+	anomalyDHCP        = 16384
+	anomaliesOfTraffic = anomalyIP | anomalyARP | anomalyDNSTimeout | anomalyDNSLatency | anomalyPing | anomalyDHCP
 )
 
 // satBits: The anomaly bit of each sub-score, in the order of satScores.
-var satBits = satScores{anomalyPHYRate, anomalyRetries, anomalyDisconnect}
+var satBits = satScores{anomalyPHYRate, anomalyRetries, anomalyIP, anomalyARP, anomalyDNSTimeout,
+	anomalyDNSLatency, anomalyPing, anomalyDisconnect, anomalyDHCP}
 
-// satScores holds one value per sub-score: PHY rate, retries, disconnects.
-type satScores [3]int
+// satScores holds one value per sub-score, -1 = not computed.
+type satScores [9]int
+
+// checkScores fills in the sub-scores of the connection checks.
+func (s *satScores) checkScores(c netcheck.Checks) {
+	failed := func(bad bool) int {
+		if bad {
+			return 0
+		}
+		return 100
+	}
+	s[2], s[3], s[8] = failed(c.NoIP), failed(c.NoARP), failed(c.NoDHCP)
+	s[4] = max(0, 100-10*c.DNSTimeouts)
+	s[5], s[6] = 100, 100
+	if c.DNSLatency >= 0 {
+		s[5] = int(100 - 40*(float64(min(c.DNSLatency, 1500))/1500))
+	}
+	if c.PingRTT > 99 {
+		s[6] = max(0, 100-(c.PingRTT-100)/15)
+	}
+}
+
+// satMean smooths one sub-score. -1 = nothing to go by.
+func satMean(bit, now int, hist []satScores, i int) int {
+	timeout := bit&(anomalyIP|anomalyARP|anomalyDNSTimeout) != 0
+	if timeout && now == 0 {
+		return 0
+	}
+	sum, n := 0, 0
+	if now >= 0 {
+		sum, n = now, 1
+	}
+	for _, h := range hist {
+		if v := h[i]; v > 0 || v == 0 && !timeout {
+			sum, n = sum+v, n+1
+		}
+	}
+	if n == 0 {
+		return -1
+	}
+	return sum / n
+}
 
 // SatResult is one client's score.
 type SatResult struct {
@@ -110,6 +173,7 @@ type satKey struct{ iface, mac string }
 type satState struct {
 	last      time.Time // the last reading that had the client
 	connected int64     // its connected time then
+	first     time.Time // the first reading of this association
 	tx        satTx     // its counters then
 	res       SatResult
 
@@ -123,7 +187,13 @@ type satState struct {
 	leaves, counted int       // leaves so far, and at the start of the window
 	windowAt        time.Time // start of the window
 	gone            bool
-	goneAt          time.Time // the first reading without the client
+	goneAt          time.Time // hostapd's event, or the first reading without the client
+	byEvent         bool      // gone by hostapd's event
+	charged         bool      // the last leave counts and may turn out to be a move
+	port            int       // the br-lan port the client is behind here, 0 = unknown
+
+	checkBits   int       // the failed connection checks of the last scoring
+	checkLogged time.Time // when they were last logged
 }
 
 // satTracker scores the clients of one AP.
@@ -131,6 +201,16 @@ type satTracker struct {
 	mu      sync.Mutex
 	states  map[satKey]*satState
 	cleaned time.Time
+
+	// satisfaction_leaves.go
+	ports  map[string]int       // by MAC, the br-lan port of the last reading
+	events map[string]time.Time // interfaces whose events hostapd sends, since when
+	joined map[string]satJoin   // by MAC, the last join
+	moved  map[string]satMove   // by MAC, clients the daemon sent away
+
+	// checks says what the connection checks found, nil = off
+	checks func(mac string, since, now time.Time) netcheck.Checks
+	logf   func(format string, args ...any)
 }
 
 var satClients satTracker
@@ -220,31 +300,6 @@ func stayed(connected int64, since time.Duration) bool {
 	return connected > int64(since/time.Second)+satUptimeSlack
 }
 
-// noteLeaves counts a leave for every scored client that is no longer on its
-// interface. An interface missing from the reading says nothing about its
-// clients: Their connected time tells once it is back. Call it before
-// the clients of a reading are scored.
-func (t *satTracker) noteLeaves(s *Snapshot) {
-	on := map[string]map[string]bool{}
-	for _, r := range s.Radios {
-		for _, v := range r.VAPs {
-			macs := make(map[string]bool, len(v.Stations))
-			for _, st := range v.Stations {
-				macs[st.MAC] = true
-			}
-			on[v.Iface] = macs
-		}
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for k, c := range t.states {
-		if macs, ok := on[k.iface]; ok && !macs[k.mac] && !c.gone {
-			c.leaves++
-			c.gone, c.goneAt = true, s.Time
-		}
-	}
-}
-
 // score scores one client of an AP interface. avail: Airtime left by others on
 // its radio (percent). mhz: Its frequency (satFreq). The same reading scored
 // again gives the same result.
@@ -255,7 +310,7 @@ func (t *satTracker) score(iface string, st Station, mhz, avail int, now time.Ti
 	c := t.states[k]
 	switch {
 	case c == nil:
-		c = &satState{windowAt: now, histNext: now}
+		c = &satState{first: now, windowAt: now, histNext: now, port: t.ports[st.MAC]}
 		if t.states == nil {
 			t.states = map[satKey]*satState{}
 		}
@@ -263,17 +318,22 @@ func (t *satTracker) score(iface string, st Station, mhz, avail int, now time.Ti
 	case !now.After(c.last):
 		return c.res
 	default:
-		if c.gone && stayed(st.Connected, now.Sub(c.last)) {
+		if c.gone && !c.byEvent && stayed(st.Connected, now.Sub(c.last)) {
 			c.gone = false // the list was incomplete: Take the leave back
-			c.leaves--
+			c.excuse()
 		}
-		back := c.gone // the leave is counted already
-		if !back && rejoined(c.connected, st.Connected, now.Sub(c.last)) {
-			c.leaves++
+		// A list read before the client left still has it.
+		old := c.gone && c.byEvent && stayed(st.Connected, now.Sub(c.goneAt))
+		back := c.gone && !old // the leave is counted already
+		if !c.gone && rejoined(c.connected, st.Connected, now.Sub(c.last)) {
+			if !t.told(iface, c.last) {
+				t.leave(c, st.MAC, c.last, now)
+			}
 			back = true
 		}
 		if back { // a new association: Its rate and counters start again
-			c.gone, c.rates, c.txs = false, nil, nil
+			c.gone, c.byEvent, c.charged, c.rates, c.txs = false, false, false, nil, nil
+			c.first = now
 		} else if st.TxRetries < c.tx.retries || st.TxPackets < c.tx.packets {
 			c.txs = nil
 		}
@@ -307,21 +367,27 @@ func (t *satTracker) score(iface string, st Station, mhz, avail int, now time.Ti
 		c.counted, c.windowAt = c.leaves, now
 	}
 
-	cur := satScores{phyScore(rateMean(c.rates), avail, mhz), retryScore(dR, dP+dR), disconnectScore(leaves)}
+	cur := satScores{phyScore(rateMean(c.rates), avail, mhz), retryScore(dR, dP+dR), -1, -1, -1, -1, -1, disconnectScore(leaves), -1}
+	if t.checks != nil {
+		since := c.first // just joined, or the driver reports no connected time
+		if st.Connected > 0 {
+			since = now.Add(-time.Duration(st.Connected) * time.Second)
+		}
+		cur.checkScores(t.checks(st.MAC, since, now))
+	}
 	res := SatResult{Real: 100, Now: 100}
 	for i, v := range cur {
-		sum := v
-		for _, h := range c.hist {
-			sum += h[i]
+		mean := satMean(satBits[i], v, c.hist, i)
+		if mean < 0 {
+			continue
 		}
-		mean := sum / (1 + len(c.hist))
-		if v < res.Now {
+		if v >= 0 && v < res.Now {
 			res.Now, res.ReasonNow = v, satBits[i]
 		}
 		if mean < res.Real {
 			res.Real, res.Reason = mean, satBits[i]
 		}
-		if v <= 79 {
+		if v >= 0 && v <= 79 {
 			res.AnomaliesNow |= satBits[i]
 		}
 		if mean <= 79 {
@@ -334,8 +400,33 @@ func (t *satTracker) score(iface string, st Station, mhz, avail int, now time.Ti
 			c.hist = c.hist[1:]
 		}
 	}
+	t.logChecks(c, iface, st.MAC, res.AnomaliesNow&anomaliesOfTraffic, now)
 	c.res = res
 	return res
+}
+
+// logChecks names the connection checks that a client has begun to fail.
+func (t *satTracker) logChecks(c *satState, iface, mac string, bits int, now time.Time) {
+	began := bits &^ c.checkBits
+	c.checkBits = bits
+	if began == 0 || t.logf == nil || !c.checkLogged.IsZero() && now.Sub(c.checkLogged) < satCheckLog {
+		return
+	}
+	c.checkLogged = now
+	var names []string
+	for i, name := range satBitNames {
+		if bits>>i&1 != 0 {
+			names = append(names, name)
+		}
+	}
+	t.logf("EXPERIENCE: %s on %s: %s", mac, iface, strings.Join(names, ", "))
+}
+
+// SetChecks has the clients scored by their connection checks too.
+func SetChecks(checks func(mac string, since, now time.Time) netcheck.Checks, logf func(format string, args ...any)) {
+	satClients.mu.Lock()
+	defer satClients.mu.Unlock()
+	satClients.checks, satClients.logf = checks, logf
 }
 
 // clean forgets the clients that left more than a minute ago, every two
@@ -357,6 +448,16 @@ func (t *satTracker) clean(now time.Time) {
 		}
 		if now.Sub(since) > satForget {
 			delete(t.states, k)
+		}
+	}
+	for mac, j := range t.joined {
+		if now.Sub(j.at) > satForget {
+			delete(t.joined, mac)
+		}
+	}
+	for mac, m := range t.moved {
+		if now.Sub(m.until) > satForget {
+			delete(t.moved, mac)
 		}
 	}
 }
