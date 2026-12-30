@@ -105,7 +105,9 @@ device.
    uplink, e.g. `wan`; VLANs are tagged on it too), `console` (one more address that may adopt over SSH;
    the controller in the inform URL always may), `discovery` and
    `discovery_from` (the AP announces itself, see [What works](#what-works)), `ft_relay` (fast roaming
-   with UniFi APs, on by default) and `ft_verbose`.
+   with UniFi APs, on by default), `ft_verbose` and `wlan_ids` (the WLAN ID to
+   report for an SSID that is disabled in UniFi, see
+   [the internals](docs/internals.md#vaps-and-clients-vap_table)).
 5. **Adopt.** The AP shows up in the UniFi as pending adoption, with the
    chosen model's name. Click Adopt.
 6. **Watch the log:** `logread -e uow`. It shows the adoption, every plan of

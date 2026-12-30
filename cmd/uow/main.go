@@ -299,7 +299,7 @@ func main() {
 			}
 			cfg, _ := os.ReadFile(filepath.Join(*stateDir, "system_cfg.txt"))
 			info := openwrt.InfoFromCfg(string(cfg))
-			maps.Copy(info.IDs, overrides)
+			overrideWLANIDs(info, overrides)
 			info.Authorized = map[string]bool{}
 			for m, end := range x.S.Guests {
 				if time.Now().Unix() < end {
@@ -641,6 +641,17 @@ func parseWLANIDs(value string) (map[string]string, error) {
 		ids[ssid] = strconv.FormatUint(n, 10)
 	}
 	return ids, nil
+}
+
+// overrideWLANIDs sets the reported WLAN id of the SSIDs in ids on every
+// radio, also where the controller sent another id or an entry without one.
+func overrideWLANIDs(info openwrt.CfgInfo, ids map[string]string) {
+	maps.Copy(info.IDs, ids)
+	for k := range info.RadioIDs { // ssid + "|" + radio name
+		if id := ids[k[:strings.LastIndexByte(k, '|')]]; id != "" {
+			info.RadioIDs[k] = id
+		}
+	}
 }
 
 // checkClock compares the AP's clock with the controller's (from the reply

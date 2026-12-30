@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,6 +165,34 @@ func TestWLANIDs(t *testing.T) {
 	for _, bad := range []string{"Example", "=2", "Example=0", "Example=x", "Example=1,Example=2"} {
 		if _, err := parseWLANIDs(bad); err == nil {
 			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestWLANIDsInReport(t *testing.T) {
+	// Other: not listed. Lab: listed, with an id on one radio, an entry
+	// without one on the next, and none on the third.
+	const cfg = "wireless.1.ssid=Other\nwireless.1.parent=wifi0\nwireless.1.id=4\n" +
+		"wireless.2.ssid=Lab\nwireless.2.parent=wifi0\nwireless.2.id=5\n" +
+		"wireless.3.ssid=Lab\nwireless.3.parent=wifi1\n"
+	vaps := []openwrt.Radio{{SSID: "Example"}, {SSID: "Other"}, {SSID: "Lab"}}
+	s := &openwrt.Snapshot{Radios: []openwrt.Radio{{Band: "ng", VAPs: vaps}, {Band: "na", VAPs: vaps}, {Band: "6e", VAPs: vaps}}}
+	for value, want := range map[string][]any{
+		"":                {nil, "4", "5", nil, "4", nil, nil, "4", "5"},
+		"Example=2,Lab=3": {"2", "4", "3", "2", "4", "3", "2", "4", "3"},
+	} {
+		ids, err := parseWLANIDs(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := openwrt.InfoFromCfg(cfg)
+		overrideWLANIDs(info, ids)
+		var got []any
+		for _, v := range s.Fields(nil, info, nil)["vap_table"].([]map[string]any) {
+			got = append(got, v["id"])
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%q: ids %v, want %v", value, got, want)
 		}
 	}
 }

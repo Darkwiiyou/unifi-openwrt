@@ -699,6 +699,11 @@ the WLAN ID and avoids advertising a synthetic VAP for the VLAN.
 If OpenWrt broadcasts a WLAN disabled in UniFi, `system_cfg` may omit its ID.
 `-wlan-ids 'Example=2,Example Guest=3'` (UCI `wlan_ids`) overrides the reported
 short ID for each listed SSID on all bands. Provisioning is unchanged.
+Commas separate the entries, so an SSID with a comma cannot be listed.
+The short ID of a WLAN is the number in `wireless.N.id`, next to its
+`wireless.N.ssid`, in `/etc/unifi-openwrt/state/system_cfg.txt`. For a WLAN
+that is disabled now, look in the older copies in `system_cfg.history/` there:
+One from when the WLAN was enabled for this AP has it (the last 20 are kept).
 
 Clients are only in `vap_table[].sta_table[]` (never top level): `mac`,
 `signal`, `rssi` (signal - noise), `noise`, `tx_rate`, `rx_rate`, `uptime`,
