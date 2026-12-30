@@ -14,7 +14,6 @@
 #
 # Environment: APK (apk-tools v3 binary with mkpkg), VERSION (default from
 # packaging/openwrt/unifi-openwrt/Makefile), OUT (default dist/apk),
-# FEED_URL (the feed the package points at, default from the same Makefile),
 # SOURCE_DATE_EPOCH (file mtimes, for reproducible packages).
 # Output: $OUT/unifi-openwrt_<version>_<arch>.apk, unsigned (tools/mkfeed.sh
 # signs a feed of them). To install one by hand:
@@ -87,7 +86,6 @@ APK=$(find_apk)
 [ -f "$mk" ] || die "missing $mk"
 mkvar() { sed -n "s/^$1:=//p" "$mk"; }
 VERSION=${VERSION:-$(mkvar PKG_VERSION)-r$(mkvar PKG_RELEASE)}
-FEED_URL=${FEED_URL:-$(mkvar UOW_FEED_URL)}
 OUT=${OUT:-dist/apk}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 
@@ -119,16 +117,14 @@ export pkgname="'$pkg'"'
 { echo '#!/bin/sh'; mkblock postrm; } > "$work/post-deinstall"
 for s in post-install post-upgrade pre-deinstall post-deinstall; do sh -n "$work/$s" || die "bad $s script"; done
 
-# the data tree shared by every arch (binary and feed line are added per arch)
+# the data tree shared by every arch (the binary is added per arch)
 r=$work/root
-mkdir -p "$r/usr/bin" "$r/etc/init.d" "$r/etc/config" "$r/lib/upgrade/keep.d" "$r/lib/apk/packages" \
-	"$r/etc/apk/keys" "$r/etc/apk/repositories.d"
+mkdir -p "$r/usr/bin" "$r/etc/init.d" "$r/etc/config" "$r/lib/upgrade/keep.d" "$r/lib/apk/packages"
 install -m 755 packaging/files/etc/init.d/unifi-openwrt "$r/etc/init.d/unifi-openwrt"
 install -m 755 packaging/files/etc/init.d/unifi-openwrt-early "$r/etc/init.d/unifi-openwrt-early"
 install -m 644 packaging/files/etc/config/unifi-openwrt "$r/etc/config/unifi-openwrt"
-install -m 644 packaging/files/etc/apk/keys/unifi-openwrt.pem "$r/etc/apk/keys/unifi-openwrt.pem"
 # conffiles the package does not ship go to sysupgrade's keep list. So do the
-# feed's key and line: sysupgrade saves a conffile only when it was changed
+# feed's key and line, which the user adds by hand (the package brings neither)
 printf '%s\n' /etc/apk/keys/unifi-openwrt.pem /etc/apk/repositories.d/unifi-openwrt.list \
 	/etc/unifi-openwrt/ > "$r/lib/upgrade/keep.d/$pkg"
 echo /etc/config/unifi-openwrt > "$work/conffiles"
@@ -141,7 +137,6 @@ for arch; do
 	bin=dist/openwrt/bin/uow-$b
 	[ -f "$bin" ] || die "missing $bin; run tools/build.sh"
 	install -m 755 "$bin" "$r/usr/bin/uow"
-	echo "$FEED_URL/$arch/packages.adb" > "$r/etc/apk/repositories.d/$pkg.list"
 	p=$r/lib/apk/packages
 	rm -f "$p/$pkg.list" "$p/$pkg.conffiles" "$p/$pkg.conffiles_static"
 	(cd "$r" && find . \( -type f -o -type l \) | sed 's|^\.||' | sort) > "$work/list"

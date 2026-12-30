@@ -17,13 +17,19 @@ Upgrade with `apk update`, then `apk upgrade unifi-openwrt`. When a feed cannot 
 reached, `apk update` prints a warning and ends with an error code, and the other
 feeds still work.
 
-The package brings the same key and feed line, so one that was installed from a file
-finds later versions in the feed too. apk pins a package installed from a file to that
-file: `apk upgrade` then says OK and changes nothing. Run
-`apk add --upgrade unifi-openwrt` once to upgrade it and remove the pin.
+The package brings neither the key nor the feed line: An AP follows the feed only when
+its user added both. That way a feed that cannot be reached never breaks `apk update`
+for somebody who did not ask for it.
 
-A system upgrade keeps the key and the line, but not the package. Run `apk update` and
-`apk add unifi-openwrt` after it. `apk del unifi-openwrt` removes the key and the line.
+A package that was installed from a file finds later versions in the feed once the key
+and the line are there. apk pins a package installed from a file to that file:
+`apk upgrade` then says OK and changes nothing. Run `apk add --upgrade unifi-openwrt`
+once to upgrade it and remove the pin.
+
+A system upgrade removes every added package. Run `apk update` and
+`apk add unifi-openwrt` after it. Packages built from this tree put the key and the
+line on sysupgrade's keep list. Release 0.6.1 does not: After a system upgrade from
+it, add the key and the line again first.
 
 ### Build from the prebuilt binaries
 
@@ -137,12 +143,7 @@ a private key kept off the repository. The public key is
 not belong together.
 
 `UOW_FEED_URL` in the package Makefile is the feed's address. Set `FEED_URL=` for
-`mkapk.sh` and `mkfeed.sh` to try a feed elsewhere. Put the feed online before a package
-that carries its line is released: Until then `apk update` ends with an error on every
-AP that has the package.
-
-The key and the line are in sysupgrade's keep list and not conffiles, because sysupgrade
-saves a conffile only when it was changed.
+`mkfeed.sh` to try a feed elsewhere.
 
 ### OpenWrt SDK
 

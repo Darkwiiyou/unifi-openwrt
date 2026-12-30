@@ -34,7 +34,7 @@ PKG_BUILD_FLAGS:=no-mips16
 GO_PKG:=github.com/antoniocosta/unifi-openwrt
 GO_PKG_BUILD_PKG:=github.com/antoniocosta/unifi-openwrt/cmd/uow
 
-# The signed feed the package points at (tools/mkapk.sh reads this too)
+# The address of the signed feed (tools/mkfeed.sh reads it)
 UOW_FEED_URL:=https://antoniocosta.github.io/unifi-openwrt
 
 UOW_SRC_DIR?=$(realpath $(CURDIR)/../../..)
@@ -95,12 +95,10 @@ define Package/unifi-openwrt/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/packaging/files/etc/init.d/unifi-openwrt-early $(1)/etc/init.d/
 	$(INSTALL_CONF) $(PKG_BUILD_DIR)/packaging/files/etc/config/unifi-openwrt $(1)/etc/config/
 ifneq ($(CONFIG_USE_APK),)
-	# The feed's key and line. Not conffiles: sysupgrade saves a conffile only
-	# when it was changed, so they go to its keep list (package-pack.mk adds
-	# /etc/unifi-openwrt/ to the same file)
-	$(INSTALL_DIR) $(1)/etc/apk/keys $(1)/etc/apk/repositories.d $(1)/lib/upgrade/keep.d
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/packaging/files/etc/apk/keys/unifi-openwrt.pem $(1)/etc/apk/keys/
-	echo "$(UOW_FEED_URL)/$(ARCH_PACKAGES)/packages.adb" > $(1)/etc/apk/repositories.d/unifi-openwrt.list
+	# The feed's key and line are added by hand (see the README). The package
+	# brings neither and only puts them on sysupgrade's keep list
+	# (package-pack.mk adds /etc/unifi-openwrt/ to the same file)
+	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	printf '%s\n' /etc/apk/keys/unifi-openwrt.pem /etc/apk/repositories.d/unifi-openwrt.list > $(1)/lib/upgrade/keep.d/unifi-openwrt
 endif
 endef
