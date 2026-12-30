@@ -237,8 +237,11 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	var radar *radarWatch
 	if *apAddr == "local" { // the daemon runs on the AP: logread is ours
 		go syslogForwarder(x, *stateDir)
+		radar = newRadarWatch("/var/run/hostapd")
+		defer radar.close()
 	}
 	if portalListen != "" {
 		if x.S.GuestToken == "" {
@@ -299,8 +302,7 @@ func main() {
 			shapeReconcile(ap, s)
 			minRSSIKick(ap, s)
 			roamAssist(ap, s)
-			f := s.Fields(prev, info, radioCaps)
-			scans.fields(f, s, info)
+			f := apFields(s, prev, info, radioCaps, radar)
 			prev = s
 			return f
 		}
@@ -541,48 +543,76 @@ func main() {
 			}
 		}
 
-		wait := interval
-		if next.Immediate {
-			wait = 500 * time.Millisecond
-		}
-		if errs > 0 {
-			// like a real AP: keep informing, further and further apart
-			wait = min(max(interval, 5*time.Second)*time.Duration(1<<min(errs-1, 4)), time.Minute)
-			if errs == 1 || errs%10 == 0 {
-				log.Printf("%d bad answer(s) in a row: next inform in %s", errs, wait)
+		adopt := func(r device.AdoptRequest) {
+			o := x.ApplyAdopt(r)
+			liveInformURL.Store(x.S.InformURL)
+			disc.observe(x.S.Adopted)
+			for _, e := range o.Events {
+				log.Print(e)
 			}
-		}
-		deadline := time.After(wait)
-	waitLoop:
-		for {
-			select {
-			case req := <-portal.requests():
-				guests.authorize(req, statePath)
-				continue
-			case <-guestTick.C:
-				guests.tick()
-				continue
-			case <-stop:
-				log.Printf("stopped by signal")
-				x.Unhandled.Flush()
-				return
-			case r := <-adoptReqs:
-				o := x.ApplyAdopt(r)
-				liveInformURL.Store(x.S.InformURL)
-				disc.observe(x.S.Adopted)
-				for _, e := range o.Events {
-					log.Print(e)
+			if o.Changed {
+				if err := x.S.Save(statePath); err != nil {
+					log.Printf("saving state: %v", err)
 				}
-				if o.Changed {
-					if err := x.S.Save(statePath); err != nil {
-						log.Printf("saving state: %v", err)
-					}
-				}
-				time.Sleep(time.Second) // let the console finish its SSH job first
-			case <-deadline:
 			}
-			break waitLoop
+			time.Sleep(time.Second) // let the console finish its SSH job first
 		}
+		deadline := time.After(informWait(x, next, interval, errs))
+		if waitInform(x, &guests, statePath, radar, guestTick, stop, adoptReqs, adopt, deadline) {
+			log.Printf("stopped by signal")
+			x.Unhandled.Flush()
+			return
+		}
+	}
+}
+
+// apFields returns the inform fields of a reading of the AP, and has the scans
+// and the radar watch follow it.
+func apFields(s, prev *openwrt.Snapshot, info openwrt.CfgInfo, caps map[string]openwrt.RadioCaps, radar *radarWatch) map[string]any {
+	f := s.Fields(prev, info, caps)
+	scans.fields(f, s, info)
+	radar.follow(s)
+	return f
+}
+
+// informWait is the time until the next inform.
+func informWait(x *device.Session, last device.Outcome, interval time.Duration, errs int) time.Duration {
+	wait := interval
+	if last.Immediate || x.EventReady(time.Now()) {
+		wait = 500 * time.Millisecond
+	}
+	if errs > 0 {
+		// like a real AP: keep informing, further and further apart
+		wait = min(max(interval, 5*time.Second)*time.Duration(1<<min(errs-1, 4)), time.Minute)
+		if errs == 1 || errs%10 == 0 {
+			log.Printf("%d bad answer(s) in a row: next inform in %s", errs, wait)
+		}
+	}
+	return wait
+}
+
+// waitInform serves the portal and the guests until the next inform is due: at
+// the deadline, or at once after a radar detection or an adoption request.
+// It returns true when the daemon is told to stop.
+func waitInform(x *device.Session, guests *guestRuntime, statePath string, radar *radarWatch, guestTick *time.Ticker,
+	stop <-chan os.Signal, adoptReqs <-chan device.AdoptRequest, adopt func(device.AdoptRequest), deadline <-chan time.Time) bool {
+	for {
+		select {
+		case req := <-guests.portal.requests():
+			guests.authorize(req, statePath)
+			continue
+		case <-guestTick.C:
+			guests.tick()
+			continue
+		case r := <-radar.found():
+			x.Notify(r.payload(), time.Now()) // sent at once
+		case <-stop:
+			return true
+		case r := <-adoptReqs:
+			adopt(r)
+		case <-deadline:
+		}
+		return false
 	}
 }
 
@@ -611,10 +641,23 @@ func checkClock(ap *openwrt.Client, g *openwrt.ClockGuard, server time.Time) {
 	}
 }
 
-// informOnce sends one inform and handles the answer. ok=false counts
-// toward the error limit.
+// informOnce sends one inform (a waiting event, else the regular one) and
+// handles the answer. ok=false counts toward the error limit.
 func informOnce(x *device.Session, c *http.Client, statePath string) (device.Outcome, bool) {
-	js, err := x.Payload(time.Now())
+	now := time.Now()
+	event := x.EventReady(now)
+	build := x.Payload
+	if event {
+		build = x.EventPayload
+	}
+	o, ok := postInform(x, c, statePath, build, now)
+	x.InformDone(event, ok)
+	o.Immediate = x.KeepImmediate(event, o.Immediate)
+	return o, ok
+}
+
+func postInform(x *device.Session, c *http.Client, statePath string, build func(time.Time) ([]byte, error), now time.Time) (device.Outcome, bool) {
+	js, err := build(now)
 	if err != nil {
 		log.Printf("payload: %v", err)
 		return device.Outcome{}, false

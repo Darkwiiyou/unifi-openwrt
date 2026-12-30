@@ -184,6 +184,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	var radios, rstats, vaps []map[string]any
 	var nsta, nextAth, allSat int
 	satClients.noteLeaves(s)
+	s.VAPNames = map[string]string{}
 	for i, r := range s.Radios {
 		name := fmt.Sprintf("wifi%d", i)
 		ht := fmt.Sprintf("%d", r.Width)
@@ -253,6 +254,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 				vaps = append(vaps, uplinkVAP(vname, name, r, v, s.Neighbours()))
 				continue
 			}
+			s.VAPNames[v.Iface] = vname
 			guest := info.GuestVAP[vname]
 			stas := []map[string]any{}
 			satReal, satAnom := 0, 0 // sum of the clients' satisfaction_real, their anomaly bits

@@ -136,6 +136,29 @@ func (r *Relay) staleMonitors() map[string]BSS {
 
 // probeStations connects to the control socket of each wanted BSS.
 func (r *Relay) probeStations(want map[string]BSS) (found []*stationMonitor) {
+	addrs := make(map[string]MAC)
+	for iface, b := range want {
+		addrs[iface] = b.BSSID
+	}
+	for iface, p := range probeSockets(r.HostapdDir, addrs) {
+		found = append(found, &stationMonitor{bss: want[iface], socket: p.socket, conn: p.conn})
+		delete(want, iface)
+	}
+	for iface := range want {
+		r.logOnce("station "+iface, "ROAM: cannot monitor %s: no matching hostapd control socket", iface)
+	}
+	return found
+}
+
+type probedSocket struct {
+	socket os.FileInfo
+	conn   *net.UnixConn
+}
+
+// probeSockets connects to the control socket of each BSS in want
+// (interface to BSSID), whatever the socket is called.
+func probeSockets(dir string, want map[string]MAC) map[string]probedSocket {
+	found := make(map[string]probedSocket)
 	// Probe the expected names first. Check each socket at most once and
 	// bound the total wait: The daemon's main loop waits for it.
 	deadline := time.Now().Add(500 * time.Millisecond)
@@ -145,7 +168,7 @@ func (r *Relay) probeStations(want map[string]BSS) (found []*stationMonitor) {
 			return
 		}
 		tried[name] = true
-		path, socket, err := stationSocket(r.HostapdDir, name)
+		path, socket, err := stationSocket(dir, name)
 		if err != nil {
 			return
 		}
@@ -159,12 +182,11 @@ func (r *Relay) probeStations(want map[string]BSS) (found []*stationMonitor) {
 		}
 		id, ok := stationBSSID(conn, limit)
 		if ok {
-			for iface, b := range want {
-				if b.BSSID != id {
+			for iface, bssid := range want {
+				if _, done := found[iface]; done || bssid != id {
 					continue
 				}
-				found = append(found, &stationMonitor{bss: b, socket: socket, conn: conn})
-				delete(want, iface)
+				found[iface] = probedSocket{socket, conn}
 				return
 			}
 		}
@@ -173,19 +195,16 @@ func (r *Relay) probeStations(want map[string]BSS) (found []*stationMonitor) {
 	for iface := range want {
 		probe(iface)
 	}
-	if len(want) > 0 {
-		entries, _ := os.ReadDir(r.HostapdDir)
+	if len(found) < len(want) {
+		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
-			if len(want) == 0 || time.Now().After(deadline) {
+			if len(found) == len(want) || time.Now().After(deadline) {
 				break
 			}
 			if entry.Type()&os.ModeSocket != 0 {
 				probe(entry.Name())
 			}
 		}
-	}
-	for iface := range want {
-		r.logOnce("station "+iface, "ROAM: cannot monitor %s: no matching hostapd control socket", iface)
 	}
 	return found
 }
@@ -213,6 +232,31 @@ func attachStations(c *net.UnixConn) error {
 	}
 	return c.SetDeadline(time.Time{})
 }
+
+// Subscribe attaches to the events of the BSS with this address on its
+// hostapd control socket, for a reader outside the relay. The FileInfo tells
+// the socket from one that replaces it (Subscribed). End it with Unsubscribe.
+func Subscribe(dir, iface string, bssid MAC) (*net.UnixConn, os.FileInfo, error) {
+	p, ok := probeSockets(dir, map[string]MAC{iface: bssid})[iface]
+	if !ok {
+		return nil, nil, errors.New("no matching hostapd control socket")
+	}
+	if err := attachStations(p.conn); err != nil {
+		p.conn.Close()
+		return nil, nil, err
+	}
+	return p.conn, p.socket, nil
+}
+
+// Subscribed reports whether the socket of a subscription is still there.
+// A new socket can get the inode number of the old one, so the time counts too.
+func Subscribed(dir string, socket os.FileInfo) bool {
+	_, now, err := stationSocket(dir, socket.Name())
+	return err == nil && os.SameFile(socket, now) && socket.ModTime().Equal(now.ModTime())
+}
+
+// Unsubscribe ends a subscription.
+func Unsubscribe(c *net.UnixConn) { detachStations(c) }
 
 // walkTimeout bounds the reading of the station list. Events wait for its end.
 const walkTimeout = 5 * time.Second

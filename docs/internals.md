@@ -844,6 +844,50 @@ controller then answers with `interval: 1` while someone watches the device,
 and the daemon follows the reply's interval down to 1 s. `-inform-every`
 (UCI `inform_every`) sets a minimum rate of its own.
 
+### Events
+
+A UniFi AP reports an event in an inform of its own, sent at once. Read in
+the U7HD firmware 6.8.2 (`mcad`, addresses in its code): It carries
+`inform_as_notif: true`, `notif_reason: "event"` and the event as an object in
+`notif_payload` (0x2a9b4-0x2a9f8). It has the identity, address, version and
+state fields of a regular inform, without the fields of 0x37ee0 (radios,
+VAPs, ports, `sys_stats`, capability words). The firmware sends one only while
+the AP is managed or being upgraded (0x3103c-0x3104c). The U7PG2 firmware
+6.8.2 has the same strings, its code was not read.
+
+`internal/device/event.go` builds this inform. It goes out only when
+`mgmt_cfg` names `notif` in `capability`, and only after a regular inform has
+succeeded. This check is the daemon's own: No such check was found on the
+event path of `mcad`. An event that gets no answer is tried 3 times, with a
+regular inform in between, and dropped after 10 minutes.
+
+**Radar.** On a radar detection the driver of a UniFi AP (`umac.ko`,
+`ieee80211_mark_dfs`, 0xb0608) picks one VAP of the radio and emits `DFS: Radar
+detected on channel %u (freq %u)`. `ubntbox` (0x5d204-0x5d2d8) turns that into
+this event, all values as strings (`mca-custom-alert.sh` quotes them):
+
+```json
+{"event_string": "EVT_AP_RadarDetected", "vap": "ath1", "channel": "52", "freq": "5260"}
+```
+
+`vap` is the interface name, `channel` and `freq` those of the primary channel
+that had the radar. The event does not name the new channel: That is in the
+`radio_table` of the next regular inform. No event for the channel
+availability check was found in these files. What the controller does with
+the event has not been read or seen.
+
+On OpenWrt `cmd/uow/radar.go` subscribes (`ATTACH`) to the hostapd control
+socket of each AP interface on a 5 GHz radio whose channel needs radar
+detection (52 to 144, 160 MHz from 36 up, or a channel not known yet), and
+waits for `DFS-RADAR-DETECTED freq=...`. It finds the socket by the BSSID, as
+[the relay](#roam-announcements) does. The hostapd sources
+(`hostapd_dfs_radar_detected` in `src/ap/dfs.c`) and the released `wpad`
+packages of OpenWrt 23.05.6, 24.10.8 and 25.12.6 confirm that line, sent at
+`MSG_INFO`. Only the first BSS of the radio gets it. A live radar hit is
+untested. Radios on other channels are not subscribed to. The same frequency
+on the same radio counts once a minute. The daemon has to run on the AP
+(`-ap local`).
+
 ## Setup check: `uow -doctor`
 
 `cmd/uow/doctor.go`, with the reading of the packages and the LAN in

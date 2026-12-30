@@ -123,6 +123,14 @@ type Session struct {
 	// HWCaps: hardware bits (2 = LED bar colour, 16384 = LED brightness):
 	// the controller offers LED colour/brightness only when they are set.
 	HWCaps int
+
+	// Events waiting to be sent, and what an event inform repeats from the
+	// last regular one (event.go).
+	events      []*event
+	eventsOpen  bool
+	hurry       bool // the last regular reply asked for an inform right away
+	lastExtra   map[string]any
+	lastExtraAt time.Time
 }
 
 func (x *Session) Cipher() inform.Cipher {
@@ -134,6 +142,20 @@ func (x *Session) Cipher() inform.Cipher {
 
 // Payload builds the next inform body.
 func (x *Session) Payload(now time.Time) ([]byte, error) {
+	var extra map[string]any
+	if x.Extra != nil {
+		extra = x.Extra()
+		x.lastExtra, x.lastExtraAt = extra, now
+	}
+	m, err := x.fields(now, extra)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(m)
+}
+
+// fields returns the body of a regular inform. extra replaces the defaults.
+func (x *Session) fields(now time.Time, extra map[string]any) (map[string]any, error) {
 	d := x.Dev
 	d.Uptime = int64(now.Sub(x.Boot).Seconds())
 	d.Time = now.Unix()
@@ -142,10 +164,8 @@ func (x *Session) Payload(now time.Time) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if x.Extra != nil {
-		for k, v := range x.Extra() {
-			m[k] = v
-		}
+	for k, v := range extra {
+		m[k] = v
 	}
 	m["version"] = x.S.Version
 	m["cfgversion"] = x.S.CfgVersion
@@ -197,7 +217,7 @@ func (x *Session) Payload(now time.Time) ([]byte, error) {
 			m["radio_table_stats"] = radioStats(d.Radios)
 		}
 	}
-	return json.Marshal(m)
+	return m, nil
 }
 
 func radioStats(rs []inform.Radio) []map[string]any {

@@ -244,6 +244,8 @@ type Snapshot struct {
 	// RearUplink: the port number the model gives its rear uplink jack
 	// (models.Model.RearUplinkPort); 0 = the uplink is port 1.
 	RearUplink int
+	// VAPNames: AP interface -> its name in vap_table, filled by Fields.
+	VAPNames map[string]string
 }
 
 // FDBEntry is one row of the br-lan forwarding database
