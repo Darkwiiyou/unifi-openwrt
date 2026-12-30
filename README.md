@@ -441,7 +441,7 @@ Contributors:
   off, which led to the `force_11k` option.
 - [@auzair](https://github.com/auzair): The AP's measured memory and
   radio statistics after adoption, and transmit power limits on `ath12k`
-  6 GHz radios. Tested on two Askey SBE1V1K.
+  6 GHz radios. Wrote the `wlan_ids` option. Tested on two Askey SBE1V1K.
 - [@D-Pyro](https://github.com/D-Pyro): Found that OpenWrt's own `snmpd`
   service answered in place of the daemon's, and tested the fix on a Linksys
   Velop WHW01.
@@ -464,7 +464,9 @@ Contributors:
   hardware, and found a held port being moved to the wrong bridge.
   Reviewed WPA-Enterprise and wrote regression tests for it. Found and
   fixed every WLAN being switched off after a read of the AP that showed
-  no radios. Tested on Linksys MX8500.
+  no radios, a failing apply that did not end after its retries, and
+  wired settings that were not applied on a device without radios. Reported
+  scans that fail on a busy radio. Tested on Linksys MX8500.
 - [@bi119aTe5hXk](https://github.com/bi119aTe5hXk): Built WPA2 private
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Built
