@@ -486,6 +486,8 @@ func main() {
 		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, cfgPath, &guests)) {
 			resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
+		} else if ap != nil && *apply {
+			checkSNMP(ap, cfgPath, next.SystemCfgSaved)
 		}
 		if ap != nil {
 			ledUpdate(ap, x)
@@ -946,6 +948,10 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 	if r.NoRadios {
 		waitForRadios()
 		removeMesh(ap, apply)
+		// SNMP credentials can be withdrawn while the radio list is empty.
+		if apply {
+			syncSNMP(ap, cfgPath)
+		}
 		return
 	}
 	if !r.WiredOnly {
@@ -1813,18 +1819,37 @@ func ledUpdate(ap *openwrt.Client, x *device.Session) {
 // hwCaps: -hw-caps.
 var hwCaps int
 
+// A management-only reply can advance cfgversion before the full settings
+// arrive. Also retry a failed removal on ordinary informs, even on a noop.
+var snmpRetryAt time.Time
+
+func checkSNMP(ap *openwrt.Client, cfgPath string, saved bool) {
+	if saved || !snmpRetryAt.IsZero() && !now().Before(snmpRetryAt) {
+		syncSNMP(ap, cfgPath)
+	}
+}
+
 // syncSNMP: the controller's snmp.* -> snmpd (internal/openwrt/snmp.go).
 func syncSNMP(ap *openwrt.Client, cfgPath string) {
+	if !snmpRetryAt.IsZero() {
+		snmpRetryAt = now().Add(30 * time.Second)
+	}
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return
 	}
 	conf, err := openwrt.SNMPConfig(translate.ParseCfg(string(b)))
 	if err != nil {
-		log.Printf("SNMP: %v", err)
-		return
+		// A previous community must not stay active after an invalid update.
+		log.Printf("SNMP: %v, disabling managed SNMP", err)
+		conf = ""
 	}
 	changed, err := ap.SyncSNMP(conf)
+	if err != nil && conf == "" {
+		snmpRetryAt = now().Add(30 * time.Second)
+	} else {
+		snmpRetryAt = time.Time{}
+	}
 	switch {
 	case err != nil:
 		log.Printf("SNMP: %v", err)

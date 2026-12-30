@@ -261,6 +261,7 @@ type Outcome struct {
 	Reset                bool          // controller sent setdefault (device was removed)
 	Unknown              bool          // the reply was of no type the daemon knows
 	Actions              []string      // for a real AP: "reboot", "led:on", "led:off", "locate:on", "locate:off"
+	SystemCfgSaved       bool          // this reply wrote system_cfg.txt successfully
 	GuestConfigConfirmed bool          // first full configuration saved since adoption
 	// ServerTime is the controller's clock from the reply (zero = not sent).
 	ServerTime time.Time
@@ -417,6 +418,7 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 		if err := writeFileAtomic(path, []byte(r.SystemCfg), 0o600); err != nil {
 			ev += " (saving system_cfg failed: " + err.Error() + ")"
 		} else {
+			o.SystemCfgSaved = true
 			o.GuestConfigConfirmed = x.S.SystemCfgN == 0
 			x.S.SystemCfgN = len(r.SystemCfg)
 		}

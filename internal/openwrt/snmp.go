@@ -29,10 +29,13 @@ func SNMPConfig(cfg map[string]string) (string, error) {
 		return "", nil
 	}
 	v := cfg["snmp.version"]
-	v12 := v == "1_2c" || v == "all" || v == ""
+	v12 := v == "1_2c" || v == "all"
 	v3 := v == "3" || v == "all"
+	if !v12 && !v3 {
+		return "", fmt.Errorf("missing or unknown SNMP version")
+	}
 	var b strings.Builder
-	b.WriteString("# written by unifi-openwrt from the UniFi's snmp settings\nagentaddress udp:161,udp6:161\n")
+	b.WriteString("# unifi-openwrt: explicit SNMP settings\nagentaddress udp:161,udp6:161\n")
 	text := func(k string) string { // free text: one line, no quotes
 		return strings.NewReplacer("\n", " ", "\r", " ", `"`, "'").Replace(cfg[k])
 	}
@@ -42,46 +45,47 @@ func SNMPConfig(cfg map[string]string) (string, error) {
 	if s := text("snmp.contact"); s != "" {
 		fmt.Fprintf(&b, "sysContact %s\n", s)
 	}
-	n := 0
 	if v12 {
 		c := cfg["snmp.community"]
 		if c == "" {
-			c = "public"
+			return "", fmt.Errorf("missing SNMP v1/v2c community")
 		}
 		if !snmpSafe.MatchString(c) || strings.ContainsAny(c, `"\`) {
 			return "", fmt.Errorf("snmp community with characters snmpd.conf can't hold")
 		}
 		fmt.Fprintf(&b, "rocommunity %s default\nrocommunity6 %s default\n", c, c)
-		n++
 	}
 	if v3 {
 		u, p := cfg["snmp.user.1.name"], cfg["snmp.user.1.password"]
-		if u != "" && p != "" {
-			if !snmpSafe.MatchString(u) || !snmpSafe.MatchString(p) || strings.ContainsAny(u+p, `"\`) || len(p) < 8 {
-				return "", fmt.Errorf("snmp v3 user/password unusable (8+ printable characters, no quotes)")
-			}
-			fmt.Fprintf(&b, "createUser %s SHA \"%s\" AES \"%s\"\nrouser %s priv\n", u, p, p, u)
-			n++
+		if u == "" || p == "" {
+			return "", fmt.Errorf("missing SNMP v3 credentials")
 		}
-	}
-	if n == 0 {
-		return "", nil
+		if !snmpSafe.MatchString(u) || !snmpSafe.MatchString(p) || strings.ContainsAny(u+p, `"\`) || len(p) < 8 {
+			return "", fmt.Errorf("snmp v3 user/password unusable (8+ printable characters, no quotes)")
+		}
+		fmt.Fprintf(&b, "createUser %s SHA \"%s\" AES \"%s\"\nrouser %s priv\n", u, p, p, u)
 	}
 	return b.String(), nil
 }
 
 // SyncSNMP installs or removes the snmpd config; the init script runs snmpd
-// while the file exists (a reload starts or stops it). An unchanged config
+// on a validated file (a reload starts or stops it). An unchanged config
 // whose snmpd is not running is reloaded too: snmpd may have been installed
 // later, and OpenWrt's own snmpd service may hold port 161.
 func (cl *Client) SyncSNMP(conf string) (changed bool, err error) {
 	script := `set -e
 umask 077
 f=` + SNMPConf + `
+running() {
+	ubus call service list '{"name":"unifi-openwrt"}' 2>/dev/null |
+		jsonfilter -e '@["unifi-openwrt"].instances.snmp.running' 2>/dev/null |
+		grep -q true
+}
 cat > "$f.new"
 if [ ! -s "$f.new" ]; then
 	rm -f "$f.new"
-	[ -e "$f" ] || { echo same; exit 0; }
+	# A previous reload may have failed after removing the file.
+	[ -e "$f" ] || running || { echo same; exit 0; }
 	rm -f "$f"; /etc/init.d/unifi-openwrt reload; echo changed; exit 0
 fi
 same=0
@@ -89,9 +93,7 @@ if cmp -s "$f.new" "$f"; then same=1; rm -f "$f.new"; else mv "$f.new" "$f"; fi
 [ -x /usr/sbin/snmpd ] || { echo nosnmpd; exit 0; }
 if [ $same = 1 ]; then
 	# snmpd installed after the config was written, or its own service holds the port
-	ubus call service list '{"name":"unifi-openwrt"}' 2>/dev/null |
-		jsonfilter -e '@["unifi-openwrt"].instances.snmp.running' 2>/dev/null |
-		grep -q true && { echo same; exit 0; }
+	running && { echo same; exit 0; }
 fi
 /etc/init.d/unifi-openwrt reload
 echo changed`
