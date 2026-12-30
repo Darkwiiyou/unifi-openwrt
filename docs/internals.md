@@ -472,6 +472,13 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    confirm (the timer exits, backups are removed); not OK -> roll back at
    once. A radio left with no interfaces (Disable device) is fine.
 
+   The optional console API check verifies the certificate for the host
+   given by `-console` and refuses redirects. For a private CA, pass
+   `-console-ca file.pem` to use that bundle instead of the system roots.
+   An IP address must match an IP address in the certificate. The packaged
+   service disables these API checks with `-health-every 0`. The inform
+   connection uses its own trust settings.
+
 When the controller no longer lists a WLAN, the translator deletes the
 sections it made for it (`unifi_<radio>_<N>`), as they hold the WLAN's key. It
 does so only while the AP reports the section's radio. Otherwise the section is
