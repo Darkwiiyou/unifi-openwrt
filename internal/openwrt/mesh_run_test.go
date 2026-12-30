@@ -185,6 +185,13 @@ esac
 exit 0`,
 		"uci": name + `[ -f $S/full ] && case "$*" in *delete*|*commit*) exit 1;; esac
 case "$*" in
+*"get network.@device[0]") echo device;;
+*"get network.@device[0].name") echo br-lan;;
+*"get network.@device[0].type") echo bridge;;
+*"get network.@device[0].ports")
+for p in lan1 lan2 lan3; do
+	[ -f $S/conf.$p ] && [ "$(cat $S/conf.$p)" = br-lan ] && echo $p
+done;;
 *"get network.lan.device") name
 if [ -f $S/ucilan ]; then l=$(cat $S/ucilan); elif [ -f $S/lan ]; then l=$(cat $S/lan); else l=br-lan; fi
 for l in $l; do case $l in br-other*) echo "$o${l#br-other}";; *) echo $l;; esac; done;;

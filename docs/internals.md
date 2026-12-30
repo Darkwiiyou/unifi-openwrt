@@ -1316,7 +1316,11 @@ A network reload or a watcher that is not running can still do so, for the
 times listed below. While `wireless.unifi_mesh` is
 in the config, every wired port of `br-lan` is held, which means taken out of
 the bridge, with link or without. A cable plugged in later is out already.
-The ports go back in only after the uplink is gone.
+When the uplink is gone, the watcher asks netifd which ports still belong
+to `br-lan`. If the reply lists no members, it checks the ports of the
+`br-lan` device in UCI. A port removed from all bridges stays out. If
+netifd does not answer or the empty list cannot be checked, the watcher
+keeps the held list for another try.
 
 A held port that is moved to another bridge in the config (for example to
 `br-other`) is left there after the network reload

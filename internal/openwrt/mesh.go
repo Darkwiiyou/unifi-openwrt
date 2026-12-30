@@ -15,7 +15,8 @@ import (
 // loop when both lead to one network. What others do (a network reload) it
 // undoes on its next pass, see docs/internals.md for the times. While the
 // uplink is configured, every wired port is held (out of br-lan), with link or
-// without. The ports go back in only after the uplink is gone.
+// without. Only ports still configured on br-lan go back in when the uplink
+// is gone.
 //
 // A cable is the uplink when the gateway answers through it, not when it has
 // link: a client plugged into the AP, or a cable to a switch that has lost
@@ -64,7 +65,7 @@ C=/etc/unifi-openwrt/mesh.conf
 D=/etc/unifi-openwrt/mesh.disabled
 STA=unifi_mesh
 # The held ports are named in the runtime directory, which only root can
-# write: The watcher puts whatever that file names into the bridge.
+# write: The watcher can put the ports it names back into the bridge.
 R=/var/run/unifi-openwrt
 H=$R/mesh.held
 mkdir -p $R && chmod 700 $R
@@ -182,10 +183,8 @@ apart() {
 # hold: Every wired port leaves the bridge, with link or without, so that a
 # cable plugged in later is out already. Run on every pass, as a network
 # reload puts them back. Fails with 1 when a port did not leave, and with 2
-# when the bridge's ports are not known. release puts them back. A port that
-# does not go back stays in the list, unless it is gone from the AP or
-# somebody else has put it in a bridge. One that is apart is left where it is. It
-# stays in the list, as it may come back.
+# when the bridge's ports are not known. A port that is apart is left where
+# it is. It stays in the list, as it may come back.
 held=
 stuck=0
 hold() {
@@ -199,9 +198,36 @@ hold() {
 		ip link set "$p" nomaster 2>/dev/null || return 1
 	done
 }
+# configured: A held port is out of the kernel bridge either way. Ask
+# netifd which ports still belong to br-lan. With no members in the
+# reply, check the bridge in UCI before forgetting the last cable.
+configured() {
+	s=$(ubus call network.device status '{"name":"br-lan"}') || return 1
+	m=$(printf '%s\n' "$s" | jsonfilter -e '@["bridge-members"][*]') || m=
+	if [ -n "$m" ]; then
+		printf '%s\n' "$m"
+		return
+	fi
+	i=0
+	while :; do
+		d="network.@device[$i]"
+		[ "$(uci -q get "$d")" = device ] || return 1
+		i=$((i + 1))
+		[ "$(uci -q get "$d.name")" = br-lan ] || continue
+		# An empty bridge has no ports option.
+		m=$(uci -q get "$d.ports") || m=
+		[ "$(uci -q get "$d.type")" = bridge ] || return 1
+		printf '%s\n' "$m" | tr ' ' '\n'
+		return
+	done
+}
+# release: Put back only ports still configured on br-lan. Keep the list
+# for another try if netifd did not answer.
 release() {
+	[ -z "$held" ] || b=$(configured) || return 1
 	l=
 	for p in $held; do
+		printf '%s\n' "$b" | grep -Fxq -e "$p" || continue
 		[ -e /sys/class/net/$p/master ] && continue
 		ip link set "$p" master br-lan 2>/dev/null && continue
 		[ -e /sys/class/net/$p ] && l="${l:+$l }$p"

@@ -39,9 +39,9 @@ import (
 //
 // In the mixes none and ports lan never leaves br-lan. There pair and misplaced
 // are rarely longer (claim A), and offline mostly where the older script had put
-// a moved port into br-lan (claim B). Known exceptions in 4,000 sequences of ports:
-// Seed 20427 (a held port that the config moves to no bridge goes back into
-// br-lan, as in the older script), seed 70343 (pair 0 to 5 s: The older script
+// a moved port into br-lan (claim B). In 4,000 sequences of ports, seed 20427
+// put a port removed from all bridges back into br-lan before release checked
+// the members. Two other exceptions: seed 70343 (pair 0 to 5 s: The older script
 // stayed on the cable through the fault, this one meshes, and the port comes
 // back to br-lan after meshing is switched off) and seed 70279 (offline 15 to
 // 218 s: A full flash and a network reload just before a drop that fails).
