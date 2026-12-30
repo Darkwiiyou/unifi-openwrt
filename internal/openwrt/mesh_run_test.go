@@ -243,6 +243,7 @@ for p in "$@"; do case $p in
 lan1) [ -f $S/cable ] && to=1;;
 lan2) [ -f $S/cable2 ] && to=1;;
 lan3) [ -f $S/cable3 ] && to=1;;
+uowft*) exit 3;;
 esac; done
 [ -n "$to" ] && [ -f $S/gw ] && exit 0
 sec
@@ -638,5 +639,23 @@ func TestMeshStoppedWithoutCable(t *testing.T) {
 	a.until("the port back in", func() bool { return a.has("br.lan1") && !a.heldFile() })
 	if !a.has("cfg") || !a.has("br.mesh0") {
 		t.Errorf("the uplink is gone:\n%s", a.read("log"))
+	}
+}
+
+// The port of the fast roaming relay is in the bridge and always has link. On
+// an OnHub its probe came back in (exit 3), so the watcher took it for a cable
+// that is the uplink and never joined. It is no cable.
+func TestMeshRelayPortIsNoCable(t *testing.T) {
+	t.Parallel()
+	a := startMeshAP(t, "gw", "parent")
+	if err := os.MkdirAll(filepath.Join(a.dir, "net/uowft0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.write("net/uowft0/carrier", "1\n")
+	a.write("s/br.uowft0", "in\n")
+	a.link("lan1", false)
+	a.until("the uplink", a.uplinkAlone)
+	if !a.has("br.uowft0") {
+		t.Errorf("the relay port left the bridge:\n%s", a.read("log"))
 	}
 }

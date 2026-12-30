@@ -81,6 +81,8 @@ cables() {
 	o=
 	for p in $*; do
 		case "$p" in phy*|wlan*|mesh*) continue ;; esac
+		# the fast roaming relay's own port: always has link, and leads nowhere
+		case "$p" in uowft*|uowfp*) continue ;; esac
 		case " $o " in *" $p "*) continue ;; esac
 		# any Wi-Fi interface, whatever its name (e.g. wl0.1-ap0 on ath12k MLO builds)
 		[ -e /sys/class/net/$p/phy80211 ] && continue
