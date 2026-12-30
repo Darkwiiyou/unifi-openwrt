@@ -466,7 +466,9 @@ Contributors:
   fixed every WLAN being switched off after a read of the AP that showed
   no radios, a failing apply that did not end after its retries, and
   wired settings that were not applied on a device without radios. Reported
-  scans that fail on a busy radio. Tested on Linksys MX8500.
+  scans that fail on a busy radio. Reported the console certificate and
+  SNMP flaws fixed in 0.6.1 (GHSA-p899-gx46-6p86), and wrote the fixes.
+  Tested on Linksys MX8500.
 - [@bi119aTe5hXk](https://github.com/bi119aTe5hXk): Built WPA2 private
   pre-shared keys with per-key VLANs, and found the key management
   override that stopped the radio on OpenWrt 23.05 and 24.10. Built
