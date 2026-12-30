@@ -30,8 +30,10 @@ say so. It goes into the release notes.
 
 ## Reporting a device
 
-Tested on a device that is not in the README's table? Add a row, or open an
-issue with the same facts. All six cells are needed:
+Tested on a device that is not in the README's table? Fill in the
+[device report form](https://github.com/antoniocosta/unifi-openwrt/issues/new?template=device-report.yml)
+and the row is written for you. Or add the row yourself in a pull request,
+with all six cells:
 
 ```md
 | [Device name](link to its OpenWrt page) | SoC (`driver`), Wi-Fi generation | OpenWrt version | UniFi model (`CODE`) | Network version on which console | By [@you](https://github.com/you): What you tested |

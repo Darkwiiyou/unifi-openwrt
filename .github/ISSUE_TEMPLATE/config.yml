@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security hole
+    url: https://github.com/antoniocosta/unifi-openwrt/security/advisories/new
+    about: Report it in private, not as an issue. See SECURITY.md.

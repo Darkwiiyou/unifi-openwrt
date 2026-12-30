@@ -27,7 +27,8 @@ agent tends to get wrong.
   have `uow -doctor` run on the AP and fix what it marks `FAIL`. Put the output
   of `uow -doctor -anon` in the report. It only reads.
 - A new row in the README's "Tested devices" table needs all six cells. Ask
-  your user for the ones you do not know. Do not guess a version.
+  your user for the ones you do not know. Do not guess a version. Without a
+  code change, the device report form under "New issue" takes the same facts.
 
 ## Never
 
