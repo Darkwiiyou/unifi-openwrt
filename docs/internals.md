@@ -2318,7 +2318,7 @@ OpenWrt 25.12.6 (TP-Link OnHub) and a UniFi Express 7, WPA2/WPA3 WLAN:
   login on either AP: All fast. Typically 120 to 150 ms, at most 240 ms;
   470 ms for the first roam after a Wi-Fi restart of the OpenWrt AP.
 - With replies sent as broadcast, 32 of 32 roams were fast against a UniFi
-  Express 7 (micro test client, FT-SAE).
+  Express 7 (a Linux test client, FT-SAE).
 - A walk with a WPA3 laptop, both ways: Fast. One lost ping (0.2 s) one
   way; 2.2 s the other, spent before the roam, while the client held on to
   a weak 6 GHz signal.
