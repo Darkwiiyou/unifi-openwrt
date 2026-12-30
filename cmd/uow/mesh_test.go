@@ -63,8 +63,10 @@ func TestSyncMeshAfterConfirm(t *testing.T) {
 	if n := strings.Count(src, "\tsyncMesh(ap, cfgPath)\n"); n != 2 {
 		t.Errorf("syncMesh is called in %d places, want 2 (clean plan, confirmed apply)", n)
 	}
-	i := strings.Index(src, `log.Printf("apply %s: confirmed (%s)", id, why)`)
-	if i < 0 || !strings.HasPrefix(strings.TrimSpace(src[i+len(`log.Printf("apply %s: confirmed (%s)", id, why)`):]), "syncMesh(ap, cfgPath)") {
-		t.Error("syncMesh does not follow the confirmation")
+	if !strings.Contains(src, `log.Printf("apply %s: confirmed (%s)", id, why)
+	if !r.WiredOnly {
+		guests.waiting = kept
+		syncMesh(ap, cfgPath)`) {
+		t.Error("syncMesh must follow confirmation only for a wireless plan")
 	}
 }

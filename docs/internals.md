@@ -537,7 +537,8 @@ directory. Code: `internal/openwrt/acs.go`, `cmd/uow/acs.go`. Measured:
 After a confirmed apply the daemon plans once more and logs how many changes
 are left. More than none means the plan was made from a reading of the AP
 that did not hold (its radios were starting): It plans again 30 s later, at
-most twice in a row.
+most twice in a row. If the radio list is incomplete during the check, the
+first complete reading finishes that same check, with the same limit.
 
 ### Feature probe
 
@@ -1463,7 +1464,8 @@ once a read succeeds and shows a radio. It logs the cause when it starts waiting
 line when it is done. With PMF, an omitted management cipher means
 AES-128-CMAC, so a conflicting local override is cleared.
 
-During a netifd restart the AP can answer with an empty radio list.
+During a netifd restart the AP can answer with an empty radio list or
+leave out a wifi-device that is enabled in UCI.
 The daemon then skips the whole plan and retries at the same intervals.
 This keeps existing WLANs, RADIUS settings, schedules and MAC lists in
 place until the radios return. A radio reported as switched off counts
@@ -1474,6 +1476,14 @@ controller has changed or removed is on the air until then. After a restart of
 the daemon the rules that are there are neither replaced nor removed before the
 plan, which runs as soon as a read shows the radios. The portal grants are not
 refreshed in that time. They lapse after a few seconds, and the logins are kept.
+
+After 90 seconds with no radios, a device with no wifi-device or wifi-iface
+in UCI can still take its management address, time zone, NTP and syslog
+settings. After this apply the daemon checks that `ubus call system board`
+answers, since the device may have no `network.wireless` object. The checks
+of the controller and console and the rollback timer still apply. Neither
+the wired apply nor its rollback requests a Wi-Fi restart. The daemon keeps
+checking for radios and plans the WLANs when they appear.
 
 `aaa.N.radius.auth.1` supplies the address, port and shared secret of
 one authentication server. `aaa.N.radius.acct.1` optionally supplies

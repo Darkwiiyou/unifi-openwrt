@@ -527,7 +527,7 @@ func (s *simAP) retry() {
 	enterpriseNext = time.Time{}
 	s.planWait = min(2*s.planWait, int(enterpriseWaitMax/time.Second))
 	s.planAt = s.t + s.planWait
-	if checkEnterprise(openwrt.NewFuncClient(s.command), s.path) {
+	if checkEnterprise(openwrt.NewFuncClient(s.command), s.path, s.run) {
 		s.sync()
 	}
 }
@@ -897,13 +897,73 @@ func TestGuestNoRadiosSequences(t *testing.T) {
 	}
 }
 
-// The read after an apply shows no radios: The plan is tried again.
+// A wired-only apply must not touch schedules, guest policy or Wi-Fi, even
+// when the device does not answer the health check and we roll back.
+func TestWiredOnlyApply(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "confirm", true: "rollback"}[fail], func(t *testing.T) {
+			s := newSim(t, 1)
+			s.run.loaded, s.run.waiting = true, true
+			s.run.guests = []string{"phy0-ap0"}
+			s.noRadios = true
+			if err := os.WriteFile(s.path, []byte(s.config()+"system.timezone=UTC0\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			waitForRadios()
+			s.t += int(radioWaitMax / time.Second)
+			var applied, confirmed, rolledBack bool
+			checks := 0
+			ap := openwrt.NewFuncClient(func(cmd string, in []byte) ([]byte, error) {
+				switch {
+				case strings.HasPrefix(cmd, "uci show wireless"):
+					uci := "system.@system[0]=system\n"
+					if applied {
+						uci += "system.@system[0].timezone='UTC0'\n"
+					}
+					return []byte(uci), nil
+				case strings.Contains(cmd, "uci batch"):
+					if strings.TrimSpace(string(in)) != "set system.@system[0].timezone='UTC0'" || strings.Contains(cmd, "wifi reload") || !strings.Contains(cmd, "sleep 300") {
+						t.Errorf("unexpected wired apply: %q\n%s", in, cmd)
+					}
+					applied = true
+					return []byte("applied\n"), nil
+				case cmd == "ubus call system board >/dev/null":
+					checks++
+					if fail {
+						return nil, errors.New("no answer")
+					}
+				case strings.Contains(cmd, "for p in wireless system network"):
+					rolledBack = true
+					if strings.Contains(cmd, "wifi") || !strings.Contains(cmd, "/etc/init.d/network reload") {
+						t.Errorf("unexpected wired rollback: %s", cmd)
+					}
+				case strings.Contains(cmd, "touch /var/run/unifi-openwrt/ok-"):
+					confirmed = true
+				case strings.Contains(cmd, `echo "=== hostapd"`), strings.Contains(cmd, "schedule.sh"), strings.Contains(cmd, "nft "), strings.Contains(cmd, "wifi reload"):
+					t.Errorf("unexpected wireless or guest command: %s", cmd)
+				default:
+					return s.command(cmd, in)
+				}
+				return nil, nil
+			})
+			s.run.ap = ap
+			syncAP(ap, s.run, s.path, true, nil, unifiapi.Health{}, "", nil)
+			s.run.synced()
+			if !applied || confirmed == fail || rolledBack != fail || checks != map[bool]int{true: 4, false: 1}[fail] ||
+				!s.run.waiting || !s.run.loaded || !slices.Equal(s.run.guests, []string{"phy0-ap0"}) {
+				t.Fatalf("applied %v, confirmed %v, rolled back %v, checks %d, guests %v\n%s", applied, confirmed, rolledBack, checks, s.run.guests, s.log.String())
+			}
+		})
+	}
+}
+
+// The read after an apply shows no radios: The check is tried again.
 func TestGuestNoRadiosAfterApply(t *testing.T) {
 	s := newSim(t, 1)
 	s.noPlan = true
 	s.send(simOn("G1", 0))
-	if s.reloads == 0 || !waitingForRadios {
-		t.Errorf("%d reloads, waiting %v", s.reloads, waitingForRadios)
+	if s.reloads == 0 || !waitingForRadios || !afterApplyWait {
+		t.Errorf("%d reloads, waiting %v, check owed %v", s.reloads, waitingForRadios, afterApplyWait)
 	}
 }
 

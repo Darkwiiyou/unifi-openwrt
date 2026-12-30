@@ -100,7 +100,8 @@ type Result struct {
 	// only because the AP's capabilities could not be read, and why. Empty
 	// when no WLAN is waiting for them.
 	EnterpriseDeferred string
-	NoRadios           bool // no plan, including schedules and ACLs
+	NoRadios           bool // radio inventory missing or incomplete, no plan
+	WiredOnly          bool // system and management IP settings only
 }
 
 // ACL is the MAC filter a WLAN section should have.
@@ -143,6 +144,10 @@ type Features struct {
 	// two radios in one band (5 GHz low and high) each name keeps its own
 	// device; without it a band maps to its first wifi-device.
 	Sections map[string]string
+	// OffRadios: disabled wifi-devices reported separately by netifd.
+	OffRadios []string
+	// AllowWiredOnly after the daemon has waited for radio discovery.
+	AllowWiredOnly bool
 	// TxPower: the {min, max} dBm the hardware offers per reported radio
 	// name for the current country; the controller's medium/low modes are
 	// relative to the max. Unknown radios keep the maximum (and a note).
@@ -188,10 +193,17 @@ type Features struct {
 // Plan computes the UCI changes that make the AP match system_cfg. Settings
 // the AP cannot honour are clamped (left off) and noted.
 func Plan(cfg Cfg, cur UCI, f Features) Result {
-	// During a netifd restart no radio may be visible. An empty wanted
-	// set would disable every WLAN and remove its managed RADIUS options.
-	if f.NoRadios {
-		return Result{NoRadios: true, Notes: []string{"AP reported no radios, skipping plan"}}
+	// Radio names are positional. Even one missing device can put the
+	// wrong settings on the others and disable the absent radio's WLANs.
+	if f.NoRadios || missingRadio(cur, f) {
+		if f.NoRadios && f.AllowWiredOnly && !hasWireless(cur) {
+			r := Result{WiredOnly: true}
+			r.Ops = append(r.Ops, planSystem(cfg, cur, &r)...)
+			r.Ops = append(r.Ops, planNetwork(cfg, cur, f.APAddr, &r)...)
+			sort.SliceStable(r.Ops, func(i, j int) bool { return r.Ops[i].Key < r.Ops[j].Key })
+			return r
+		}
+		return Result{NoRadios: true, Notes: []string{"AP reported no radios or an incomplete list, skipping plan"}}
 	}
 	var r Result
 	radios := apRadios(cur) // band -> uci radio section
@@ -657,6 +669,48 @@ func Plan(cfg Cfg, cur UCI, f Features) Result {
 	sort.Strings(r.Skipped)
 	sort.SliceStable(r.Ops, func(i, j int) bool { return r.Ops[i].Key < r.Ops[j].Key })
 	return r
+}
+
+func hasWireless(cur UCI) bool {
+	for key, kind := range cur {
+		if strings.HasPrefix(key, "wireless.") && (kind == "wifi-device" || kind == "wifi-iface") {
+			return true
+		}
+	}
+	return false
+}
+
+// Check against UCI, not the controller, which can remember radios that the
+// AP never had. Older status reports may give only a band. Count each such
+// radio once, including on an AP with two radios in the same band.
+func missingRadio(cur UCI, f Features) bool {
+	if f.Phys == nil {
+		return false // failed collection, use the existing UCI fallback
+	}
+	seen := map[string]bool{}
+	unnamed := map[string]int{}
+	for phy, band := range f.Phys {
+		if sec := f.Sections[phy]; sec != "" {
+			seen[sec] = true
+		} else {
+			unnamed[band]++
+		}
+	}
+	for k, v := range cur {
+		sec, ok := strings.CutPrefix(k, "wireless.")
+		if !ok || v != "wifi-device" || strings.Contains(sec, ".") || cur[k+".disabled"] == "1" {
+			continue
+		}
+		if seen[sec] || slices.Contains(f.OffRadios, sec) {
+			continue
+		}
+		band := cur[k+".band"]
+		if unnamed[band] == 0 {
+			return true
+		}
+		unnamed[band]--
+	}
+	return false
 }
 
 // defaultOn: wifi-iface boolean options that OpenWrt treats as 1 when absent.
