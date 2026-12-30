@@ -681,7 +681,8 @@ WLAN and radio (`wireless.N.devname`, e.g. `wifi0ap0`), else `ath0`, `ath1`,
 running), `essid`, `bssid`, `radio`, `radio_name`, `channel`, `up`, `usage`
 (`user`; `uplink` for the mesh uplink), `is_guest`, `id` (the WLAN id from
 system_cfg), byte and packet counters, `tx_retries`, `wifi_tx_attempts`,
-`wifi_tx_dropped`, `avg_client_signal`, `satisfaction`.
+`wifi_tx_dropped`, `avg_client_signal`, `satisfaction`,
+`anomalies_bar_chart` ([the shape](#what-is-reported-mcad-json-writer---verified)).
 
 For PPSK, iwinfo can list stations under a separate netifd interface
 named `<BSS>-v<vid>`. When iw reports it as `AP/VLAN`, the collector
@@ -692,7 +693,10 @@ Clients are only in `vap_table[].sta_table[]` (never top level): `mac`,
 `signal`, `rssi` (signal - noise), `noise`, `tx_rate`, `rx_rate`, `uptime`,
 `tx_bytes`, `rx_bytes`, `tx_retries`, `ip` (from the ARP table),
 **`chwidth`** (an index: 0 = 20, 1 = 40, 2 = 80, 3 = 160 MHz; the larger of the rx and tx widths),
-`satisfaction`, `anomalies`, `authorized` (guests).
+`satisfaction`, `satisfaction_real`, `satisfaction_now`,
+`satisfaction_reason`, `satisfaction_reason_now`, `anomalies`,
+`anomalies_now` ([meaning](#what-is-reported-mcad-json-writer---verified)),
+`authorized` (guests).
 Also, as a UAP reports them (checked against a UAP-AC-Pro 6.8.2's own
 inform):
 `is_11n` / `is_11ac` / `is_11ax` from hostapd's flags for the association
@@ -881,8 +885,9 @@ Static analysis of public files only: Nothing from them was executed.
 ### Summary
 
 - The score is computed **on the AP**, in `libubnt.so` (`calc_sta_satisfaction` and friends), and serialized by `mcad`. The controller (Network 10.6.109) only reads, averages and thresholds it.
-- Per client it is the **minimum of a set of 0-100 sub-scores**, not a weighted sum. Each sub-score is averaged over up to 5 samples, the minimum is taken, and the reported `satisfaction` is that value **clamped to 60..100** (or -1).
-- **Signal strength is not an input** in firmware 6.8.2. The wireless inputs are effective TX PHY rate (5 GHz only), TX retry share, TX drop share and TCP latency. The rest are connectivity checks (DHCP/ARP/DNS/ICMP/disconnects).
+- Per client it is the **minimum of a set of 0-100 sub-scores**, not a weighted sum. Each sub-score is averaged over the current value and up to 4 samples taken every 15 s (about 60 s), the minimum is taken, and the reported `satisfaction` is that value **clamped to 60..100** (or -1).
+- **Signal strength is not an input** in firmware 6.8.2. The wireless inputs are effective TX PHY rate (5 GHz only), TCP latency and, on radio chip types 17, 18 and 23 only, TX retry share and TX drop share. The rest are connectivity checks (DHCP/ARP/DNS/ICMP) and the number of disconnects.
+- **An AC HD does not score retries or drops** (VERIFIED): The radios of U7HD, U7SHD, UCXG and UXSDM are chip types 14 and 15, so both sub-scores are always 100. An AC Pro does not either (INFERRED): Its board table has the types 12 and 13, but its code was not read.
 - VAP = mean of its clients; radio and AP = client-count-weighted mean of VAPs.
 - `cu_*` come straight from the Wi-Fi driver through a private ioctl. Userland only range-checks them.
 
@@ -894,7 +899,7 @@ Static analysis of public files only: Nothing from them was executed.
 | U7PG2 firmware 6.8.2+15592 (`BZ.qca956x.v6.8.2+15592.260126.1358`) | `https://fw-download.ubnt.com/data/unifi-firmware/259f-U7PG2-6.8.2-5464c424-a775-4715-8bbc-d84602f55445.bin`, sha256 `3cf8ebe7...7474e` |
 | U7HD firmware 6.8.2+15592 (`BZ.ipq806x.v6.8.2+15592.260126.1359`, same build number) | `https://fw-download.ubnt.com/data/unifi-firmware/2d2a-U7HD-6.8.2-20124be7-84e0-4e5c-8ec5-c6397a80c06a.bin`, sha256 `74188855...20677` |
 
-Why two firmwares: The U7PG2 userland is MIPS16 and no MIPS disassembler was at hand. The U7HD build of the same version is ARM, which was disassembled with Go's vendored `armasm`. The U7PG2 `libubnt.so` exports the same functions (`calc_sta_satisfaction`, `calc_vap_satisfaction`, `calc_radio_satisfaction`, `calc_ap_satisfaction`, `calc_sta_satisfaction_mov`, `calc_satisfaction_mov`, `sat_xretry_penalty_thrs`, `sat_xretry_metric_ranges`) and contains byte-identical constant tables (PHY-rate tables at file offsets 224944 and 225008, drop thresholds at 369524). So "VERIFIED" below means: Read in the U7HD 6.8.2 code, with constants confirmed present in the U7PG2 6.8.2 binary. The U7PG2 instruction stream itself was not read.
+Why two firmwares: The U7PG2 userland is MIPS16 and no MIPS disassembler was at hand. The U7HD build of the same version is ARM, which was disassembled with Go's vendored `armasm`. The U7PG2 `libubnt.so` exports the same functions (`calc_sta_satisfaction`, `calc_vap_satisfaction`, `calc_radio_satisfaction`, `calc_ap_satisfaction`, `calc_sta_satisfaction_mov`, `calc_satisfaction_mov`, `sat_xretry_penalty_thrs`, `sat_xretry_metric_ranges`) and contains byte-identical constant tables (PHY-rate tables at file offsets 224944 and 225008, drop thresholds at 369524). So "VERIFIED" below means: Read in the U7HD 6.8.2 code, with constants confirmed present in the U7PG2 6.8.2 binary. The U7PG2 instruction stream itself was not read, only its data tables (the board table with the chip types among them).
 
 Addresses below are in the U7HD 6.8.2 `libubnt.so` and `mcad`.
 
@@ -910,29 +915,49 @@ Sub-scores actually computed in 6.8.2 (bits 1, 4, 32, 64, 128 are never set. The
 
 | Bit | Sub-score | Formula |
 |---|---|---|
-| 2 | PHY rate | 100 if `tx_rate_mov` == 0 or client frequency < 4800 MHz (so **2.4 GHz clients always get 100**). Else `eff = tx_rate_mov(kbps) * avail / 100`, where `avail = min(100, 100 + cu_self_rx + cu_self_tx - cu_total)` of the radio. Piecewise linear on `eff`: 1-10 Mbps -> 60-80; 10-15 -> 80-90; 15-25 -> 90-95; 25-150 Mbps -> 95-100 (freq > 5000 MHz; for 4800-5000 MHz the last segment is 25-30 Mbps); above the top -> 100; **below 1 Mbps -> 0**. |
+| 2 | PHY rate | `tx_rate_mov` = mean of the non-zero values among the last 6 rate samples, one every 10 s. 100 if `tx_rate_mov` == 0 or client frequency < 4800 MHz (so **2.4 GHz clients always get 100**). Else `eff = tx_rate_mov(kbps) * avail / 100`, where `avail = min(100, 100 + cu_self_rx + cu_self_tx - cu_total)` of the radio. Piecewise linear on `eff`: 1-10 Mbps -> 60-80; 10-15 -> 80-90; 15-25 -> 90-95; 25-150 Mbps -> 95-100 (freq > 5000 MHz; for 4800-5000 MHz the last segment is 25-30 Mbps); above the top -> 100; **below 1 Mbps -> 0**. |
 | 8 | TCP latency | `lat = rx_tcp_stats latency + tx_tcp_stats latency` (ms). 100 if there are no TCP samples or lat <= 99; else `100 - (lat - 100) / 15` (integer). A negative result is discarded (treated as not computed). |
-| 16 | Wi-Fi retries | Only when the radio's chip-type enum is 17, 18 or 23 (else 100). Needs `wifi_tx_attempts_mov` >= 30 (else 100). `pct = int(100 * tx_retries_mov / wifi_tx_attempts_mov)`. 100 if pct <= 25; else `100 - 51 * (min(pct,105) - 25) / 100` (integer, truncated). So 50 % -> 88, 67 % -> 79 (anomaly), 100 % -> 62. Retries > attempts -> 0. |
-| 32768 | Wi-Fi drops | Only for chip types in `sat_xretry_penalty_thrs` = {23: 0.6, 17: 0.16} (else 100). `pct = 100 * wifi_tx_dropped_mov / wifi_tx_attempts_mov`; **70 if pct >= threshold, else 100**. Drops > attempts -> 0. |
+| 16 | Wi-Fi retries | Only when the radio's chip-type enum is 17, 18 or 23 (else 100, see [the gate](#chip-type-gate---verified)). The inputs are the movement of the counters over a 61 s driver window. Needs `wifi_tx_attempts_mov` >= 30 in that window (else 100). `pct = int(100 * tx_retries_mov / wifi_tx_attempts_mov)`. 100 if pct <= 25; else `100 - 51 * (min(pct,105) - 25) / 100` (integer, truncated). So 50 % -> 88, 67 % -> 79 (anomaly), 100 % -> 62. Retries > attempts -> 0. |
+| 32768 | Wi-Fi drops | Behind the same gate of chip types 17, 18 and 23, with thresholds from `sat_xretry_penalty_thrs` = {23: 0.6, 17: 0.16} (no threshold: 100). `pct = 100 * wifi_tx_dropped_mov / wifi_tx_attempts_mov`; **70 if pct >= threshold, else 100**. Drops > attempts -> 0. |
 | 256 | IP timeout | 100 if sta field +1216 is non-zero, else 0. |
 | 16384 | No DHCP response | 100 if field +1216 non-zero; otherwise 0 or 100 from DHCP counters at +1244..+1250. |
 | 512 | ARP timeout | 100 if field +1220 non-zero, else 0. |
 | 1024 | DNS timeout | `max(0, 100 - 10 * count)` (field +1224). |
 | 2048 | DNS latency | 100 if `dns_avg_latency` == -1; else `100 - 40 * min(lat,1500) / 1500` (100 down to 60). |
 | 4096 | ICMP RTT | 100 if rtt <= 99; else `max(0, 100 - (rtt - 100) / 15)`. |
-| 8192 | Disconnects | `max(0, 100 - 10 * max(0, count - 1))` (field +1492). |
+| 8192 | Disconnects | `max(0, 100 - 10 * max(0, count - 1))` (field +1492): 1 leave -> 100, 2 -> 90, 3 -> 80, 4 -> 70. See [the count](#disconnect-count---verified). |
 
 Field names for `tx_rate_mov` (+376), `wifi_tx_attempts_mov` (+328), `tx_retries_mov` (+336), `wifi_tx_dropped_mov` (+344), `dns_avg_latency` (+1228), `skip_satisfaction` (+516) are VERIFIED from mcad's JSON writer (0x36a38-0x37100). Frequency at +48 is copied from offset 2 of the driver's station record (`isi_freq`): INFERRED from the QCA struct layout. The meaning of +1216/+1220 as "has IP / ARP ok" flags is INFERRED from the 0/100 logic.
 
+#### Chip-type gate - VERIFIED
+
+The gate is in the code of the U7HD build: Retries and drops are scored on chip types 17, 18 and 23, and are always 100 on every other type. Which models have those three types was not found. The board tables of firmware 6.8.2 give U7HD, U7SHD, UCXG and UXSDM the types 14 and 15, so these models never score them.
+
+#### Chip types of the U7PG2 family - INFERRED
+
+The board table of the U7PG2 build gives the family, the AC Pro among them, the types 12 and 13 (read in the table). That its code has the same gate, and an AC Pro therefore always scores 100 for retries and drops, is INFERRED from the U7HD build: The U7PG2 code was not read.
+
+#### Disconnect count - VERIFIED
+
+- Every leave of a client counts, whatever the reason, roams away included.
+- Leaves are counted per client MAC and interface. A move from 2.4 to 5 GHz is one leave on the 2.4 GHz interface.
+- The count is the leaves since the last snapshot. The snapshot renews at the first read 60 s or more after the previous one, so the count falls back to 0 about every 60 s. It is not a sliding window.
+- A cleanup every 120 s removes the entry of a client that left more than 60 s ago. A client back within 60 s keeps its count.
+
 #### Smoothing (`calc_sta_satisfaction_mov`, libubnt 0x273d4) - VERIFIED
 
-For each of the 16 sub-scores: Mean of the current value and up to 4 history slots, ignoring -1. For bits 256/512/1024 a current 0 gives 0 immediately and historical zeros are ignored. Then again: `satisfaction_real` = **minimum** of the averaged sub-scores, `satisfaction_reason` = its bit (if < 100), `anomalies` = bits with average <= 79.
+For each of the 16 sub-scores: Mean of the current value and up to 4 history slots, ignoring -1. One sample goes into the history every 15 s, so the mean covers about 60 s. For bits 256/512/1024 a current 0 gives 0 immediately and historical zeros are ignored. Then again: `satisfaction_real` = **minimum** of the averaged sub-scores, `satisfaction_reason` = its bit (if < 100), `anomalies` = bits with average <= 79.
 
 #### What is reported (mcad JSON writer) - VERIFIED
 
 - `satisfaction_now` = unsmoothed minimum; `satisfaction_real` = smoothed minimum.
+- Per client, always written, as integers (mcad 0x37004-0x3708c): `satisfaction_reason` and `anomalies` of the smoothed sub-scores, `satisfaction_reason_now` and `anomalies_now` of the current ones. The reason is one bit, the lowest one if sub-scores are equal, and 0 when the minimum is 100 (libubnt 0x274b4-0x27504 and 0x26858). `anomalies` is 0 when no sub-score is <= 79.
+- Per VAP (mcad 0x37bd0-0x37c2c): `anomalies_bar_chart` and `anomalies_bar_chart_now` are objects with all 16 names from `anomalies_bar_chart_keys` as keys and the number of clients with that bit as integer values (`anomalies_bar_chart_to_json`, libubnt 0x2657c). Without clients all are 0. `reasons_bar_chart` and `reasons_bar_chart_now` have the same shape, with their own names. The U7PG2 `libubnt.so` has the same 16 names in the same order.
+- `dhcpstart_time` and `dhcpend_time` per client (mcad 0x36bcc-0x36bf4) are copied from the driver's station record (libubnt 0x2e9b8-0x2e9c4). `dhcpend_time` is not the end of a lease: A controller showed values from 0 to 2660 for it. That the driver takes them from the client's DHCP packets, in milliseconds, is INFERRED. The daemon does not send them, as that needs packet inspection.
+- `roam_count`, which the controller's client list has, is in neither the U7HD nor the U7PG2 `mcad`: It does not come from the AP. That the controller counts it is INFERRED.
 - **`satisfaction` = `satisfaction_real` clamped to [60, 100]**, or the negative value (-1) unchanged. Same clamp for sta (mcad 0x36f98), VAP (0x37b64), radio `athstats.satisfaction` (0x35838) and top level (0x3a018).
 - Clients with `skip_satisfaction` set get -1 and are left out of the VAP sum.
+- The rows of a mesh uplink or downlink interface get -1 and are left out of the VAP mean.
 
 #### Aggregation - VERIFIED
 
@@ -955,9 +980,39 @@ Two searches found no Ubiquiti page or community write-up with the formula. The 
 
 ### (b) What this means for unifi-openwrt
 
-- A signal-based estimate does not match: Signal is not an input in 6.8.2, and the reported value never goes below 60. `internal/openwrt/satisfaction.go` implements the PHY-rate and retry sub-scores, the 5-cycle smoothing and the clamp.
-- A faithful version on OpenWrt: Compute the PHY-rate, retry and (optionally) TCP-latency sub-scores as above, take the minimum, average each sub-score over the last 5 cycles, report `satisfaction = clamp(min, 60, 100)`, and send `satisfaction_real` / `satisfaction_now` unclamped. Set `anomalies` bits for sub-scores <= 79.
-- Whether the retry and drop sub-scores apply on a real U7PG2 is open (chip-type gate, see (d)). Leaving them at 100 is the safe reading for the other chip types.
+A signal-based estimate does not match: Signal is not an input in 6.8.2, and the reported value never goes below 60. `internal/openwrt/satisfaction.go` computes three sub-scores per client and AP interface, with the firmware's smoothing, minimum, anomaly bits (average <= 79) and clamp:
+
+- **PHY rate**: As the firmware, from the mean of the non-zero values among the last 6 rate samples. It goes by the frequency of the client's interface, as the table does, so 6 GHz clients are scored like 5 GHz ones. An interface that reports no frequency is taken for its band.
+- **Disconnects**: As the firmware, from the leaves the daemon can see (below).
+- **Retries**: For every model. This goes beyond what an AC HD scores, and by inference an AC Pro (always 100 there), and is kept because it is a useful signal. The formula is the one the firmware applies to chip types 17, 18 and 23, with one deliberate deviation: It needs 180 attempts in the window, not 30. With 30 in 61 s, an idle client with a few lost frames a minute would score as a bad one. 180 is 30 per 10 s.
+
+Each client row carries the three scores, `satisfaction_reason`, `satisfaction_reason_now`, `anomalies` and `anomalies_now`, and each VAP row except a mesh uplink `anomalies_bar_chart`, in the firmware's form. The names of sub-scores that are not built stay at 0 there. Not sent: `anomalies_bar_chart_now`, `reasons_bar_chart`, `reasons_bar_chart_now`, `satisfaction_subscores_now` and `skip_satisfaction`.
+
+Not built: The drop sub-score, and the DHCP, ARP, DNS, ICMP and TCP sub-scores, which need packet inspection.
+
+**Timing.** The daemon scores once per inform, from the reading it makes for that inform: By default the controller's interval of 10 s plus the time the reading and the inform take, 1 s while someone watches the device, up to a minute or more while the controller does not answer.
+
+- History samples (15 s) and input samples (10 s) are taken at the first reading after they fall due, at most one per reading. The due times keep to a fixed grid, so readings every 12 s still give one history sample per 15 s on average.
+- With readings more than 10 s apart, every reading is a rate sample, and the 6 samples cover more than 60 s. With readings more than 15 s apart, every reading is a history sample.
+- Retries and attempts are the movement since the oldest counter sample not older than 61 s, which is 40 to 61 s back with readings up to 20 s apart, and 31 to 61 s with readings 21 to 61 s apart, depending on how the interval divides the window (42 s at 21 s, 31 s at 31 s, 45 s at 45 s). It is less while the client is new. With readings more than 61 s apart it is the movement since the last sample.
+
+**Leaves.** They come from the station lists of two readings in a row, which every WLAN has. hostapd's own events reach the daemon only for WLANs the 802.11r relay serves. A leave is:
+
+- A client that is no longer on an interface the reading contains. An interface missing from a reading says nothing. If the client is back with a connected time longer than its absence, it never left, and the leave is taken back.
+- A client on both lists whose connected time went back, or grew at least 6 s less than the clock. A connected time more than 5 s longer than the time between the readings rules a leave out: A slow reading makes it lag the clock too.
+
+What differs from the firmware's count of every leave:
+
+- Leaves are found by comparing readings, so several leaves of one client between two readings count as one.
+- A client that joins and leaves between two readings is not seen.
+- A client that was connected for only a few seconds and is back at once can be missed (the 6 s above).
+- A client that joined only a few seconds before a slow or incomplete reading can get a leave it did not make.
+- A driver that reports no connected time shows only absences.
+- A leave found in the reading that ends a 60 s window still counts in that reading. Whether the firmware shows it there too is not determined.
+
+No difference: The daemon's own kicks (minimum RSSI, blocked clients) and Wi-Fi reloads count as leaves, as every leave does on the firmware.
+
+**Mesh uplink.** The daemon sends no satisfaction field for it, neither on its station row nor on its VAP, where the firmware sends -1. It is left out of every mean, as on the firmware. The daemon serves no mesh downlink.
 
 ### (c) cu_total / cu_self_rx / cu_self_tx / cu_interf
 
@@ -967,8 +1022,8 @@ Two searches found no Ubiquiti page or community write-up with the formula. The 
 
 ### (d) Not determined
 
-- The chip-type enum values 17, 18, 23 that gate the retry and drop sub-scores: Not mapped to hardware, so it is unknown whether they apply on a U7PG2 (QCA956x + QCA988x).
-- How often a sample is taken and when the 4-slot history is rotated (the interval behind the "mov" averaging).
+- Which models have the chip types 17, 18 and 23 that the retry and drop sub-scores need.
+- Whether the U7PG2 code has the same gate, timing and disconnect count as the U7HD code. Only its data tables were read.
 - The exact semantics of the DHCP/ARP/IP flag fields (+1216, +1220, +1244..+1250) and the TCP-stat field names.
 - The `satisfaction_exp` variant (second score block, uses `sat_xretry_metric_ranges`, whose range bounds are zero in the file and presumably set at runtime): Not followed further.
 - Whether earlier 6.x builds (or the 4.x/5.x firmware that introduced the score) used signal, CCQ or other inputs. Only 6.8.2 was read. The unused bit names (weak_signal, sleepy_client, poor_stream_eff, high_wifi_latency, high_tcp_packet_loss) suggest older or other-platform versions did.

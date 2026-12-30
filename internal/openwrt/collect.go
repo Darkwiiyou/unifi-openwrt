@@ -262,6 +262,7 @@ type Radio struct {
 	Band        string // "ng" (2.4 GHz) or "na" (5 GHz)
 	SSID, BSSID string
 	Channel     int
+	Freq        int // MHz, 0 = not on a channel or not reported
 	Width       int // MHz
 	TxPower     int
 	TxMin       int
@@ -765,7 +766,7 @@ func parseRadio(iface, phy string, secs *secMap) (Radio, error) {
 	if r.Mode == "Client" {
 		r.uplinkMACs = stationMACs(secs, iface)
 	}
-	r.Channel, r.TxPower, r.Noise, r.HWName = info.Channel, info.TxPower, info.Noise, info.Hardware.Name
+	r.Channel, r.Freq, r.TxPower, r.Noise, r.HWName = info.Channel, info.Frequency, info.TxPower, info.Noise, info.Hardware.Name
 	r.Band = "na"
 	switch {
 	case info.Frequency == 0:

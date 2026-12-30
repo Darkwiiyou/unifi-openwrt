@@ -183,6 +183,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 
 	var radios, rstats, vaps []map[string]any
 	var nsta, nextAth, allSat int
+	satClients.noteLeaves(s)
 	for i, r := range s.Radios {
 		name := fmt.Sprintf("wifi%d", i)
 		ht := fmt.Sprintf("%d", r.Width)
@@ -255,6 +256,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 			guest := info.GuestVAP[vname]
 			stas := []map[string]any{}
 			satReal, satAnom := 0, 0 // sum of the clients' satisfaction_real, their anomaly bits
+			var anomalies []int      // the bits per client
 			for _, st := range v.Stations {
 				attMov, retMov, dropMov := staMov(st, prev.station(st.MAC))
 				row := map[string]any{
@@ -294,9 +296,11 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 				if w, ok := map[int]int{20: 0, 40: 1, 80: 2, 160: 3}[st.MHz]; ok {
 					row["chwidth"] = w
 				}
-				sr := staSatisfaction(st, r.Band == "na", avail, s.Time)
+				sr := satClients.score(v.Iface, st, satFreq(v.Freq, r.Band), avail, s.Time)
 				row["satisfaction"], row["satisfaction_real"], row["satisfaction_now"] = sr.Reported, sr.Real, sr.Now
-				row["anomalies"] = sr.Anomalies
+				row["satisfaction_reason"], row["satisfaction_reason_now"] = sr.Reason, sr.ReasonNow
+				row["anomalies"], row["anomalies_now"] = sr.Anomalies, sr.AnomaliesNow
+				anomalies = append(anomalies, sr.Anomalies)
 				satReal, satAnom = satReal+sr.Real, satAnom|sr.Anomalies
 				stas = append(stas, row)
 			}
@@ -325,6 +329,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 				"tx_retries": retries, "tx_combined_retries": retries,
 				"wifi_tx_attempts": txPk + retries, "wifi_tx_dropped": failed,
 				"tx_total": txPk, "tx_success": max(txPk-failed, 0),
+				"anomalies_bar_chart": anomaliesBarChart(anomalies),
 			}
 			if n := len(v.Stations); n > 0 {
 				vap["avg_client_signal"] = sig / n
@@ -358,7 +363,7 @@ func (s *Snapshot) Fields(prev *Snapshot, info CfgInfo, caps map[string]RadioCap
 	if nsta > 0 {
 		m["satisfaction"] = satClamp(allSat / nsta)
 	}
-	satPrune(s.Time)
+	satClients.clean(s.Time)
 	nssPrune(s.Time)
 	m["radio_table"] = radios
 	m["radio_table_stats"] = rstats
