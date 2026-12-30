@@ -94,6 +94,9 @@ func main() {
 	discoveryOn := flag.Bool("discovery", false, "announce this AP on the LAN while it is not adopted, so the UniFi lists it without being given its address (for 15 minutes after the start; the adoption responder then also accepts hosts of the AP's subnet)")
 	discoveryFrom := flag.String("discovery-from", "", "with -discovery: the only addresses or networks that may adopt the announced AP (e.g. 192.0.2.1 or 192.0.2.0/24); empty = the AP's own subnet")
 	dump := flag.String("dump", "", "write what the daemon reads from the AP to this file, with MAC and IP addresses, SSIDs and names replaced, and exit (to attach to a bug report; \"-\" = standard output)")
+	doctorOn := flag.Bool("doctor", false, "check the setup of the AP this runs on and exit (0 = no check failed): Reads only, sends no inform")
+	planOn := flag.Bool("plan", false, "print what the controller's last saved settings would change on the AP this runs on and exit: Applies nothing, sends no inform")
+	anon := flag.Bool("anon", false, "with -doctor: Replace MAC and IPv4 addresses and the controller's name (for a bug report)")
 	ftOn := flag.Bool("ft-relay", true, "relay 802.11r key exchange and roam announcements between this AP and UniFi APs (daemon on the AP, kernel veth driver)")
 	ftVerbose := flag.Bool("ft-verbose", false, "log every relayed 802.11r frame and roam announcement")
 	maxErrors := flag.Int("max-errors", 0, "stop after this many bad answers in a row (0 = never: keep trying, up to a minute apart)")
@@ -108,6 +111,9 @@ func main() {
 			fmt.Println(m)
 		}
 		return
+	}
+	if *doctorOn || *planOn || *anon {
+		os.Exit(diagnose(flag.CommandLine, *doctorOn, *planOn, *anon, *apAddr))
 	}
 	if *dump != "" {
 		addr := *apAddr

@@ -57,19 +57,20 @@ uci set unifi-openwrt.main.enabled='1'; uci commit unifi-openwrt
 /etc/init.d/unifi-openwrt start
 ```
 
-and click Adopt in the UniFi controller. Logs: `logread -e uow`.
+and click Adopt in the UniFi controller. Logs: `logread -e uow`. If something is
+missing, `uow -doctor` checks the setup ([README](../README.md#check-your-setup)).
 
 A full hostapd is recommended (802.11k/v, runtime deny list), but the
 package does not require one. Every wpad/hostapd variant, basic or full, provides the
 same virtual names, so a dependency could only name one concrete variant. That would
 choose the TLS library for you and would conflict with the `wpad-basic-*` that images
 ship. If a basic variant is installed, the install script says so. To swap it, use
-a cable, as the Wi-Fi restarts. Removing the basic package stops the `wpad`
-service, so enable and start it again after:
+a cable, as the Wi-Fi restarts. The command puts the basic package back when the
+full one cannot be installed. Removing a package stops the `wpad` service, so it is
+enabled and started again:
 
 ```sh
-apk del wpad-basic-mbedtls && apk add wpad-mbedtls
-/etc/init.d/wpad enable && /etc/init.d/wpad start
+apk update && { apk del wpad-basic-mbedtls && apk add wpad-mbedtls || { apk del wpad-mbedtls; apk add wpad-basic-mbedtls; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start
 ```
 
 Optional extras: `usteer` (band steering), `alsa-utils` (Locate beep), `snmpd`.

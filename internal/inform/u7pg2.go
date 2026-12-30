@@ -254,6 +254,7 @@ func hostOf(u string) string {
 	if i := strings.IndexAny(s, "/"); i >= 0 {
 		s = s[:i]
 	}
+	s = s[strings.LastIndex(s, "@")+1:] // without a user name and password
 	if h, _, err := net.SplitHostPort(s); err == nil {
 		s = h
 	}

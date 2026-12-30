@@ -111,6 +111,8 @@ device.
 6. **Watch the log:** `logread -e uow`. It shows the adoption, every plan of
    changes, what was applied, clamped or skipped, and each rollback.
    When the plans look right, set `apply '1'` and restart the service.
+   `uow -plan` prints the current plan again (see
+   [Check your setup](#check-your-setup)).
 
 To stop managing the AP: Remove it in the UniFi (the daemon goes back to
 pending, and OpenWrt and its Wi-Fi are not reset), then
@@ -121,6 +123,36 @@ the old controller is gone:
 `/etc/init.d/unifi-openwrt stop; rm /etc/unifi-openwrt/state/state.json; /etc/init.d/unifi-openwrt start`.
 The AP is then pending again. An adopted AP takes a new key over SSH only
 with the site's device login.
+
+### Check your setup
+
+If the AP does not show up, does not adopt or lacks a feature, run this on
+the AP:
+
+```sh
+uow -doctor
+```
+
+It prints one line per check: The service and its config, the running daemon
+and whether it was started with the present options,
+the adoption state, a TCP connection to the controller, `br-lan` and the
+gateway, the radios, hostapd and the packages. `WARN` and `FAIL` lines end
+with a fix. `INFO` lines need none. The exit code is 0 when no check failed.
+`uow -doctor -anon` replaces MAC and IPv4 addresses and the controller's name,
+for a bug report. The options come from `/etc/config/unifi-openwrt`: Flags
+like `-state` or `-model` are refused.
+
+```sh
+uow -plan
+```
+
+prints what the settings the controller last sent would change in OpenWrt's
+config. It needs an AP that has been adopted once, and prints no plan when the
+saved settings are empty or incomplete.
+
+Both only read. They change nothing on the AP, send no inform and can run
+next to the daemon. Tested on the OnHub (OpenWrt 25.12.6) and in virtual
+machines (OpenWrt 25.12.6, 24.10.8 and 23.05.6).
 
 ## Tested devices
 
@@ -256,10 +288,9 @@ part of this repository.
   the `wan` and `wan6` interfaces. Otherwise Wi-Fi clients get no address.
 - **Full wpad** (`wpad-mbedtls`, `wpad-wolfssl` or `wpad-openssl`) instead of
   `wpad-basic-*`: Needed for 802.11k/v and the runtime deny
-  list. Install it from the package feed. Check with `--simulate` before
-  removing the basic one. Removing it stops the `wpad` service: Run
-  `/etc/init.d/wpad enable && /etc/init.d/wpad start` after the swap (the
-  installer does this for you).
+  list. Swap it over a cable with the command that `uow -doctor` prints (the
+  installer does this for you). It puts the basic one back when the full one
+  cannot be installed, and starts the `wpad` service again.
 - `hostapd-utils` (immediate block/unblock), `kmod-nft-bridge` (guest
   isolation with bridge connection tracking), `kmod-veth` (fast roaming
   with UniFi APs). Prefer a separate guest VLAN, unless you use the
@@ -281,7 +312,7 @@ part of this repository.
 ## Safety design
 
 - **Log-only mode**: With `apply '0'` (flag: No `-apply`) the daemon only logs
-  the changes it would make.
+  the changes it would make. `uow -plan` prints them once.
 - **Automatic rollback**: Before each apply the touched UCI packages are
   backed up and an on-AP timer restores them after 5 minutes unless the
   change is confirmed. 20 s after an apply (2 s after MAC list changes made

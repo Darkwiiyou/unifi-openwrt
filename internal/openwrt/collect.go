@@ -34,6 +34,8 @@ type Target struct {
 	User       string
 	KeyFile    string // private key (the daemon's own)
 	KnownHosts string // known_hosts file with the AP's host key
+	// Timeout ends a command on this machine ("local"); 0 = no limit
+	Timeout time.Duration
 }
 
 type Client struct {
@@ -87,6 +89,9 @@ func (cl *Client) Run(cmd string) ([]byte, error) {
 		return cl.run(cmd, nil)
 	}
 	if cl.t.Addr == "local" {
+		if cl.t.Timeout > 0 {
+			return localRunWithin(cl.t.Timeout, cmd)
+		}
 		return localRun(cmd, nil)
 	}
 	cl.mu.Lock()

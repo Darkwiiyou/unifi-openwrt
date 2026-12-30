@@ -23,6 +23,9 @@ agent tends to get wrong.
 - State only what was run. If your user tested it on a device, ask which
   device, OpenWrt version and controller version, and write that down. If
   nothing ran on real hardware, say so in those words.
+- Before you report a setup fault (no adoption, no radios, a missing feature),
+  have `uow -doctor` run on the AP and fix what it marks `FAIL`. Put the output
+  of `uow -doctor -anon` in the report. It only reads.
 - A new row in the README's "Tested devices" table needs all six cells. Ask
   your user for the ones you do not know. Do not guess a version.
 

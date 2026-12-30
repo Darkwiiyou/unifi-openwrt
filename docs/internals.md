@@ -7,6 +7,7 @@ UniFi Network 10.6 and UAP firmware 6.8.2. Other versions may differ.
 - [Protocol: Inform, adoption, keys](#protocol-inform-adoption-keys)
 - [Config translation: System_cfg to UCI](#config-translation-system_cfg-to-uci)
 - [Stats in the inform](#stats-in-the-inform)
+- [Setup check: `uow -doctor`](#setup-check-uow--doctor)
 - [UniFi AP "satisfaction" / WiFi Experience score: How it is computed](#unifi-ap-satisfaction--wifi-experience-score-how-it-is-computed)
 - [Models and capability profiles](#models-and-capability-profiles)
 - [Status LED](#status-led)
@@ -428,7 +429,8 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
 
 1. **Plan.** `translate.Plan(system_cfg, current UCI, features)` returns a
    list of UCI operations plus notes (clamps, skipped sections). Secrets
-   (passphrases, 802.11r keys) are never printed.
+   (passphrases, 802.11r keys) are never printed. The old value of
+   `hostapd_bss_options` is not printed either, as it can hold any hostapd option.
 2. **Log-only without `-apply`** (UCI `option apply '0'`): The daemon only
    logs the plan. The packaged config has `apply '1'`.
 3. **Apply with rollback.** Operations go to `uci batch` on stdin (never in
@@ -547,6 +549,33 @@ reading that shows radios finishes that same check, with the same limit.
 (`rrm_neighbor_report`, `bss_transition`; `-v11k` / `-v11v` are not real
 probes). OpenWrt's `wpad-basic-*` lacks 802.11k/v. Install the full `wpad-*`.
 A requested feature the AP lacks is left off and noted ("clamped").
+
+### The plan on request: `uow -plan`
+
+`cmd/uow/showplan.go` calls the same `plan` as the daemon, with the
+`system_cfg.txt` the daemon saved in the state directory and the options in
+`/etc/config/unifi-openwrt`. The controller is not asked. Nothing is applied
+or written.
+
+- The plan is as new as the last settings the controller sent. The output
+  gives the time. After Remove the file stays, and the output says that the AP
+  is not adopted.
+- No plan, exit code 1, when the file is empty or its size is not the
+  `system_cfg_bytes` of `state.json`: A plan from a part of the settings would
+  switch off the WLANs that are missing in it. The output also says when the
+  settings can be from an earlier adoption (`system_cfg_bytes` is 0), when
+  `state.json` cannot be read, and when a probe of the AP failed.
+- No plan either, exit code 1, when the AP reports no radios. The daemon plans
+  the wired settings of a device without radios after at least 90 seconds, and
+  `uow -plan` does not show those.
+- `auto_channel.json` is always loaded. A daemon with `apply '0'` does not load
+  it, so its log can show `auto` where the plan has the daemon's own channel.
+- Fast roaming is planned as with `apply '1'`: The relay counts as there when
+  `ft_relay` is on and the veth driver is found. A daemon with `apply '0'`
+  starts no relay, so its log can show other 802.11r changes.
+- Guest rules, rate limits, band steering, device logins, SNMP and mesh are
+  not part of `translate.Plan` and are not shown. A guest WLAN that the daemon
+  would keep off for now is shown as on.
 
 ### Mapping
 
@@ -810,6 +839,40 @@ bars, only for devices that report **`inform_min_interval: 1`** (stored as
 controller then answers with `interval: 1` while someone watches the device,
 and the daemon follows the reply's interval down to 1 s. `-inform-every`
 (UCI `inform_every`) sets a minimum rate of its own.
+
+## Setup check: `uow -doctor`
+
+`cmd/uow/doctor.go`, with the reading of the packages and the LAN in
+`internal/openwrt/setup.go`. It runs on the AP itself, next to the daemon or
+without it. It reads only: No ping, no neighbour flush, no test interface, no
+inform (a second one under the AP's key would compete with the daemon's).
+Exit code: 0 = no `FAIL`, 1 = at least one, 2 = bad arguments. Both modes refuse
+flags other than `-anon` and `-ap local`, as they read the options from
+`/etc/config/unifi-openwrt`. Each command on the AP is ended after a minute.
+`cmd/uow/readonly_test.go` scans the text of every script the two modes run for
+commands that write.
+
+| Check | What it reads |
+|---|---|
+| `model`, `service`, `apply`, `discovery`, `inform_url` | `uci show unifi-openwrt`, with the init script's defaults. The model must be in the catalogue |
+| `daemon` | `/proc/<pid>/cmdline` of every process named `uow`, without the one-shot modes, `wire-probe` and children of a daemon |
+| `daemon options` | `-model` and `-apply` of the running daemon against the config, as it reads its options only at the start |
+| `boot` | The link `/etc/rc.d/S*unifi-openwrt` |
+| `state`, `adoption` | Mode of `/etc/unifi-openwrt/state`, and `state.json` as the daemon loads it. Keys are never printed |
+| `inform address` | The state's inform URL, which the daemon uses instead of the option once `state.json` is there |
+| `controller` | A TCP connection to the inform URL's host and port, closed without sending a byte. No TLS handshake for `https`. 5 seconds for the connection. A host name is looked up first, for at most 5 seconds more |
+| `br-lan` | The bridge, its MAC and IPv4 address (`Collect`), and the `-mac` of the running daemon, which must be the same |
+| `gateway` | The IPv4 default route and the addresses of `br-lan`. Shared-LAN guests also need the gateway's neighbour entry and bridge port, which are not checked: The daemon's own look pings for them |
+| `radios`, `radios off` | `Collect`: Section, band and chip, and the radios disabled in UCI. `retry_setup_failed` in `ubus call network.wireless status` = netifd gave up starting a radio |
+| `hostapd`, `iw` | `Features` (802.11k, 802.11v, 802.11r, RADIUS, the ciphers in `iw phy`), whether `hostapd -v` prints a version, and the package lists for a basic build |
+| `hostapd-utils`, `nftables` | `hostapd_cli` and `nft` in `PATH` |
+| `kmod-nft-bridge`, `kmod-veth` | The loaded module or its file. For veth also `modules.builtin`, the relay's own `uowft` interface and the package list. The daemon itself makes a veth pair to find out |
+
+Not checked: The clock. Only the controller's reply to an inform tells the
+time to compare it with.
+
+`-anon` replaces MAC and IPv4 addresses as `-dump` does, and the inform URL's
+host when it is a name or an IPv6 address.
 
 ## UniFi AP "satisfaction" / WiFi Experience score: How it is computed
 

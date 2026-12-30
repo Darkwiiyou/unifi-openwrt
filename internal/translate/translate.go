@@ -62,6 +62,10 @@ type Op struct {
 }
 
 func (o Op) String() string {
+	// Root can put any hostapd option there, a RADIUS secret too
+	if strings.HasSuffix(o.Key, ".hostapd_bss_options") && o.Old != "" {
+		o.Old = "<hidden>"
+	}
 	if o.List != nil {
 		if o.Secret {
 			return fmt.Sprintf("uci set list %s=<hidden>   (%d value(s))", o.Key, len(o.List))

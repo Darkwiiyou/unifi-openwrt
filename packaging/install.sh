@@ -34,24 +34,21 @@ fi
 
 if [ "$1" != "--no-packages" ]; then
 	say "updating package lists"; pm_update
-	# full hostapd (802.11k/v, EAP, runtime deny list): replace a basic wpad
-	# safely: first check the full one is installable, then swap in one go
+	# full hostapd (802.11k/v, EAP, runtime deny list): Replace a basic wpad.
+	# The basic one comes back when the full one cannot be installed
 	basic=$(for p in wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl wpad-basic; do pm_has $p && echo $p; done | head -1)
 	if [ -n "$basic" ]; then
 		full=$(echo "$basic" | sed 's/-basic//')
 		say "replacing $basic with $full (Wi-Fi restarts once)"
 		# from the repo only (apk refuses locally fetched files); the AP keeps
 		# its cable connection while Wi-Fi is down for a moment
+		# the same text as in the doctor (cmd/uow/doctor.go, swapWpad)
 		if command -v apk >/dev/null; then
-			apk del "$basic" && apk add "$full" || { apk add "$basic"; die "swap failed, $basic restored"; }
+			apk update && { apk del $basic && apk add $full || { apk del $full; apk add $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start || die "swap failed, check that $basic is installed and that Wi-Fi works"
 		else
-			opkg remove "$basic" && opkg install "$full" || { opkg install "$basic"; die "swap failed, $basic restored"; }
+			opkg update && { opkg remove $basic && opkg install $full && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove $full; opkg install $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start || die "swap failed, check that $basic is installed and that Wi-Fi works"
 		fi
-		# removing the basic package stops and disables the wpad service, and
-		# adding the full one does not always bring it back
-		if [ -x /etc/init.d/wpad ]; then
-			/etc/init.d/wpad enable || true; /etc/init.d/wpad start || true
-		fi
+		pm_has "$full" || die "$full could not be installed, $basic restored"
 	fi
 	for p in hostapd-utils kmod-nft-bridge kmod-veth; do pm_has $p || pm_add $p; done
 	for p in usteer alsa-utils; do pm_has $p || pm_add $p || say "optional $p not installed"; done

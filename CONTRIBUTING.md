@@ -50,6 +50,13 @@ A security hole is reported in private, not as an issue: See `SECURITY.md`.
 Say which device, OpenWrt version, model (`-model`) and controller version,
 and attach `logread -e uow`. The daemon never logs keys or passphrases.
 
+Add the output of the setup check. It prints no keys, and `-anon` replaces MAC
+and IPv4 addresses and the controller's name. Read it before you paste it:
+
+```sh
+uow -doctor -anon
+```
+
 A dump of what the daemon reads from your AP helps even more, because it
 becomes a test case for your device:
 
