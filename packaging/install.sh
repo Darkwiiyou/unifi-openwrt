@@ -44,9 +44,9 @@ if [ "$1" != "--no-packages" ]; then
 		# its cable connection while Wi-Fi is down for a moment
 		# the same text as in the doctor (cmd/uow/doctor.go, swapWpad)
 		if command -v apk >/dev/null; then
-			apk update && { apk del $basic && apk add $full || { apk del $full; apk add $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start || die "swap failed, check that $basic is installed and that Wi-Fi works"
+			if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = $(NF-2) } END { exit (f+0 < 3072) }'; then apk update && { apk del $basic && apk add $full || { apk del $full; apk add $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi || die "no swap, or it failed: Check that $basic is installed and that Wi-Fi works"
 		else
-			opkg update && { opkg remove $basic && opkg install $full && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove $full; opkg install $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start || die "swap failed, check that $basic is installed and that Wi-Fi works"
+			if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = $(NF-2) } END { exit (f+0 < 3072) }'; then opkg update && { opkg remove $basic && opkg install $full && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove $full; opkg install $basic; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi || die "no swap, or it failed: Check that $basic is installed and that Wi-Fi works"
 		fi
 		pm_has "$full" || die "$full could not be installed, $basic restored"
 	fi

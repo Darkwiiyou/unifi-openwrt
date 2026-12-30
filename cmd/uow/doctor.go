@@ -616,7 +616,11 @@ func (d *doctor) hostapd(su openwrt.Setup) {
 		if len(missing) > 0 {
 			text += " and without " + strings.Join(missing, ", ")
 		}
-		d.warn("hostapd", text, "Over a cable, as the Wi-Fi restarts: "+swapWpad(su, full))
+		fix := fmt.Sprintf("Over a cable, as the Wi-Fi restarts (%d kB of flash space are free, %d kB are needed): %s", su.FreeKB, swapSpace, swapWpad(su, full))
+		if su.FreeKB < swapSpace {
+			fix = fmt.Sprintf("Free some flash space first. A swap for %s needs %d kB and %d kB are free. Without that room the AP can end up without hostapd", full, swapSpace, su.FreeKB)
+		}
+		d.warn("hostapd", text, fix)
 	case len(missing) > 0:
 		d.warn("hostapd", "It has no "+strings.Join(missing, ", "), "Install a full wpad, for example wpad-mbedtls (README, Requirements)")
 	default:
@@ -638,6 +642,13 @@ func install(su openwrt.Setup, pkg string) string {
 	return "opkg update && opkg install " + pkg
 }
 
+// swapSpace is the free flash space, in kB, that the swap of a basic wpad needs.
+// Measured on x86/64 with OpenWrt 25.12.6, the largest of three releases: The
+// full package takes 1900 kB and the basic one 1112 kB. Removing the basic one
+// frees nothing when it is part of the image, and removing a full one that was
+// cut off may free nothing either.
+const swapSpace = 3072
+
 const startWpad = " && /etc/init.d/wpad enable && /etc/init.d/wpad start"
 
 // swapWpad replaces the basic wpad: Nothing is removed without fresh package
@@ -647,11 +658,17 @@ const startWpad = " && /etc/init.d/wpad enable && /etc/init.d/wpad start"
 // full flash cut off, so hostapd has to run (hostapd -v prints its version and
 // exits with 1). Removing the basic one stops the wpad service. install.sh, the
 // package's postinst and docs/packaging.md have the same text (TestSwapText).
+// Without room for both packages the way back can fail too, so it does not start.
 func swapWpad(su openwrt.Setup, full string) string {
+	var swap string
 	if su.APK {
-		return fmt.Sprintf("apk update && { apk del %[1]s && apk add %[2]s || { apk del %[2]s; apk add %[1]s; }; }", su.BasicWpad, full) + startWpad
+		swap = fmt.Sprintf("apk update && { apk del %[1]s && apk add %[2]s || { apk del %[2]s; apk add %[1]s; }; }", su.BasicWpad, full)
+	} else {
+		swap = fmt.Sprintf("opkg update && { opkg remove %[1]s && opkg install %[2]s && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove %[2]s; opkg install %[1]s; }; }", su.BasicWpad, full)
 	}
-	return fmt.Sprintf("opkg update && { opkg remove %[1]s && opkg install %[2]s && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove %[2]s; opkg install %[1]s; }; }", su.BasicWpad, full) + startWpad
+	// /%/ and $(NF-2), as df puts a long device name on a line of its own
+	return fmt.Sprintf("if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%%/ { f = $(NF-2) } END { exit (f+0 < %[1]d) }'; then %[2]s; else echo 'Not started: The swap needs %[1]d kB of free flash space'; false; fi",
+		swapSpace, swap+startWpad)
 }
 
 // reinstallWpad is for a hostapd that is installed and does not run.

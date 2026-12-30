@@ -31,6 +31,7 @@ for f in /lib/apk/packages/wpad*.list /lib/apk/packages/hostapd*.list /usr/lib/o
   case $f in *hostapd-common.list|*hostapd-utils.list) continue;; esac
   [ -e "$f" ] && { f=${f##*/}; echo "wpad ${f%.list}"; break; }
 done
+{ df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = $(NF-2) } END { print "free", f+0 }'
 ip -4 route show default 2>/dev/null | awk '$1=="default" { for (i=2; i<NF; i++) { if ($i=="via") gw=$(i+1); if ($i=="dev") dev=$(i+1) } print "route", dev, gw; exit }'
 { ip -4 addr show br-lan.1 2>/dev/null; ip -4 addr show br-lan 2>/dev/null; } | sed -n 's/.*inet \([0-9./]*\).*/net \1/p'
 echo wireless
@@ -52,6 +53,7 @@ type Setup struct {
 	HostapdRuns bool   // hostapd -v prints its version
 	Wpad        string // the installed wpad or hostapd package
 	BasicWpad   string // the same, if it is a basic one
+	FreeKB      int    // free flash space (/overlay, or / without one)
 	RouteDev    string // interface of the IPv4 default route
 	Gateway     string // its gateway, "" without one
 	// FailedRadios: wifi-devices that netifd has given up setting up
@@ -99,6 +101,8 @@ func parseSetup(out string) Setup {
 			case "veth":
 				s.Veth = true
 			}
+		case "free":
+			s.FreeKB = atoi32(f[1])
 		case "wpad":
 			s.Wpad = f[1]
 			if strings.Contains(s.Wpad, "-basic") {

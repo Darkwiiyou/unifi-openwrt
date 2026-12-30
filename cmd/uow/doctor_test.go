@@ -54,7 +54,7 @@ func (c *silentConn) Close() error                { c.closed++; return nil }
 const (
 	doctorTestKey = "00112233445566778899aabbccddeeff"
 	goodUCI       = "unifi-openwrt.main=unifi\nunifi-openwrt.main.enabled='1'\nunifi-openwrt.main.model='U7PG2'\nunifi-openwrt.main.inform_url='http://192.0.2.1:8080/inform'\n"
-	goodSetup     = "bridge\nboot\nhave hostapd\nhave hostapd_runs\nhave hostapd_cli\nhave nft\nhave apk\nhave veth\nroute br-lan 192.0.2.1\nnet 192.0.2.2/24\n"
+	goodSetup     = "bridge\nboot\nhave hostapd\nhave hostapd_runs\nhave hostapd_cli\nhave nft\nhave apk\nhave veth\nfree 50000\nroute br-lan 192.0.2.1\nnet 192.0.2.2/24\n"
 	goodFeatures  = "radius\n11r\n11k\n11v\nciphers:phy0\nccmp:phy0\n"
 	goodCollect   = `=== board
 {"model":"Test AP"}
@@ -292,7 +292,15 @@ func TestDoctorChecks(t *testing.T) {
 			replace(setup, "have apk\n", "")(a)
 			a.setup += "wpad wpad-basic-mbedtls\n"
 		}, "FAIL  hostapd: |opkg update && opkg remove wpad-basic-mbedtls && opkg install wpad-basic-mbedtls && /etc/init.d/wpad enable"},
-		{"basic", func(a *doctorAP) { a.setup += "wpad wpad-basic-mbedtls\n"; a.features = "11r\n" }, "WARN  hostapd: |without 802.11k, 802.11v, WPA-Enterprise. Fix: Over a cable, as the Wi-Fi restarts: apk update && { apk del wpad-basic-mbedtls && apk add wpad-mbedtls || { apk del wpad-mbedtls; apk add wpad-basic-mbedtls; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start"},
+		{"basic", func(a *doctorAP) { a.setup += "wpad wpad-basic-mbedtls\n"; a.features = "11r\n" }, "WARN  hostapd: |without 802.11k, 802.11v, WPA-Enterprise. Fix: Over a cable, as the Wi-Fi restarts (50000 kB of flash space are free, 3072 kB are needed): if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = $(NF-2) } END { exit (f+0 < 3072) }'; then apk update && { apk del wpad-basic-mbedtls && apk add wpad-mbedtls || { apk del wpad-mbedtls; apk add wpad-basic-mbedtls; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi"},
+		{"basic, just enough space", func(a *doctorAP) {
+			replace(setup, "free 50000", "free 3072")(a)
+			a.setup += "wpad wpad-basic-mbedtls\n"
+		}, "WARN  hostapd: |(3072 kB of flash space are free, 3072 kB are needed): if { df"},
+		{"basic, little space", func(a *doctorAP) {
+			replace(setup, "free 50000", "free 3071")(a)
+			a.setup += "wpad wpad-basic-mbedtls\n"
+		}, "WARN  hostapd: |Fix: Free some flash space first. A swap for wpad-mbedtls needs 3072 kB and 3071 kB are free."},
 		{"basic with opkg", func(a *doctorAP) {
 			a.setup = strings.Replace(a.setup, "have apk\n", "", 1) + "wpad wpad-basic-wolfssl\n"
 		}, "WARN  hostapd: |opkg update && { opkg remove wpad-basic-wolfssl && opkg install wpad-wolfssl && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove wpad-wolfssl; opkg install wpad-basic-wolfssl; }; } && /etc/init.d/wpad enable"},
@@ -522,13 +530,8 @@ func TestSwapWpad(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			grep, err := exec.LookPath("grep")
-			if err != nil {
-				t.Skip("no grep")
-			}
-			if err := os.Symlink(grep, filepath.Join(dir, "grep")); err != nil {
-				t.Fatal(err)
-			}
+			linkTools(t, dir, "grep", "awk")
+			stub("df", dfStub("/dev/loop0", 3072))
 			stub(tool, `case "$1" in del|remove) set -- remove "$2";; add|install) set -- add "$2";; esac
 case "$2" in wpad-basic-mbedtls) set -- "$1 basic";; wpad-mbedtls) set -- "$1 full";; esac
 echo "$1" >> `+dir+`/calls
@@ -552,6 +555,74 @@ exit 1
 	}
 }
 
+func linkTools(t *testing.T, dir string, tools ...string) {
+	t.Helper()
+	for _, tool := range tools {
+		p, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skip("no " + tool)
+		}
+		if err := os.Symlink(p, filepath.Join(dir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// dfStub answers df -k as busybox does for a file system with free kB.
+func dfStub(dev string, free int) string {
+	return fmt.Sprintf("echo 'Filesystem           1K-blocks      Used Available Use%% Mounted on'\nprintf '%%b 60000 1000 %d 2%%%% /overlay\\n' '%s'\n", free, dev)
+}
+
+// Without room the swap does not start: No package command runs, one line says
+// why and the exit code is not 0.
+func TestSwapNeedsSpace(t *testing.T) {
+	const refused = "Not started: The swap needs 3072 kB of free flash space\n"
+	for _, tc := range []struct {
+		name, df string
+		starts   bool
+	}{
+		{"enough", dfStub("/dev/loop0", 3072), true},
+		{"too little", dfStub("/dev/loop0", 3071), false},
+		{"full", dfStub("/dev/loop0", 0), false},
+		{"long device name", dfStub("/dev/a-device-with-a-long-name\\n", 50000), true},
+		{"long device name, too little", dfStub("/dev/a-device-with-a-long-name\\n", 1500), false},
+		{"no /overlay", `[ "$2" = /overlay ] && { echo "df: /overlay: No such file or directory" >&2; exit 1; }` + "\n" + dfStub("/dev/root", 50000), true},
+		{"no /overlay, too little", `[ "$2" = /overlay ] && exit 1` + "\n" + dfStub("/dev/root", 1500), false},
+		{"df fails", "exit 1\n", false},
+	} {
+		for _, tool := range []string{"apk", "opkg"} {
+			dir := t.TempDir()
+			linkTools(t, dir, "grep", "awk")
+			for name, body := range map[string]string{"df": tc.df, tool: "echo ran >> " + dir + "/calls\n",
+				"hostapd": "echo hostapd v2.12-devel\nexit 1\n", "wpad": ""} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			su := openwrt.Setup{APK: tool == "apk", BasicWpad: "wpad-basic-mbedtls"}
+			cmd := exec.Command("/bin/sh", "-c", strings.ReplaceAll(swapWpad(su, "wpad-mbedtls"), "/etc/init.d/", dir+"/"))
+			cmd.Env = []string{"PATH=" + dir}
+			out, err := cmd.Output()
+			_, noCalls := os.Stat(filepath.Join(dir, "calls"))
+			if tc.starts && (err != nil || noCalls != nil || len(out) > 0) {
+				t.Errorf("%s, %s: %v, %v, %q", tool, tc.name, err, noCalls, out)
+			}
+			if !tc.starts && (err == nil || noCalls == nil || string(out) != refused) {
+				t.Errorf("%s, %s: %v, package command ran %v, %q", tool, tc.name, err, noCalls == nil, out)
+			}
+		}
+	}
+}
+
+func TestDoctorNoSwapWithoutSpace(t *testing.T) {
+	a := newDoctorAP(t)
+	a.setup = strings.Replace(a.setup, "free 50000", "free 1500", 1) + "wpad wpad-basic-mbedtls\n"
+	out, code := a.run()
+	if code != 0 || !strings.Contains(out, "1500 kB are free") || strings.Contains(out, "apk del") {
+		t.Errorf("exit code %d\n%s", code, out)
+	}
+}
+
 // The installer runs, and the package and its documentation print, the same
 // command as the doctor.
 func TestSwapText(t *testing.T) {
@@ -560,7 +631,6 @@ func TestSwapText(t *testing.T) {
 		apk, opkg         bool
 	}{
 		{"packaging/install.sh", "$basic", "$full", true, true},
-		{"packaging/openwrt/unifi-openwrt/Makefile", "$$b", "$$n", true, true},
 		{"docs/packaging.md", "wpad-basic-mbedtls", "wpad-mbedtls", true, false}, // apk only
 	} {
 		b, err := os.ReadFile(filepath.Join("..", "..", tc.file))
@@ -572,6 +642,38 @@ func TestSwapText(t *testing.T) {
 			if (apk && tc.apk || !apk && tc.opkg) && !strings.Contains(string(b), want) {
 				t.Errorf("%s does not have: %s", tc.file, want)
 			}
+		}
+	}
+}
+
+// The hint of the package's postinst, as the shell prints it.
+func TestSwapTextPostinst(t *testing.T) {
+	b, err := os.ReadFile("../../packaging/openwrt/unifi-openwrt/Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, loop, _ := strings.Cut(strings.ReplaceAll(string(b), "$$", "$"), "\nfor f in /lib/apk/packages/wpad-basic")
+	loop, _, ok := strings.Cut(loop, "\ndone\n")
+	if !ok {
+		t.Fatal("the hint is not there")
+	}
+	loop = "for f in /lib/apk/packages/wpad-basic" + loop + "\ndone\n"
+	for _, list := range []string{"/lib/apk/packages/", "/usr/lib/opkg/info/"} {
+		root, bin := t.TempDir(), t.TempDir()
+		linkTools(t, bin, "sed")
+		if err := os.MkdirAll(root+list, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(root+list+"wpad-basic-mbedtls.list", nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.NewReplacer("/usr/lib/opkg/", root+"/usr/lib/opkg/", "/lib/apk/", root+"/lib/apk/").Replace(loop)
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = []string{"PATH=" + bin}
+		out, err := cmd.CombinedOutput()
+		want := swapWpad(openwrt.Setup{APK: strings.Contains(list, "apk"), BasicWpad: "wpad-basic-mbedtls"}, "wpad-mbedtls")
+		if err != nil || !strings.Contains(string(out), "unifi-openwrt:   "+want+"\n") {
+			t.Errorf("%s: %v\n%s\nwant %s", list, err, out, want)
 		}
 	}
 }

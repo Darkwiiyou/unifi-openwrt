@@ -290,7 +290,8 @@ part of this repository.
   `wpad-basic-*`: Needed for 802.11k/v and the runtime deny
   list. Swap it over a cable with the command that `uow -doctor` prints (the
   installer does this for you). It puts the basic one back when the full one
-  cannot be installed, and starts the `wpad` service again.
+  cannot be installed, and starts the `wpad` service again. With less than
+  3072 kB of free flash space the swap does not start.
 - `hostapd-utils` (immediate block/unblock), `kmod-nft-bridge` (guest
   isolation with bridge connection tracking), `kmod-veth` (fast roaming
   with UniFi APs). Prefer a separate guest VLAN, unless you use the

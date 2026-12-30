@@ -15,10 +15,10 @@ import (
 )
 
 func TestParseSetup(t *testing.T) {
-	got := parseSetup("bridge\nhave hostapd\nhave hostapd_cli\nhave nft\nhave apk\nboot\nhave veth\nhave hostapd_runs\nwpad wpad-basic-mbedtls\n" +
+	got := parseSetup("bridge\nhave hostapd\nhave hostapd_cli\nhave nft\nhave apk\nboot\nhave veth\nhave hostapd_runs\nfree 1500\nwpad wpad-basic-mbedtls\n" +
 		"route br-lan 192.0.2.1\nnet 192.0.2.2/24\nnet nonsense\nwireless\n" +
 		`{"radio2":{"up":false,"retry_setup_failed":true},"radio0":{"up":false,"retry_setup_failed":true},"radio1":{"up":false,"pending":true},"radio3":{"disabled":true,"retry_setup_failed":true}}`)
-	want := Setup{Bridge: true, Hostapd: true, HostapdRuns: true, Wpad: "wpad-basic-mbedtls", HostapdCLI: true, NFT: true, APK: true, Boot: true, Veth: true, FailedRadios: []string{"radio0", "radio2"}, BasicWpad: "wpad-basic-mbedtls",
+	want := Setup{Bridge: true, Hostapd: true, HostapdRuns: true, FreeKB: 1500, Wpad: "wpad-basic-mbedtls", HostapdCLI: true, NFT: true, APK: true, Boot: true, Veth: true, FailedRadios: []string{"radio0", "radio2"}, BasicWpad: "wpad-basic-mbedtls",
 		RouteDev: "br-lan", Gateway: "192.0.2.1", Nets: []netip.Prefix{netip.MustParsePrefix("192.0.2.2/24")}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
@@ -74,6 +74,9 @@ case "$*" in
 *) exit 1;;
 esac
 `)
+	stub("df", `[ "$2" = /overlay ] && { echo "no /overlay" >&2; exit 1; }
+printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\n/dev/a-device-with-a-long-name\n 60000 1000 50000 2%% /\n'
+`)
 	stub("ubus", `echo "ubus $*" >> `+calls+`
 echo '{"radio0": {"up": false, "retry_setup_failed": true}}'
 `)
@@ -95,7 +98,7 @@ echo '{"radio0": {"up": false, "retry_setup_failed": true}}'
 		}
 		return parseSetup(string(out))
 	}
-	want := Setup{Hostapd: true, HostapdRuns: true, NFT: true, APK: true, RouteDev: "br-lan", Gateway: "192.0.2.1",
+	want := Setup{Hostapd: true, HostapdRuns: true, FreeKB: 50000, NFT: true, APK: true, RouteDev: "br-lan", Gateway: "192.0.2.1",
 		FailedRadios: []string{"radio0"}, Nets: []netip.Prefix{netip.MustParsePrefix("192.0.2.2/24")}}
 	if got := run(); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)

@@ -114,8 +114,8 @@ for f in /lib/apk/packages/wpad-basic*.list /lib/apk/packages/hostapd-basic*.lis
 	echo "unifi-openwrt: $$b is a basic hostapd; a full one is recommended (802.11k/v, WPA-Enterprise, deny list):"
 	n=$$(echo $$b | sed 's/-basic//')
 	case "$$f" in
-	/lib/apk/*) echo "unifi-openwrt:   apk update && { apk del $$b && apk add $$n || { apk del $$n; apk add $$b; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start" ;;
-	*) echo "unifi-openwrt:   opkg update && { opkg remove $$b && opkg install $$n && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove $$n; opkg install $$b; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start" ;;
+	/lib/apk/*) echo "unifi-openwrt:   if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = \$$(NF-2) } END { exit (f+0 < 3072) }'; then apk update && { apk del $$b && apk add $$n || { apk del $$n; apk add $$b; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi" ;;
+	*) echo "unifi-openwrt:   if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = \$$(NF-2) } END { exit (f+0 < 3072) }'; then opkg update && { opkg remove $$b && opkg install $$n && hostapd -v 2>&1 | grep -q 'hostapd v' || { opkg remove $$n; opkg install $$b; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi" ;;
 	esac
 	echo "unifi-openwrt:   (Wi-Fi restarts: Do it over a cable)"
 done

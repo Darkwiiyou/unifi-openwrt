@@ -919,7 +919,7 @@ commands that write.
 | `br-lan` | The bridge, its MAC and IPv4 address (`Collect`), and the `-mac` of the running daemon, which must be the same |
 | `gateway` | The IPv4 default route and the addresses of `br-lan`. Shared-LAN guests also need the gateway's neighbour entry and bridge port, which are not checked: The daemon's own look pings for them |
 | `radios`, `radios off` | `Collect`: Section, band and chip, and the radios disabled in UCI. `retry_setup_failed` in `ubus call network.wireless status` = netifd gave up starting a radio |
-| `hostapd`, `iw` | `Features` (802.11k, 802.11v, 802.11r, RADIUS, the ciphers in `iw phy`), whether `hostapd -v` prints a version, and the package lists for a basic build |
+| `hostapd`, `iw` | `Features` (802.11k, 802.11v, 802.11r, RADIUS, the ciphers in `iw phy`), whether `hostapd -v` prints a version, the package lists for a basic build, and the free space of `/overlay` (or `/`): Below 3072 kB no swap command is printed |
 | `hostapd-utils`, `nftables` | `hostapd_cli` and `nft` in `PATH` |
 | `kmod-nft-bridge`, `kmod-veth` | The loaded module or its file. For veth also `modules.builtin`, the relay's own `uowft` interface and the package list. The daemon itself makes a veth pair to find out |
 

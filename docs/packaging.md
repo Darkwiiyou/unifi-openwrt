@@ -67,10 +67,11 @@ choose the TLS library for you and would conflict with the `wpad-basic-*` that i
 ship. If a basic variant is installed, the install script says so. To swap it, use
 a cable, as the Wi-Fi restarts. The command puts the basic package back when the
 full one cannot be installed. Removing a package stops the `wpad` service, so it is
-enabled and started again:
+enabled and started again. With less than 3072 kB of free flash space the swap does not
+start, because the way back could fail too:
 
 ```sh
-apk update && { apk del wpad-basic-mbedtls && apk add wpad-mbedtls || { apk del wpad-mbedtls; apk add wpad-basic-mbedtls; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start
+if { df -k /overlay 2>/dev/null || df -k /; } | awk '/%/ { f = $(NF-2) } END { exit (f+0 < 3072) }'; then apk update && { apk del wpad-basic-mbedtls && apk add wpad-mbedtls || { apk del wpad-mbedtls; apk add wpad-basic-mbedtls; }; } && /etc/init.d/wpad enable && /etc/init.d/wpad start; else echo 'Not started: The swap needs 3072 kB of free flash space'; false; fi
 ```
 
 Optional extras: `usteer` (band steering), `alsa-utils` (Locate beep), `snmpd`.
