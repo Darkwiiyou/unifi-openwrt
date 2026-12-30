@@ -61,7 +61,7 @@ body:
     attributes:
       label: unifi-openwrt version
       description: "From `apk list -I unifi-openwrt`, or the commit you built."
-      placeholder: "0.6.0"
+      placeholder: "0.6.1"
   - type: textarea
     id: more
     attributes:
