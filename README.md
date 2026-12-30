@@ -274,7 +274,7 @@ part of this repository.
 ## Requirements
 
 - OpenWrt with `apk` or `opkg` (tested: 25.12, 24.10 and 23.05). The daemon is a static Go
-  binary of 8-10 MB: APs with 16 MB of flash usually do not have room.
+  binary of 10 to 11 MB: APs with 16 MB of flash usually do not have room.
   It uses 12 to 15 MB of RAM, measured on an AP with two radios. 128 MB of
   RAM is enough. 64 MB is untested and likely too little next to the Wi-Fi
   drivers and the full `wpad`.

@@ -943,7 +943,7 @@ func sections(out []byte) *secMap {
 		buf.Reset()
 	}
 	sc := bufio.NewScanner(bytes.NewReader(out))
-	sc.Buffer(make([]byte, 1<<20), 8<<20)
+	sc.Buffer(make([]byte, 4<<10), 8<<20) // grows as needed: 1 MiB up front cost a collection per reading
 	for sc.Scan() {
 		line := sc.Text()
 		if name, ok := strings.CutPrefix(line, "=== "); ok {
