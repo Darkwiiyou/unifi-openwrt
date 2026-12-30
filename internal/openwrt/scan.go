@@ -5,6 +5,7 @@ package openwrt
 import (
 	"bufio"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strconv"
@@ -80,12 +81,15 @@ N=%[2]d
 phy=$(cat /sys/class/net/$IF/phy80211/name) || exit 1
 iw dev $IF survey dump; echo @@SCAN@@
 set -- $(iw phy $phy info | awk '/^[ \t]+\* [0-9]+(\.[0-9]+)? MHz/ && !/disabled/ {print int($2)}')
+t=0; f=0
 while [ $# -gt 0 ]; do
 	chunk="$1"; shift
 	i=1; while [ $i -lt $N ] && [ $# -gt 0 ]; do chunk="$chunk $1"; shift; i=$((i+1)); done
-	iw dev $IF scan freq $chunk ap-force 2>/dev/null || { sleep 1; iw dev $IF scan freq $chunk ap-force 2>/dev/null; }
+	t=$((t+1))
+	iw dev $IF scan freq $chunk ap-force 2>/dev/null || { sleep 1; iw dev $IF scan freq $chunk ap-force 2>/dev/null; } || f=$((f+1))
 	sleep 0.3 2>/dev/null || sleep 1
 done
+echo; echo "@@STEPS $f $t@@"
 echo @@SURVEY@@; iw dev $IF survey dump`, iface, perStep))
 	if err != nil {
 		return nil, nil, fmt.Errorf("scan %s: %v (%s)", iface, err, firstLine(string(out)))
@@ -95,6 +99,14 @@ echo @@SURVEY@@; iw dev $IF survey dump`, iface, perStep))
 	scan, after, ok2 := strings.Cut(rest, "@@SURVEY@@")
 	if !ok1 || !ok2 {
 		return nil, nil, fmt.Errorf("scan %s: unexpected output", iface)
+	}
+	// A step that failed twice (a busy radio: -16) printed nothing. A scan
+	// where every step failed is no scan, and not an empty band.
+	if failed, steps, ok := scanSteps(scan); ok && failed > 0 {
+		if failed == steps {
+			return nil, nil, fmt.Errorf("scan %s: Every one of the %d steps failed (is the radio busy?)", iface, steps)
+		}
+		log.Printf("scan %s: %d of %d steps failed, their channels are missing from this scan", iface, failed, steps)
 	}
 	// each step prints the whole cache: keep the newest copy of each BSS
 	// (the kernel drops entries after 30 s, so a final dump would lose the
@@ -111,6 +123,18 @@ echo @@SURVEY@@; iw dev $IF survey dump`, iface, perStep))
 		bss = append(bss, b)
 	}
 	return bss, SurveyDelta(ParseSurvey(before), ParseSurvey(after)), nil
+}
+
+// scanSteps reads the "@@STEPS failed total@@" line of the scan script.
+func scanSteps(out string) (failed, steps int, ok bool) {
+	_, rest, found := strings.Cut(out, "@@STEPS ")
+	if !found {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(rest, "%d %d@@", &failed, &steps); err != nil || steps < 1 || failed < 0 || failed > steps {
+		return 0, 0, false
+	}
+	return failed, steps, true
 }
 
 func ifaceSafe(s string) bool {

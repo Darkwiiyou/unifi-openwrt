@@ -134,3 +134,24 @@ func TestSplitBands(t *testing.T) {
 		t.Errorf("split: %+v", res)
 	}
 }
+
+func TestScanSteps(t *testing.T) {
+	for _, c := range []struct {
+		in            string
+		failed, steps int
+		ok            bool
+	}{
+		{"BSS 02:00:00:00:00:01(on x)\n\n@@STEPS 0 9@@\n", 0, 9, true},
+		{"\n@@STEPS 9 9@@\n", 9, 9, true},
+		{"\n@@STEPS 2 9@@\n", 2, 9, true},
+		{"no marker", 0, 0, false},
+		{"@@STEPS 10 9@@", 0, 0, false},
+		{"@@STEPS x y@@", 0, 0, false},
+		{"@@STEPS 0 0@@", 0, 0, false},
+	} {
+		f, s, ok := scanSteps(c.in)
+		if f != c.failed || s != c.steps || ok != c.ok {
+			t.Errorf("scanSteps(%q) = %d %d %v, want %d %d %v", c.in, f, s, ok, c.failed, c.steps, c.ok)
+		}
+	}
+}
