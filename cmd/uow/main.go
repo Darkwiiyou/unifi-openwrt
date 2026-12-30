@@ -453,7 +453,7 @@ func main() {
 				runAction(ap, a, &guests)
 			}
 		}
-		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, cfgPath)) {
+		if ap != nil && (x.S.CfgVersion != cfgBefore || checkEnterprise(ap, cfgPath, &guests)) {
 			resyncAP(ap, &guests, cfgPath, *apply, api, base, x.S.InformURL, x.S.Blocked)
 			lastBan = time.Time{} // a wifi reload drops hostapd's bans
 		}
@@ -835,6 +835,7 @@ func resyncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bo
 func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool, api *unifiapi.Client, base unifiapi.Health, informURL string, blocked []string) {
 	syncUsers(ap, cfgPath, apply)
 	defer guests.applied()
+	afterApplyWait = false // a new sync supersedes a postponed check
 	// This read can be empty even if the retry probe just saw a radio.
 	// Leave the schedules, ACLs and interface-dependent services alone too.
 	// The guest rules stay as they are (see guests.synced).
@@ -995,6 +996,7 @@ func syncAP(ap *openwrt.Client, guests *guestRuntime, cfgPath string, apply bool
 	if r2, err := plan(ap, cfgPath); err == nil {
 		if r2.NoRadios {
 			waitForRadios()
+			afterApplyWait = true
 			return
 		}
 		log.Printf("after apply: %d change(s) left", len(r2.Ops))

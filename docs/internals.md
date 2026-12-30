@@ -537,7 +537,8 @@ directory. Code: `internal/openwrt/acs.go`, `cmd/uow/acs.go`. Measured:
 After a confirmed apply the daemon plans once more and logs how many changes
 are left. More than none means the plan was made from a reading of the AP
 that did not hold (its radios were starting): It plans again 30 s later, at
-most twice in a row.
+most twice in a row. If the AP reports no radios during the check, the first
+reading that shows radios finishes that same check, with the same limit.
 
 ### Feature probe
 

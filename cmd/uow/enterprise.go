@@ -21,6 +21,7 @@ var (
 	enterpriseWait    time.Duration      // 0 = no WLAN is waiting
 	enterpriseNext    time.Time          // the next retry
 	waitingForRadios  bool
+	afterApplyWait    bool // the missing read was a check of a confirmed apply
 )
 
 func startRetry() {
@@ -44,6 +45,7 @@ func noteEnterprise(deferred string) {
 	if waitingForRadios {
 		log.Print("PLAN: The AP reports radios again")
 		waitingForRadios = false
+		afterApplyWait = false
 		enterpriseWait = 0
 	}
 	switch {
@@ -56,15 +58,27 @@ func noteEnterprise(deferred string) {
 	}
 }
 
-// checkEnterprise reads the capabilities again when a retry is due. It
-// changes and logs nothing. Once the radios return, the rest of the plan
-// can proceed even if Enterprise WLANs still have to wait.
-func checkEnterprise(ap *openwrt.Client, cfgPath string) bool {
+// checkEnterprise reads the capabilities again when a retry is due.
+// Once the radios return, the rest of the plan can proceed even if
+// Enterprise WLANs still have to wait.
+func checkEnterprise(ap *openwrt.Client, cfgPath string, guests *guestRuntime) bool {
 	if enterpriseWait == 0 || time.Now().Before(enterpriseNext) {
 		return false
 	}
 	r, err := plan(ap, cfgPath)
 	enterpriseWait = min(2*enterpriseWait, enterpriseWaitMax)
 	enterpriseNext = time.Now().Add(enterpriseWait)
-	return err == nil && !r.NoRadios && (waitingForRadios || r.EnterpriseDeferred == "")
+	if err != nil || r.NoRadios {
+		return false
+	}
+	if afterApplyWait {
+		// This is the missing check, not a new configuration. Leftover
+		// changes still have to go through the two-try limit.
+		afterApplyWait = false
+		noteEnterprise(r.EnterpriseDeferred)
+		guests.synced()
+		replanAfter(len(r.Ops))
+		return false
+	}
+	return waitingForRadios || r.EnterpriseDeferred == ""
 }

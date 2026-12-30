@@ -61,7 +61,10 @@ aaa.1.radius.auth.1.secret=example-auth
 	return command, state
 }
 
-func resetWait() { enterpriseWait, enterpriseNext, waitingForRadios = 0, time.Time{}, false }
+func resetWait() {
+	enterpriseWait, enterpriseNext, waitingForRadios = 0, time.Time{}, false
+	afterApplyWait = false
+}
 
 // ubusRadio answers every call and shows one 2.4 GHz radio.
 const ubusRadio = `[ "$2" = network.wireless ] && echo '{"radio0":{"config":{"band":"2g"}}}' || echo '{}'`
@@ -84,7 +87,7 @@ func TestEnterpriseRetry(t *testing.T) {
 	}
 	const section = "wireless.unifi_radio0_1"
 
-	if checkEnterprise(ap, cfg) {
+	if checkEnterprise(ap, cfg, guests) {
 		t.Error("retry without a waiting WLAN")
 	}
 	s := sync()
@@ -105,7 +108,7 @@ func TestEnterpriseRetry(t *testing.T) {
 	out.Reset()
 	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, enterpriseWaitMax, enterpriseWaitMax} {
 		enterpriseNext = time.Now()
-		if checkEnterprise(ap, cfg) {
+		if checkEnterprise(ap, cfg, guests) {
 			t.Fatal("planned again after another failed read")
 		}
 		if d := time.Until(enterpriseNext); d < want-5*time.Second || d > want {
@@ -115,7 +118,7 @@ func TestEnterpriseRetry(t *testing.T) {
 	// The AP answers but shows no radio: netifd is restarting.
 	command("ubus", "echo '{}'")
 	enterpriseNext = time.Now()
-	if checkEnterprise(ap, cfg) {
+	if checkEnterprise(ap, cfg, guests) {
 		t.Error("planned again from a read without a radio")
 	}
 	if enterpriseWait != enterpriseWaitMax || time.Until(enterpriseNext) < enterpriseWaitMax-5*time.Second {
@@ -128,15 +131,15 @@ func TestEnterpriseRetry(t *testing.T) {
 	// A radio that is switched off is a radio.
 	command("ubus", strings.Replace(ubusRadio, `{"config"`, `{"disabled":true,"config"`, 1))
 	enterpriseNext = time.Now()
-	if !checkEnterprise(ap, cfg) {
+	if !checkEnterprise(ap, cfg, guests) {
 		t.Error("a radio that is off does not count as one")
 	}
 	command("ubus", ubusRadio)
-	if checkEnterprise(ap, cfg) {
+	if checkEnterprise(ap, cfg, guests) {
 		t.Error("retry before it is due")
 	}
 	enterpriseNext = time.Now()
-	if !checkEnterprise(ap, cfg) {
+	if !checkEnterprise(ap, cfg, guests) {
 		t.Fatal("no new plan after a good read")
 	}
 	s = sync()
@@ -146,14 +149,14 @@ func TestEnterpriseRetry(t *testing.T) {
 	if s := sync(); strings.Contains(s, "ENTERPRISE:") {
 		t.Errorf("logged the end of the wait twice:\n%s", s)
 	}
-	if enterpriseNext = time.Now(); checkEnterprise(ap, cfg) {
+	if enterpriseNext = time.Now(); checkEnterprise(ap, cfg, guests) {
 		t.Error("retry after the good read")
 	}
 	// Reading the uci fails: No plan, so no answer either.
 	noteEnterprise("example cause")
 	enterpriseNext = time.Now()
 	command("uci", "exit 1")
-	if checkEnterprise(ap, cfg) {
+	if checkEnterprise(ap, cfg, guests) {
 		t.Error("planned again without the AP's uci")
 	}
 }
@@ -174,7 +177,7 @@ func TestNoRadios(t *testing.T) {
 	}
 	retry := func() bool {
 		enterpriseNext = time.Now()
-		return checkEnterprise(ap, cfg)
+		return checkEnterprise(ap, cfg, guests)
 	}
 
 	command("ubus", "echo '{}'")
@@ -207,6 +210,30 @@ func TestNoRadios(t *testing.T) {
 	sync()
 	if enterpriseWait != 0 || !strings.Contains(out.String(), ".auth_server") {
 		t.Errorf("did not resume planning:\n%s", out.String())
+	}
+}
+
+func TestPostApplyRadioRetry(t *testing.T) {
+	command, state := enterpriseAP(t)
+	cfg := filepath.Join(state, "system_cfg.txt")
+	ap := openwrt.NewClient(openwrt.Target{Addr: "local"})
+	guests, _ := newGuestRuntime(t, false)
+	defer func(at time.Time, tries int) { replanAt, replanTries = at, tries }(replanAt, replanTries)
+	replanAfter(0)
+	for i := 1; i <= 3; i++ {
+		waitForRadios()
+		afterApplyWait = true
+		replanAt = time.Time{}
+		command("ubus", "echo '{}'")
+		enterpriseNext = time.Now()
+		if checkEnterprise(ap, cfg, guests) || !afterApplyWait || !replanAt.IsZero() {
+			t.Fatal("empty read consumed a try")
+		}
+		command("ubus", ubusRadio)
+		enterpriseNext = time.Now()
+		if checkEnterprise(ap, cfg, guests) || waitingForRadios || replanTries != min(i, 2) || replanAt.IsZero() != (i > 2) {
+			t.Fatalf("attempt %d: %d tries, next %v", i, replanTries, replanAt)
+		}
 	}
 }
 

@@ -527,7 +527,7 @@ func (s *simAP) retry() {
 	enterpriseNext = time.Time{}
 	s.planWait = min(2*s.planWait, int(enterpriseWaitMax/time.Second))
 	s.planAt = s.t + s.planWait
-	if checkEnterprise(openwrt.NewFuncClient(s.command), s.path) {
+	if checkEnterprise(openwrt.NewFuncClient(s.command), s.path, s.run) {
 		s.sync()
 	}
 }
@@ -897,13 +897,13 @@ func TestGuestNoRadiosSequences(t *testing.T) {
 	}
 }
 
-// The read after an apply shows no radios: The plan is tried again.
+// The read after an apply shows no radios: The check is tried again.
 func TestGuestNoRadiosAfterApply(t *testing.T) {
 	s := newSim(t, 1)
 	s.noPlan = true
 	s.send(simOn("G1", 0))
-	if s.reloads == 0 || !waitingForRadios {
-		t.Errorf("%d reloads, waiting %v", s.reloads, waitingForRadios)
+	if s.reloads == 0 || !waitingForRadios || !afterApplyWait {
+		t.Errorf("%d reloads, waiting %v, check owed %v", s.reloads, waitingForRadios, afterApplyWait)
 	}
 }
 
