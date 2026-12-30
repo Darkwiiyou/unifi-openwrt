@@ -394,7 +394,7 @@ func (x *Session) setparam(r Reply, now time.Time, o *Outcome) {
 	if r.SystemCfg != "" {
 		o.Changed = true
 		path := filepath.Join(x.StateDir, "system_cfg.txt")
-		if err := os.WriteFile(path, []byte(r.SystemCfg), 0o600); err != nil {
+		if err := writeFileAtomic(path, []byte(r.SystemCfg), 0o600); err != nil {
 			ev += " (saving system_cfg failed: " + err.Error() + ")"
 		} else {
 			o.GuestConfigConfirmed = x.S.SystemCfgN == 0
@@ -768,4 +768,18 @@ func pruneHistory(dir string, n int) {
 	for _, name := range names[:max(0, len(names)-n)] {
 		os.Remove(filepath.Join(dir, name))
 	}
+}
+
+// writeFileAtomic writes data next to path and renames it into place, so a
+// reader or a power cut never sees half a file.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
