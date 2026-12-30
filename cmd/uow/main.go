@@ -397,7 +397,7 @@ func main() {
 		}
 		base, err = api.Health()
 		if err != nil {
-			log.Fatalf("health check failed, not starting: %v", err)
+			log.Fatalf("health check failed, not starting: %v (certificate problem: See -console-ca, or -health-every 0 switches the checks off)", err)
 		}
 		log.Printf("health: %s", fmtHealth(base))
 	} else {

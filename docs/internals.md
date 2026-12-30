@@ -475,9 +475,13 @@ are not UCI (nftables, tc, usteer, snmpd, hostapd runtime lists).
    The optional console API check verifies the certificate for the host
    given by `-console` and refuses redirects. For a private CA, pass
    `-console-ca file.pem` to use that bundle instead of the system roots.
-   An IP address must match an IP address in the certificate. The packaged
-   service disables these API checks with `-health-every 0`. The inform
-   connection uses its own trust settings.
+   An IP address must match an IP address in the certificate. Without a
+   certificate that verifies for that host, the daemon does not start. A
+   console's own certificate usually names `unifi.local` and not its LAN
+   address: Pass it with `-console-ca` and use `-console unifi.local`
+   (the name must resolve on that machine), or switch the checks off with
+   `-health-every 0`. The packaged service runs with `-health-every 0`.
+   The inform connection uses its own trust settings.
 
 When the controller no longer lists a WLAN, the translator deletes the
 sections it made for it (`unifi_<radio>_<N>`), as they hold the WLAN's key. It
@@ -616,7 +620,7 @@ or written.
 | `netconf`, `dhcpc`, `route`, `resolv` (management IP) | `network.lan` `proto dhcp` or `static` (`ipaddr`, `netmask`, `gateway`, `dns`). An explicit `proto none` leaves the LAN unnumbered so a separate management interface can own the default route. A static address other than the one the daemon reaches the AP on is refused |
 | `users.N` (site Device SSH Authentication, sha512-crypt) | Extra uid-0 logins in `/etc/passwd` / `/etc/shadow`. Only accounts listed in `/etc/unifi-openwrt/users` are touched, never root or system accounts |
 | `syslog.remote.*` | Plain: `logd` with `log_ip` / `log_port` / `log_proto`; encrypted: The daemon forwards itself ([Encrypted remote syslog](#encrypted-remote-syslog)) |
-| `snmp.*` (`version`, `community`, `user.N`) | `/etc/unifi-openwrt/snmpd.conf` (mode 600) and an snmpd procd instance. The version must be explicit and each selected version needs complete credentials. Invalid settings remove the managed configuration. After an upgrade, older files stay inactive until the daemon rewrites them from valid settings. OpenWrt's own `snmpd` service is stopped and disabled then, because it would hold port 161 with its default config. OpenWrt's `snmpd` package is `snmpd-nossl`, so SNMPv3 auth/priv is not available |
+| `snmp.*` (`version`, `community`, `user.N`) | `/etc/unifi-openwrt/snmpd.conf` (mode 600) and an snmpd procd instance. The version must be explicit and each selected version needs complete credentials. Invalid settings remove the managed configuration. After an upgrade, older files stay inactive until the daemon rewrites them from valid settings. OpenWrt's own `snmpd` service is stopped and disabled while a valid managed configuration exists, because it would hold port 161 with its default config. OpenWrt's `snmpd` package is `snmpd-nossl`, so SNMPv3 auth/priv is not available |
 | `ledbar.*` | LED colour and brightness ([Status LED](#status-led)) |
 
 Radios the controller remembers but the AP does not report are ignored (the
