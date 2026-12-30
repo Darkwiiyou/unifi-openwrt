@@ -20,7 +20,7 @@ body:
     attributes:
       label: OpenWrt version
       description: "From `cat /etc/openwrt_release`, or \"Snapshot\"."
-      placeholder: "25.12.6"
+      placeholder: "25.12.7"
     validations:
       required: true
   - type: input
