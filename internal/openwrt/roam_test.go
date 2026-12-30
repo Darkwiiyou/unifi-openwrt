@@ -101,6 +101,48 @@ func TestRoamAssist(t *testing.T) {
 	expect(300, snap(-80), 0)
 }
 
+// A client that left without a deauthentication stays listed with its last
+// signal, and its inactive time grows. One in power save is silent for a
+// while too, but it sends something now and then.
+func TestRoamAssistInactive(t *testing.T) {
+	const mac = "aa:00:00:00:00:01"
+	thr := map[string]int{"home|wifi0": -75}
+	run := func(inactive func(sec int) int) (sent []int, reads int) {
+		ra := &RoamAssist{}
+		for sec := 0; sec <= 300; sec += 10 {
+			s := &Snapshot{Radios: []Radio{{Band: "na", VAPs: []Radio{{Iface: "phy0-ap0", Mode: "Master", SSID: "home",
+				Stations: []Station{{MAC: mac, Signal: -80, Inactive: int64(inactive(sec)) * 1000}}}}}}}
+			send, _ := ra.Step(thr, s, time.Unix(1000+int64(sec), 0), func(string) (BSSInfo, error) {
+				reads++
+				return BSSInfo{WNM: map[string]bool{mac: true}}, nil
+			})
+			for range send {
+				sent = append(sent, sec)
+			}
+		}
+		return sent, reads
+	}
+	for _, tc := range []struct {
+		name     string
+		inactive func(sec int) int
+		want     []int
+	}{
+		{"active", func(int) int { return 0 }, []int{30, 90, 150, 210, 270}},
+		{"left before the first request", func(sec int) int { return max(0, sec-10) }, nil},
+		{"left after the first request", func(sec int) int { return max(0, sec-35) }, []int{30}},
+		// one frame every 50 s, the first at 9 s: Its age at a reading is 1, 11, 21, ...
+		{"asleep", func(sec int) int { return (sec + 41) % 50 }, []int{60, 120, 210, 270}},
+	} {
+		sent, reads := run(tc.inactive)
+		if !reflect.DeepEqual(sent, tc.want) {
+			t.Errorf("%s: requests at %v s, want %v", tc.name, sent, tc.want)
+		}
+		if reads != len(tc.want) {
+			t.Errorf("%s: hostapd read %d times for %d requests", tc.name, reads, len(tc.want))
+		}
+	}
+}
+
 func TestParseBSSInfo(t *testing.T) {
 	clients := []byte(`{"freq":5180,"clients":{
 		"AA:00:00:00:00:01":{"auth":true,"assoc":true,"rrm":[115,0,0,0,0],"extended_capabilities":[4,0,8,0,0,0,0,64]},

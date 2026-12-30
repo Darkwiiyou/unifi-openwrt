@@ -19,9 +19,16 @@ import (
 // RoamEvery while it stays below. Only a request: the client may stay
 // (minimum RSSI is the hard limit), and clients that did not announce BSS
 // transition are left alone.
+//
+// A client that left without a word stays in hostapd's list for minutes, with
+// its last signal. So a request waits while the AP has heard nothing from the
+// client for RoamIdle. A client in power save can be silent for longer. It
+// gets its request at the first reading after it sent something: RoamIdle is
+// more than the 10 s between two readings, so none of its frames is missed.
 const (
 	RoamAfter = 30 * time.Second
 	RoamEvery = time.Minute
+	RoamIdle  = 15 * time.Second
 )
 
 // BSSInfo is what hostapd tells about one AP interface (Client.BSSInfo).
@@ -75,6 +82,9 @@ func (ra *RoamAssist) Step(thr map[string]int, s *Snapshot, now time.Time, info 
 				low[st.MAC] = true
 				if ra.below[st.MAC].IsZero() {
 					ra.below[st.MAC] = now
+				}
+				if time.Duration(st.Inactive)*time.Millisecond >= RoamIdle {
+					continue // gone or asleep
 				}
 				last := ra.sent[st.MAC]
 				if ra.noWNM[st.MAC] || now.Sub(ra.below[st.MAC]) < RoamAfter || !last.IsZero() && now.Sub(last) < RoamEvery {
