@@ -44,12 +44,26 @@ device.
 
 ## Setup: Point it at your AP, pick a model, click Adopt
 
-1. **Install the package** (OpenWrt 25.12+): Build it with `tools/build.sh`
+1. **Install the package** (OpenWrt 25.12+) from the signed feed. On the AP:
+
+   ```sh
+   wget -O /etc/apk/keys/unifi-openwrt.pem https://antoniocosta.github.io/unifi-openwrt/keys/unifi-openwrt.pem
+   echo "https://antoniocosta.github.io/unifi-openwrt/$(cat /etc/apk/arch)/packages.adb" > /etc/apk/repositories.d/unifi-openwrt.list
+   apk update
+   apk add unifi-openwrt
+   ```
+
+   Then go to step 3. To upgrade later: `apk update`, then
+   `apk upgrade unifi-openwrt`.
+   The package does not swap a basic `wpad` for the full one: It prints the
+   command if you have the basic one.
+
+   **Or** install a package file: Build it with `tools/build.sh`
    and `tools/mkapk.sh` (see [docs/packaging.md](docs/packaging.md)), copy
    the `.apk` for your AP's architecture (`cat /etc/apk/arch`) to the AP and run
    `apk add --allow-untrusted ./unifi-openwrt_*.apk`. Then go to step 3.
-   The package does not swap a basic `wpad` for the full one: It prints the
-   command if you have the basic one.
+   apk pins a package installed from a file. The first upgrade from the feed is
+   `apk update`, then `apk add --upgrade unifi-openwrt`.
 
    **Or** run `tools/build.sh` and copy `dist/openwrt/` (with `bin/`, `files/` and `install.sh`) to the
    AP, for example to `/tmp/uow`, and use the installer (older OpenWrt with

@@ -1,8 +1,29 @@
 ## Packages (OpenWrt 25.12+, apk)
 
-OpenWrt 25.12 and later use apk-tools 3 and `.apk` packages. There are two ways to
-get a package: Build it from the prebuilt binaries (quick, no SDK), or build it in
-the OpenWrt SDK / add it to a feed.
+OpenWrt 25.12 and later use apk-tools 3 and `.apk` packages. There are three ways to
+get a package: Install it from the signed feed, build it from the prebuilt binaries
+(quick, no SDK), or build it in the OpenWrt SDK.
+
+### Install from the feed
+
+```sh
+wget -O /etc/apk/keys/unifi-openwrt.pem https://antoniocosta.github.io/unifi-openwrt/keys/unifi-openwrt.pem
+echo "https://antoniocosta.github.io/unifi-openwrt/$(cat /etc/apk/arch)/packages.adb" > /etc/apk/repositories.d/unifi-openwrt.list
+apk update
+apk add unifi-openwrt
+```
+
+Upgrade with `apk update`, then `apk upgrade unifi-openwrt`. When a feed cannot be
+reached, `apk update` prints a warning and ends with an error code, and the other
+feeds still work.
+
+The package brings the same key and feed line, so one that was installed from a file
+finds later versions in the feed too. apk pins a package installed from a file to that
+file: `apk upgrade` then says OK and changes nothing. Run
+`apk add --upgrade unifi-openwrt` once to upgrade it and remove the pin.
+
+A system upgrade keeps the key and the line, but not the package. Run `apk update` and
+`apk add unifi-openwrt` after it. `apk del unifi-openwrt` removes the key and the line.
 
 ### Build from the prebuilt binaries
 
@@ -28,7 +49,7 @@ those.
 Output: `dist/apk/unifi-openwrt_<version>_<arch>.apk`. The version comes from
 `packaging/openwrt/unifi-openwrt/Makefile` (set `VERSION=` to override).
 
-### Install
+### Install a package file
 
 Copy the package for your arch to the device, then:
 
@@ -80,7 +101,7 @@ The package keeps `/etc/config/unifi-openwrt` as a conffile. It adds
 `/etc/unifi-openwrt/` (adoption state, including the device key) to sysupgrade's keep
 list, so an upgraded AP stays adopted.
 
-### Upgrade and remove
+### Upgrade from a file, and remove
 
 ```sh
 apk add --allow-untrusted ./unifi-openwrt_<newer>.apk   # upgrade; a running daemon restarts
@@ -97,7 +118,33 @@ takes over `/usr/bin/uow`, `/etc/init.d/unifi-openwrt` and
 `/etc`, so an existing `/etc/config/unifi-openwrt` that differs from the packaged one is
 kept, and the package's version is saved next to it as `.apk-new`.
 
-### OpenWrt SDK or feed
+### Build the feed
+
+```sh
+tools/build.sh && tools/mkapk.sh
+FEED_SIGNING_KEY=<private key> tools/mkfeed.sh <outdir> dist/apk [<older apk dir>...]
+tools/mkfeed_test.sh      # tests mkfeed.sh with made-up packages and a throwaway key
+```
+
+`tools/mkfeed.sh` writes a folder of static files: Per arch the packages and a signed
+index `packages.adb`, the public key in `keys/`, and an `index.html`. Every apk dir given
+stays in the feed, so older versions can be kept. The output folder must be new or empty.
+
+Only the index is signed. It carries the hash of every package, so apk refuses a package
+that was changed after signing, and an index signed with another key. The signing key is
+a private key kept off the repository. The public key is
+`packaging/files/etc/apk/keys/unifi-openwrt.pem`, and `mkfeed.sh` stops when the two do
+not belong together.
+
+`UOW_FEED_URL` in the package Makefile is the feed's address. Set `FEED_URL=` for
+`mkapk.sh` and `mkfeed.sh` to try a feed elsewhere. Put the feed online before a package
+that carries its line is released: Until then `apk update` ends with an error on every
+AP that has the package.
+
+The key and the line are in sysupgrade's keep list and not conffiles, because sysupgrade
+saves a conffile only when it was changed.
+
+### OpenWrt SDK
 
 `packaging/openwrt/unifi-openwrt/Makefile` is a standard OpenWrt package Makefile
 (`golang-package.mk` from the packages feed; needs golang 1.26, which the
@@ -128,4 +175,8 @@ the existing `/etc/config/unifi-openwrt` is kept and the package default lands i
 disabled, config and `/etc/unifi-openwrt` kept) and reinstalling (service enabled and
 started again, adoption kept). The other architectures are built the same way. Installs
 on some of them are in the README's [Tested devices](../README.md#tested-devices).
-The SDK/feed Makefile has not been built yet.
+The SDK Makefile has not been built yet.
+
+The feed was tested in a virtual machine only (OpenWrt 25.12.7 x86/64, apk-tools 3.0.5),
+with a test key and a local web server: Install, upgrade and a system upgrade, and the
+refusal of a missing key, a wrong key and a changed package.
